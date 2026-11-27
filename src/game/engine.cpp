@@ -3642,6 +3642,32 @@ static void update(void *p) {
 // world renders live behind it. A single-player pause stops the simulation and with
 // it update(), so the snapshot's input and freshness are refreshed here; in
 // multiplayer the simulation runs on and update() keeps them.
+// Why the menu view (the world behind a menu) is not available: bits 0 no player,
+// 1 input producer, 2 session, 3 reference, 4 rider changed, 5 rider unread,
+// 6 not initialized, 7 world not hidden, 8 stale input, 9 interruption (not worn),
+// 10 not tracking-eligible, 11 rider not current, 12 tracking epoch. Diagnostics only.
+unsigned menuViewMisses() noexcept {
+    if (rigMutationActive || !hooksReady.load(std::memory_order_acquire) || !channel.shared) return 1;
+    const auto s = copySnapshot();
+    void *p = s.player;
+    if (!p || !s.playerHandle || !resolve || resolve(s.playerHandle) != p || !local(p)) return 1;
+    Input input = s.input;
+    uint32_t producer = s.inputProducer;
+    {
+        Lock l(channel);
+        if (!l) return 0;
+        input = admittedInput(channel.shared->latest);
+        producer = channel.shared->hostPid;
+        if (!channel.shared->rendererReady) input.session = input.focused = 0;
+    }
+    RiderIdentity rider;
+    const bool riderValid = readNativeRider(p, rider);
+    return unsigned(producer != s.inputProducer) << 1 | unsigned(input.session != s.input.session) << 2 |
+           unsigned(input.reference != s.input.reference) << 3 | unsigned(!(rider == s.rider)) << 4 | unsigned(!riderValid) << 5 |
+           unsigned(!s.initialized) << 6 | unsigned(!(menus::worldHidden() || netricsaShown())) << 7 | unsigned(!fresh(input)) << 8 |
+           unsigned(!s.interruption.permits(input, GetTickCount64(), s.inputProducer)) << 9 | unsigned(!trackingEligible(p, true)) << 10 |
+           unsigned(!nativeRiderCurrent(p, rider)) << 11 | unsigned(!validTrackingEpoch(s.generation)) << 12;
+}
 bool menuViewFrame() noexcept {
     if (rigMutationActive || !hooksReady.load(std::memory_order_acquire) || !channel.shared) return false;
     auto s = copySnapshot();

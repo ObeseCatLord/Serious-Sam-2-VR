@@ -2362,7 +2362,34 @@ struct Host {
                           static_cast<unsigned long long>(validity.viewStateFlags));
             log.write(line);
         }
-        if ((validity.viewStateFlags & needed) != needed) {
+        const bool orientationValid = (validity.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT) != 0;
+        if ((validity.viewStateFlags & needed) == needed) {
+            for (unsigned h = 0; h != 2; ++h) lastTrackedViews[h] = pose(views[h].pose);
+            lastTrackedValid = true;
+            if (rotationOnly) {
+                rotationOnly = false;
+                char line[96];
+                std::snprintf(line, sizeof line, "Head position tracked again (rotation-only frames: %llu)",
+                              static_cast<unsigned long long>(rotationOnlyFrames));
+                log.write(line);
+            }
+        } else if (orientationValid && lastTrackedValid) {
+            // 3DoF: each eye keeps its rotation; its position is rebuilt about the held
+            // head centre from its last tracked offset (no jump, no flat fallback).
+            const Vec3 centre = (lastTrackedViews[0].p + lastTrackedViews[1].p) * .5f;
+            for (unsigned h = 0; h != 2; ++h) {
+                const Quat q = normalize(pose(views[h].pose).q);
+                const Vec3 local = rotate(inverse(lastTrackedViews[h].q), lastTrackedViews[h].p - centre);
+                const Vec3 p = centre + rotate(q, local);
+                views[h].pose.position = {p.x, p.y, p.z};
+                views[h].pose.orientation = {q.x, q.y, q.z, q.w};
+            }
+            if (!rotationOnly) {
+                rotationOnly = true;
+                log.write("Head position not tracked: rotation only, position held (3DoF)");
+            }
+            ++rotationOnlyFrames;
+        } else if ((validity.viewStateFlags & needed) != needed) {
             ++invalidViews;
             if (!settings.labFixedPose)
                 return false;
@@ -2406,6 +2433,13 @@ struct Host {
         return true;
     }
     XrTime latestTime = 0; // The predicted display time of the last sample (published with it).
+    // Rotation only (3DoF: positional tracking lost, orientation still valid), as
+    // Serious Sam Fusion does in VR: the game keeps running with the view following
+    // the head's rotation and its position held where tracking last had it. The
+    // last fully tracked eye poses give each eye's offset from the head centre.
+    Pose lastTrackedViews[2]{};
+    bool lastTrackedValid = false, rotationOnly = false;
+    uint64_t rotationOnlyFrames = 0;
     Input sample(XrTime time, const std::array<XrView, 2> &views, bool validViews) {
         latestTime = time;
         Input input = emptyInput();

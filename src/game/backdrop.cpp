@@ -45,12 +45,16 @@ bool starting = false;          // Inside the backdrop's own local start (its fi
 int *noPuppets = nullptr;       // ren_bNoPuppets (Engine, not persisted): no player body in the backdrop
 int savedNoPuppets = 0;
 bool puppetsHidden = false;
+// men_bAttractMode (Sam2Game+0x3fdfe0, int, persisted: cvar table entry flags 6):
+// the idle main menu's attract film would cover the backdrop (Floaterra replaces it).
+int *attractMode = nullptr;
+int savedAttract = 0;
+bool attractOff = false;
 uint64_t idleSince = 0, stateSince = 0, sessionSince = 0, activeSince = 0, viewLostSince = 0;
 unsigned recoveries = 0;
 float pose[4]{140.5f, 96.f, -442.8f, 0.f}; // Vantage: island rim over the chain (lab V1033).
 const char *const World = "Content/SeriousSam2/Levels/05_Ellenier/5_6_SkyIslands/5_6_SkyIslands.wld";
 constexpr uint64_t LoadDeadlineMs = 60000, ViewLostMs = 2000;
-constexpr unsigned MaxRecoveries = 3;
 using ThisSim = void(__fastcall *)(void *, void *);
 ThisSim unblockWorldStart = nullptr;
 int(__cdecl *simIsLoading)() = nullptr;
@@ -72,9 +76,14 @@ void setState(State v, const char *why) {
     activeSince = viewLostSince = 0;
 }
 void hidePuppets(bool hide) {
-    if (!noPuppets || hide == puppetsHidden) return;
-    if (hide) { savedNoPuppets = *noPuppets; *noPuppets = 1; } else *noPuppets = savedNoPuppets;
-    puppetsHidden = hide;
+    if (noPuppets && hide != puppetsHidden) {
+        if (hide) { savedNoPuppets = *noPuppets; *noPuppets = 1; } else *noPuppets = savedNoPuppets;
+        puppetsHidden = hide;
+    }
+    if (attractMode && hide != attractOff) {
+        if (hide) { savedAttract = *attractMode; *attractMode = 0; } else *attractMode = savedAttract;
+        attractOff = hide;
+    }
 }
 // Continue: the profile's stored level status (profile+0x84) is hidden while the
 // session's start code runs (0x25d60 deletes it when a level is named;
@@ -277,6 +286,7 @@ void startSession(void *game) {
     void *profile = activeProfile ? activeProfile() : nullptr;
     if (!profile || !readableMemory(static_cast<char *>(profile) + 0x84, 4, true)) { ended("no active profile", true); return; }
     detach(profile);
+    hidePuppets(true); // No attract film and no player body from the start of the session.
     sessionSince = GetTickCount64();
     setState(State::Loading, "start");
     log("Backdrop start world=%s profile=%p profile84=%p", World, profile, detachedStatus);
@@ -343,12 +353,20 @@ void frame() noexcept {
         if (activeSince && now - activeSince >= 1500) setState(State::Live, "settled (frozen)");
     } else if (v == State::Live) {
         // A frozen world takes no new tracking origin: a host restart, VR session
-        // change or recenter loses the view. The world steps again until it is back.
-        const bool view = levelActive() && menuViewFrame();
+        // change or recenter loses the view. While VR input is live (focused, head
+        // valid) the world steps again until the origin is retaken (at most every
+        // 5 s); while it is not (an overlay has focus, headset off) it just waits.
+        // A film in front (Extras, a movie the player started) shows instead: no loss.
+        const bool view = (levelActive() && menuViewFrame()) || menus::movieOnTop();
         if (view) viewLostSince = 0;
-        else if (!viewLostSince) viewLostSince = now;
-        if (viewLostSince && now - viewLostSince >= ViewLostMs) {
-            if (++recoveries > MaxRecoveries) { tearDown(game, "view lost repeatedly"); return; }
+        else if (!viewLostSince) {
+            viewLostSince = now;
+            log("Backdrop view lost: vrInput=%d level=%d misses=0x%x", int(vrInputLive()), int(levelActive()), menuViewMisses());
+        }
+        static uint64_t lastRecovery = 0;
+        if (viewLostSince && vrInputLive() && now - viewLostSince >= ViewLostMs && now - lastRecovery >= 5000) {
+            lastRecovery = now;
+            ++recoveries;
             sessionSince = now;
             setState(State::Settling, "view lost: settling again");
         }
@@ -383,6 +401,7 @@ bool initializeObservers(HMODULE samModule, HMODULE engine, RvaInstaller interna
     mainMenuVtable = reinterpret_cast<uintptr_t>(GetProcAddress(samModule, "??_7CMainMenu@SeriousEngine@@6B@"));
     const auto proc = [](HMODULE m, const char *name) { return reinterpret_cast<void *>(GetProcAddress(m, name)); };
     noPuppets = static_cast<int *>(proc(engine, "?ren_bNoPuppets@SeriousEngine@@3HA"));
+    attractMode = reinterpret_cast<int *>(sam + 0x3fdfe0);
     unblockWorldStart = reinterpret_cast<ThisSim>(proc(engine, "?UnblockWorldStart@CSimulation@SeriousEngine@@QAEXXZ"));
     simIsLoading = reinterpret_cast<int(__cdecl *)()>(proc(engine, "?simIsLoading@SeriousEngine@@YAHXZ"));
     simAddNewSimulation = reinterpret_cast<void *(__cdecl *)()>(proc(engine, "?simAddNewSimulation@SeriousEngine@@YAPAVCSimulation@1@XZ"));
