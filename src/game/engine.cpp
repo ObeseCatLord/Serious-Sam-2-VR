@@ -52,6 +52,7 @@
 #include "common/world_markers.hpp"
 #include "game.hpp"
 #include "menu.hpp"
+#include "backdrop.hpp"
 #include "scope_gpu.hpp"
 #include "multiplayer.hpp"
 #include "voice.hpp"
@@ -2709,6 +2710,16 @@ static void update(void *p) {
     s.ui = {};
     s.ui.tickMs = GetTickCount64();
     s.ui.gameplay = enabled ? 1 : 0;
+    // The menu backdrop's player is never in play (the main menu is always up), so its
+    // origin is taken here, under the menu view's own checks, while its world settles.
+    if (!enabled && !s.initialized && backdrop::active() && riderValid && fresh(input) && trackingEligible(p, true) &&
+        nativeRiderCurrent(p, rider) && validTrackingEpoch(s.generation)) {
+        recoverRigForNewOrigin(s);
+        s.origin = {yaw(horizontalHeading(input.head.q)), input.head.p};
+        s.initialized = true;
+        wearCalibration.captureOrigin(input.head, input.tickMs);
+        log("Backdrop player tracking origin taken");
+    }
     s.menuView = !enabled && menuViewEligible(p, s, input, rider, riderValid);
     s.ui.health = health(p);
     s.ui.armor = armor(p);
@@ -7580,6 +7591,7 @@ static void freezeLasers(const Request &request) {
     }
 }
 static void drawLasers() {
+    if (backdrop::active()) return; // No aiming lasers over the menu backdrop.
     if (!settings.lasers || !eyeSnapshot.ui.gameplay || !currentCanvas || !*currentCanvas) {
         laserTraceValue(LaserTraceStage::Draw,"gate-rejected",eyeSnapshot,2,eyeRequest.sequence,1);return;
     }
@@ -9116,10 +9128,12 @@ static void renderTrackedWeapon(void *w, Matrix34 m, bool sniper, uintptr_t call
 // While a hand's wheel is open its held weapon is not drawn in the eyes, so it
 // cannot hide the floating weapon models it is choosing between.
 static void __fastcall weaponRender(void *w, void *, Matrix34 m) {
+    if (backdrop::active()) return; // The menu backdrop shows Floaterra, not a player's weapons.
     renderTrackedWeapon(w, m, false,reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
 }
 static void __fastcall sniperRender(void *w, void *, Matrix34 m) {
     // Native zoom overlay stays on desktop; XR retains the native gun/hand mesh.
+    if (backdrop::active()) return;
     renderTrackedWeapon(w, m, true,reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
 }
 static bool markerFrameCurrent(void *player, const Request &request, int index) {
@@ -10541,6 +10555,7 @@ static WheelBatch wheelBatch;
 // Opaque and depth tested (no depth writes) so the hand and anything in front
 // hide them. Main thread only; gfx state is restored after.
 static void drawAmmoScreens() {
+    if (backdrop::active()) return;
     if(!settings.ammoScreens || !eyeAnchorReady || eyeIndex<0 || !nativeMainThread || !nativeMainThread() ||
        !eyeSnapshot.ui.gameplay || !eyeSnapshot.rider.handheld() || !rootView || !currentCanvas || !*currentCanvas ||
        !boneAbsolute || !unbindVertexBuffers || !*unbindVertexBuffers || !bindVertexArray || !*bindVertexArray ||
@@ -11282,6 +11297,7 @@ static int __cdecl appForeground() {
     // Lab (SS2VR_LAB_DESKTOP_OPTIONS=1): as on the desktop while the headset plays.
     static const bool labDesktop = [] { const char *v = std::getenv("SS2VR_LAB_DESKTOP_OPTIONS"); return v && *v == '1'; }();
     desktop_options::frame((labDesktop || !vrInputLive()) && menus::interactiveMenu(), gameWindow());
+    backdrop::frame(); // The menu backdrop starts, settles and stops between frames.
     if (labLoadPending.exchange(false) && labLoadGame) {
         log("Lab load of Temp/SS2VR/user.sav issued");
         labLoadGame("Temp/SS2VR/user.sav");
@@ -11788,6 +11804,16 @@ bool levelActive() noexcept {
 uint32_t livePlayerHandle() noexcept {
     const auto s = copySnapshot(); // Not s.initialized: a network client's stays 0 in play.
     return livePlayer(s) ? s.playerHandle : 0;
+}
+// The menu backdrop's vantage (main thread, between frames): the local player
+// placed at x, y, z facing heading (radians about +y), as the lab teleport does.
+bool teleportLocalPlayer(float x, float y, float z, float heading) noexcept {
+    const auto s = copySnapshot();
+    void *p = livePlayer(s);
+    if (!p || !nativeTeleport) return false;
+    const float half = heading * .5f;
+    const Pose placement{{0, std::sin(half), 0, std::cos(half)}, {x, y, z}};
+    return nativeTeleport(p, placement) != 0;
 }
 bool netricsaShown() noexcept {
     const auto s = copySnapshot();
@@ -13697,6 +13723,7 @@ bool attach(bool headless) {
          ok;
     if (!headless) {
         ok = menus::initialize(g, internalHook) && ok;
+        ok = backdrop::initializeObservers(g, e, internalHook, hook) && ok;
         ok = remote_render::initialize(e, c, g, internalHook, settings.remoteHeadTracking,labRideControlConfigured,
             settings.immersiveVehicleGrips) && ok;
     }

@@ -1,4 +1,5 @@
 #include "menu.hpp"
+#include "backdrop.hpp"
 #include "common/controls.hpp"
 #include "common/session_focus.hpp"
 #include "game.hpp"
@@ -287,7 +288,9 @@ static int __cdecl hidesWorld() {
     if (hide) {
         // The world renders live in stereo behind the menu (engine render: the desktop
         // canvas is left black, so the menu's capture stays keyed).
-        if (menuViewFrame()) return originalHidesWorld();
+        // The main menu hides the world (it has no level behind it) unless that level
+        // is the menu backdrop's: then the world renders as behind a pause menu.
+        if (menuViewFrame()) return backdrop::active() ? 0 : originalHidesWorld();
         clearCanvasTarget(); // The last world frame would stay behind the menu otherwise.
         return 1;
     }
