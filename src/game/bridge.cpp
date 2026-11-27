@@ -13,6 +13,7 @@
 #include "common/world_markers.hpp"
 #include "game.hpp"
 #include "menu.hpp"
+#include "backdrop.hpp"
 #include "native_finally.hpp"
 #include "native_memory.hpp"
 #include "eye_replay.hpp"
@@ -2337,6 +2338,7 @@ static bool pixResFollowing = false;
 static void(__cdecl *originalSaveCvars)() = nullptr;
 static void __cdecl saveCvars() {
     restoreDrawDistance();
+    backdrop::restoreCvars(); // The menu backdrop's hidden player body is not a user setting.
     if (pixResFollowing && pixResWidth && pixResHeight) {
         *pixResWidth = userPixRes[0];
         *pixResHeight = userPixRes[1];

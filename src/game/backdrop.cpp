@@ -7,15 +7,17 @@
 #include <cstdint>
 #include <cstdio>
 
-// Menu backdrop (a live Floaterra behind the VR main menu). M1 (lab only,
-// SS2VR_LAB_BACKDROP=1): a frozen Floaterra session started at the idle menu,
-// kept under the main menu, with progression writes suppressed. M0:
-// observers only. With SS2VR_LAB_BACKDROP_OBSERVE=1 the engine routines the
-// backdrop will depend on are hooked and logged (caller, time, the active
-// profile's stored level status at profile+0x84, the source of "Continue"),
-// so the design rests on observed order and data rather than static reading.
-// Nothing is changed: every hook calls its original with the same arguments.
-// Sam2Game RVAs and conventions (fingerprinted build 2.224.00:747079):
+// Menu backdrop: a live Floaterra (5_6_SkyIslands) behind the VR main menu.
+// Lab only for now (SS2VR_LAB_BACKDROP=1): at the idle main menu a local game of
+// Floaterra is started without a loading screen, its player is placed at a
+// vantage with its tracking origin taken, and the world is left frozen behind
+// the menu (rendered as behind a pause menu). The session is not a game:
+// the main menu stays the main menu, and nothing of the player's progress is
+// written (chapter start/finish, stats, achievements, favorite chapter, saved
+// games; the profile's stored level status, the source of Continue, is never
+// visible to the session's boot code). Any game start, load or join stops it.
+// SS2VR_LAB_BACKDROP_OBSERVE=1 logs the engine routines involved (lab M0).
+// Sam2Game RVAs and conventions (fingerprinted build 2.224.00:747079, epilogues checked):
 //   0x25d60 local start   __thiscall(game, const char *)  ret 4
 //   0x24490 stop game     __thiscall(game)                ret
 //   0x21700 close menus + queue CMSLoading  __thiscall(game)  ret
@@ -32,24 +34,31 @@ uint64_t started = 0;
 std::atomic<unsigned> lines{0};
 using GetProfile = void *(__cdecl *)();
 GetProfile activeProfile = nullptr;
-// M1 state (main thread). Session = the backdrop's own Floaterra game.
+// State (main thread: frame() from the foreground hook; stop, pause and start run there too).
 enum class State { Off, Loading, Settling, Live, Failed };
 std::atomic<State> state{State::Off};
-bool enabled = false;           // SS2VR_LAB_BACKDROP=1 (lab only until M3)
+bool enabled = false;           // SS2VR_LAB_BACKDROP=1 (lab only until the setting exists)
 void **gameGlobal = nullptr;    // Sam2Game+0x403350: the game object
-int *skipMovies = nullptr;      // sam_bSkipMovies (Sam2Game+0x40334c, int)
-int savedSkipMovies = 0;
-bool skipForced = false;
-bool starting = false;
-int *noPuppets = nullptr;       // ren_bNoPuppets (Engine): no player body or weapons in the backdrop
+uintptr_t mainMenuVtable = 0;   // CMainMenu's vftable (export): the root main menu is current
+bool starting = false;          // Inside the backdrop's own local start (its first stop is ours)
+int *noPuppets = nullptr;       // ren_bNoPuppets (Engine, not persisted): no player body in the backdrop
 int savedNoPuppets = 0;
-bool puppetsHidden = false;          // Inside the backdrop's own local start (its first stop is ours).
-uint64_t idleSince = 0, stateSince = 0;
-unsigned settleFrames = 0;
+bool puppetsHidden = false;
+uint64_t idleSince = 0, stateSince = 0, sessionSince = 0, activeSince = 0, viewLostSince = 0;
+unsigned recoveries = 0;
 float pose[4]{140.5f, 96.f, -442.8f, 0.f}; // Vantage: island rim over the chain (lab V1033).
 const char *const World = "Content/SeriousSam2/Levels/05_Ellenier/5_6_SkyIslands/5_6_SkyIslands.wld";
+constexpr uint64_t LoadDeadlineMs = 60000, ViewLostMs = 2000;
+constexpr unsigned MaxRecoveries = 3;
 using ThisSim = void(__fastcall *)(void *, void *);
 ThisSim unblockWorldStart = nullptr;
+int(__cdecl *simIsLoading)() = nullptr;
+void *(__cdecl *simAddNewSimulation)() = nullptr;
+void(__cdecl *simSetCurrent)(void *) = nullptr;
+// The profile's stored level status while it is hidden from the session's boot code.
+void **detachedSlot = nullptr;
+void *detachedStatus = nullptr;
+
 bool session() noexcept { const State v = state.load(); return v == State::Loading || v == State::Settling || v == State::Live; }
 const char *name(State v) {
     switch (v) { case State::Off: return "off"; case State::Loading: return "loading"; case State::Settling: return "settling";
@@ -59,15 +68,27 @@ void setState(State v, const char *why) {
     log("Backdrop %s -> %s (%s) t=%llums", name(state.load()), name(v), why, static_cast<unsigned long long>(GetTickCount64() - stateSince));
     state = v;
     stateSince = GetTickCount64();
-}
-void restoreSkipMovies() {
-    if (skipForced && skipMovies) *skipMovies = savedSkipMovies;
-    skipForced = false;
+    activeSince = viewLostSince = 0;
 }
 void hidePuppets(bool hide) {
     if (!noPuppets || hide == puppetsHidden) return;
     if (hide) { savedNoPuppets = *noPuppets; *noPuppets = 1; } else *noPuppets = savedNoPuppets;
     puppetsHidden = hide;
+}
+// Continue: the profile's stored level status (profile+0x84) is hidden while the
+// session's start code runs (0x25d60 deletes it when a level is named;
+// PrepareChapterToStart boots from it) and attached again right after.
+void detach(void *profile) {
+    if (detachedSlot || !profile || !readableMemory(static_cast<char *>(profile) + 0x84, 4, true)) return;
+    detachedSlot = reinterpret_cast<void **>(static_cast<char *>(profile) + 0x84);
+    detachedStatus = *detachedSlot;
+    *detachedSlot = nullptr;
+}
+void reattach() {
+    if (!detachedSlot) return;
+    *detachedSlot = detachedStatus;
+    detachedSlot = nullptr;
+    detachedStatus = nullptr;
 }
 
 using ThisVoid = void(__fastcall *)(void *, void *);
@@ -76,6 +97,7 @@ using ThisStr = int(__fastcall *)(void *, void *, const char *);
 using ThisArgInt = void(__fastcall *)(void *, void *, int);
 using ThisArgStr = void(__fastcall *)(void *, void *, const char *);
 using ThisArgStrLL = void(__fastcall *)(void *, void *, const char *, long, long);
+using ThisArgPtr = int(__fastcall *)(void *, void *, void *);
 using CdeclProfile = int(__cdecl *)(void *, int);
 
 ThisStr oLocalStart = nullptr, oSaveGame = nullptr;
@@ -85,6 +107,7 @@ ThisInt oSimStarted = nullptr;
 ThisArgInt oMarkStarted = nullptr;
 ThisArgStr oAward = nullptr;
 ThisArgStrLL oProgress = nullptr;
+ThisArgPtr oPrepareChapter = nullptr;
 CdeclProfile oSaveProfile = nullptr, oWriteProfile = nullptr;
 
 uint32_t callerRva(void *address) {
@@ -102,6 +125,14 @@ void note(const char *what, void *caller, const char *detail = "") {
         static_cast<unsigned long long>(GetTickCount64() - started), callerRva(caller),
         callerRva(caller) ? "" : "(other)", profile, continueSlot(profile), livePlayerHandle(), int(levelActive()), detail);
 }
+// The session ended (any stop, or ours): settings it changed are restored.
+void ended(const char *why, bool failed) {
+    hidePuppets(false);
+    reattach();
+    idleSince = 0;
+    recoveries = 0;
+    setState(failed ? State::Failed : State::Off, why);
+}
 
 int __fastcall localStart(void *game, void *edx, const char *world) {
     char detail[300];
@@ -114,11 +145,13 @@ int __fastcall localStart(void *game, void *edx, const char *world) {
 void __fastcall stopGame(void *game, void *edx) {
     note("stop game enter", __builtin_return_address(0));
     if (session() && !starting) {
-        restoreSkipMovies();
-        hidePuppets(false);
-        setState(State::Off, "game stopped");
-        idleSince = 0;
+        // A stop while the world still loads waits for the loader (stopping a
+        // world mid-load is not known to be safe); a short hitch at most.
+        if (state.load() == State::Loading && simIsLoading)
+            for (int i = 0; i < 5000 && simIsLoading(); ++i) Sleep(1);
+        ended("game stopped", false);
     }
+    hidePuppets(false); // Never left on for a real game.
     oStop(game, edx);
     note("stop game exit", __builtin_return_address(0));
 }
@@ -134,6 +167,15 @@ int __fastcall simStarted(void *game, void *edx) {
     note("simulation started? (default menu)", __builtin_return_address(0), detail);
     return r;
 }
+int __fastcall prepareChapter(void *self, void *edx, void *chapter) {
+    // The session must not boot from (or into) the player's Continue status.
+    const bool hide = session();
+    if (hide) detach(activeProfile ? activeProfile() : nullptr);
+    note(hide ? "PrepareChapterToStart (Continue hidden)" : "PrepareChapterToStart", __builtin_return_address(0));
+    const int r = oPrepareChapter(self, edx, chapter);
+    if (hide) reattach();
+    return r;
+}
 int __cdecl saveProfile(void *profile, int flag) {
     char detail[64];
     std::snprintf(detail, sizeof detail, "arg profile=%p flag=%d", profile, flag);
@@ -143,8 +185,14 @@ int __cdecl saveProfile(void *profile, int flag) {
 int __cdecl writeProfile(void *profile, int flag) {
     char detail[64];
     std::snprintf(detail, sizeof detail, "arg profile=%p flag=%d", profile, flag);
-    note(session() ? "write Profile.dat DURING BACKDROP (allowed, M1)" : "write Profile.dat", __builtin_return_address(0), detail);
-    return oWriteProfile(profile, flag);
+    note(session() ? "write Profile.dat during backdrop" : "write Profile.dat", __builtin_return_address(0), detail);
+    // Written with the player's Continue status attached, even inside a start.
+    void **slot = detachedSlot;
+    void *hidden = detachedStatus;
+    if (slot) *slot = hidden;
+    const int r = oWriteProfile(profile, flag);
+    if (slot) *slot = nullptr;
+    return r;
 }
 int __fastcall saveGame(void *game, void *edx, const char *file) {
     char detail[300];
@@ -200,22 +248,42 @@ void __fastcall localUnPause(void *sim, void *edx) {
     pauseState(0, __builtin_return_address(0));
     oLocalUnPause(sim, edx);
 }
+void *simulationOf(void *game) {
+    return readableMemory(static_cast<char *>(game) + 8, 4) ? *reinterpret_cast<void **>(static_cast<char *>(game) + 8) : nullptr;
+}
+// Our own end of a session (failure, lost view): stopped while still guarded,
+// then the front end's empty simulation restored as the game's own callers do.
+void tearDown(void *game, const char *why) {
+    log("Backdrop tear-down: %s", why);
+    if (state.load() == State::Loading && simIsLoading)
+        for (int i = 0; i < 5000 && simIsLoading(); ++i) Sleep(1);
+    starting = true; // Our stop: the stop hook leaves the state to us.
+    oStop(game, nullptr);
+    starting = false;
+    if (!simulationOf(game) && simAddNewSimulation && simSetCurrent) {
+        void *sim = simAddNewSimulation();
+        *reinterpret_cast<void **>(static_cast<char *>(game) + 8) = sim;
+        simSetCurrent(sim);
+    }
+    ended(why, true);
+}
+bool rootMainMenu() {
+    const uintptr_t menu = sam ? *reinterpret_cast<uintptr_t *>(sam + 0x40a270) : 0;
+    return menu && mainMenuVtable && readableMemory(reinterpret_cast<void *>(menu), 4) &&
+           *reinterpret_cast<uintptr_t *>(menu) == mainMenuVtable;
+}
 void startSession(void *game) {
     void *profile = activeProfile ? activeProfile() : nullptr;
-    if (!profile || !readableMemory(static_cast<char *>(profile) + 0x84, 4, true)) { setState(State::Failed, "no active profile"); return; }
-    // Continue: the local start deletes the profile's stored level status when a
-    // level is named; detached for the call and attached again right after.
-    void **slot = reinterpret_cast<void **>(static_cast<char *>(profile) + 0x84);
-    void *continueStatus = *slot;
-    *slot = nullptr;
-    if (skipMovies && !skipForced) { savedSkipMovies = *skipMovies; *skipMovies = 1; skipForced = true; }
+    if (!profile || !readableMemory(static_cast<char *>(profile) + 0x84, 4, true)) { ended("no active profile", true); return; }
+    detach(profile);
+    sessionSince = GetTickCount64();
     setState(State::Loading, "start");
-    log("Backdrop start world=%s profile=%p profile84=%p", World, profile, continueStatus);
+    log("Backdrop start world=%s profile=%p profile84=%p", World, profile, detachedStatus);
     starting = true;
     oLocalStart(game, nullptr, World);
     starting = false;
-    *slot = continueStatus;
-    log("Backdrop local start returned; profile84 restored=%p", *slot);
+    reattach();
+    log("Backdrop local start returned; profile84 restored=%p", continueSlot(profile));
 }
 } // namespace
 
@@ -225,42 +293,50 @@ void frame() noexcept {
     if (!game) return;
     const uint64_t now = GetTickCount64();
     const State v = state.load();
+    if (v == State::Failed) return; // Once per process: the menu over black as before.
     if (v == State::Off) {
-        const bool idle = vrInputLive() && menus::interactiveMenu() && !menus::movieOnTop() && !multiplayer::server() &&
-                          !multiplayer::remoteClient() && !levelActive() && !livePlayerHandle() && oSimStarted &&
-                          !oSimStarted(game, nullptr) && activeProfile && activeProfile();
+        const bool idle = vrInputLive() && menus::interactiveMenu() && !menus::movieOnTop() && rootMainMenu() &&
+                          !multiplayer::server() && !multiplayer::remoteClient() && !levelActive() && !livePlayerHandle() &&
+                          oSimStarted && !oSimStarted(game, nullptr) && !(simIsLoading && simIsLoading()) && activeProfile &&
+                          activeProfile();
         if (!idle) { idleSince = 0; return; }
         if (!idleSince) idleSince = now;
         if (now - idleSince >= 1000) startSession(game);
         return;
     }
     if (v == State::Loading || v == State::Settling) {
-        void *sim = readableMemory(static_cast<char *>(game) + 8, 4) ? *reinterpret_cast<void **>(static_cast<char *>(game) + 8) : nullptr;
-        if (sim && unblockWorldStart) unblockWorldStart(sim, nullptr); // What the loading screen's OK does.
-        if (now - stateSince > 20000) { setState(State::Failed, "no player within 20 s"); return; }
+        if (void *sim = simulationOf(game); sim && unblockWorldStart) unblockWorldStart(sim, nullptr); // The loading screen's OK.
+        if (now - sessionSince > LoadDeadlineMs) { tearDown(game, "not settled within 60 s"); return; }
     }
     if (v == State::Loading && livePlayerHandle()) {
-        const bool moved = teleportLocalPlayer(pose[0], pose[1], pose[2], pose[3]);
-        log("Backdrop player %08x at the vantage %.1f,%.1f,%.1f heading %.2f teleport=%d", livePlayerHandle(), pose[0], pose[1], pose[2],
-            pose[3], int(moved));
-        settleFrames = 0;
-        hidePuppets(true);
-        setState(State::Settling, "player");
+        // Retried each frame until the engine takes it (the spawn point is a black hall).
+        if (teleportLocalPlayer(pose[0], pose[1], pose[2], pose[3])) {
+            log("Backdrop player %08x at the vantage %.1f,%.1f,%.1f heading %.2f", livePlayerHandle(), pose[0], pose[1], pose[2], pose[3]);
+            hidePuppets(true);
+            setState(State::Settling, "player placed");
+        }
     } else if (v == State::Settling) {
         // The teleport hands the mod a new rider state (its snapshot restarts): the
         // world keeps stepping until the player's tracking origin is taken again
         // (levelActive) and has held for 1.5 s; only then is it left frozen.
-        static uint64_t activeSince = 0;
         if (!levelActive()) activeSince = 0;
         else if (!activeSince) activeSince = now;
-        if (activeSince && now - activeSince >= 1500) {
-            activeSince = 0;
-            restoreSkipMovies();
-            setState(State::Live, "settled (frozen)");
+        if (activeSince && now - activeSince >= 1500) setState(State::Live, "settled (frozen)");
+    } else if (v == State::Live) {
+        // A frozen world takes no new tracking origin: a host restart, VR session
+        // change or recenter loses the view. The world steps again until it is back.
+        const bool view = levelActive() && menuViewFrame();
+        if (view) viewLostSince = 0;
+        else if (!viewLostSince) viewLostSince = now;
+        if (viewLostSince && now - viewLostSince >= ViewLostMs) {
+            if (++recoveries > MaxRecoveries) { tearDown(game, "view lost repeatedly"); return; }
+            sessionSince = now;
+            setState(State::Settling, "view lost: settling again");
         }
     }
 }
 bool active() noexcept { return session(); }
+void restoreCvars() noexcept { hidePuppets(false); }
 
 bool initializeObservers(HMODULE samModule, HMODULE engine, RvaInstaller internal, ExportInstaller exported) {
     wchar_t v[2]{}, b[2]{};
@@ -279,9 +355,13 @@ bool initializeObservers(HMODULE samModule, HMODULE engine, RvaInstaller interna
     started = GetTickCount64();
     activeProfile = reinterpret_cast<GetProfile>(sam + 0x222d20);
     gameGlobal = reinterpret_cast<void **>(sam + 0x403350);
-    skipMovies = reinterpret_cast<int *>(sam + 0x40334c);
-    noPuppets = reinterpret_cast<int *>(GetProcAddress(engine, "?ren_bNoPuppets@SeriousEngine@@3HA"));
-    unblockWorldStart = reinterpret_cast<ThisSim>(reinterpret_cast<void *>(GetProcAddress(engine, "?UnblockWorldStart@CSimulation@SeriousEngine@@QAEXXZ")));
+    mainMenuVtable = reinterpret_cast<uintptr_t>(GetProcAddress(samModule, "??_7CMainMenu@SeriousEngine@@6B@"));
+    const auto proc = [](HMODULE m, const char *name) { return reinterpret_cast<void *>(GetProcAddress(m, name)); };
+    noPuppets = static_cast<int *>(proc(engine, "?ren_bNoPuppets@SeriousEngine@@3HA"));
+    unblockWorldStart = reinterpret_cast<ThisSim>(proc(engine, "?UnblockWorldStart@CSimulation@SeriousEngine@@QAEXXZ"));
+    simIsLoading = reinterpret_cast<int(__cdecl *)()>(proc(engine, "?simIsLoading@SeriousEngine@@YAHXZ"));
+    simAddNewSimulation = reinterpret_cast<void *(__cdecl *)()>(proc(engine, "?simAddNewSimulation@SeriousEngine@@YAPAVCSimulation@1@XZ"));
+    simSetCurrent = reinterpret_cast<void(__cdecl *)(void *)>(proc(engine, "?simSetCurrent@SeriousEngine@@YAXPAVCSimulation@1@@Z"));
     bool ok = internal(samModule, 0x25d60, reinterpret_cast<void *>(localStart), reinterpret_cast<void **>(&oLocalStart)) &&
               internal(samModule, 0x24490, reinterpret_cast<void *>(stopGame), reinterpret_cast<void **>(&oStop)) &&
               internal(samModule, 0x21700, reinterpret_cast<void *>(closeMenus), reinterpret_cast<void **>(&oCloseMenus)) &&
@@ -290,6 +370,8 @@ bool initializeObservers(HMODULE samModule, HMODULE engine, RvaInstaller interna
               internal(samModule, 0x220d90, reinterpret_cast<void *>(writeProfile), reinterpret_cast<void **>(&oWriteProfile)) &&
               internal(samModule, 0x22e40, reinterpret_cast<void *>(saveGame), reinterpret_cast<void **>(&oSaveGame)) &&
               internal(samModule, 0xe5c40, reinterpret_cast<void *>(stats), reinterpret_cast<void **>(&oStats)) &&
+              exported(samModule, "?PrepareChapterToStart@CWorldInfoEntity@SeriousEngine@@QAE?AW4ChapterBootType@2@AAPAVCChapterInfoEntity@2@@Z",
+                       reinterpret_cast<void *>(prepareChapter), reinterpret_cast<void **>(&oPrepareChapter)) &&
               exported(samModule, "?MarkStarted@CChapterInfoEntity@SeriousEngine@@UAEXH@Z", reinterpret_cast<void *>(markStarted),
                        reinterpret_cast<void **>(&oMarkStarted)) &&
               exported(samModule, "?MarkFinished@CChapterInfoEntity@SeriousEngine@@UAEXXZ", reinterpret_cast<void *>(markFinished),
@@ -304,9 +386,10 @@ bool initializeObservers(HMODULE samModule, HMODULE engine, RvaInstaller interna
                        reinterpret_cast<void **>(&oLocalPause)) &&
               exported(engine, "?LocalUnPause@CSimulation@SeriousEngine@@QAEXXZ", reinterpret_cast<void *>(localUnPause),
                        reinterpret_cast<void **>(&oLocalUnPause));
-    if (!ok || !unblockWorldStart) enabled = false;
-    log("Backdrop hooks installed=%d observe=%d backdrop=%d pose=%.1f,%.1f,%.1f,%.2f", int(ok), int(observe), int(enabled), pose[0], pose[1],
-        pose[2], pose[3]);
+    if (!ok || !unblockWorldStart || !mainMenuVtable || !simAddNewSimulation || !simSetCurrent || !simIsLoading || !noPuppets)
+        enabled = false;
+    log("Backdrop hooks installed=%d observe=%d backdrop=%d mainMenuVtable=%08x pose=%.1f,%.1f,%.1f,%.2f", int(ok), int(observe),
+        int(enabled), unsigned(mainMenuVtable), pose[0], pose[1], pose[2], pose[3]);
     return ok;
 }
 } // namespace ss2vr::game::backdrop

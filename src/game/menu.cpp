@@ -353,6 +353,16 @@ static int __fastcall levelStart(void *game, void *edx, const char *world) {
     if (!films) pendingOutro.clear();
     playerAtChange = livePlayerHandle();
     traceLevelFilms("start (films wait for the player)", films ? 0 : -1, world);
+    // The menu backdrop's level queues no films: sam_bSkipMovies (a persisted cvar,
+    // Sam2Game 0x40334c) is set only for the duration of this call.
+    if (backdrop::active()) {
+        int *skip = reinterpret_cast<int *>(base + 0x40334c);
+        const int saved = *skip;
+        *skip = 1;
+        const int r = originalLevelStart(game, edx, world);
+        *skip = saved;
+        return r;
+    }
     return originalLevelStart(game, edx, world);
 }
 static int __fastcall levelEnd(void *game, void *edx, const char *world) {
