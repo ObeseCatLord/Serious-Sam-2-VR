@@ -743,6 +743,8 @@ static void pollSettingsFile() {
     settings.voice = fresh.voice;
     single_pass::setInstancing(fresh.singlePassInstancing);
     single_pass::setLazyState(fresh.singlePassLazyState);
+    settings.menuBackdrop = fresh.menuBackdrop;
+    backdrop::setEnabled(fresh.menuBackdrop); // On or off at once (the VR options toggle).
     setDesktopWorld(fresh.desktopWorld);
     log("Settings reloaded: lasers=%d snapTurn=%d turnRate=%.0f snap=%.0f move=%d instancing=%d mirror=%d hud=%d", int(fresh.lasers),
         int(fresh.snapTurn), double(fresh.smoothTurnRate * 180 / Pi), double(fresh.snapTurnDegrees), fresh.moveDirection,
@@ -11298,6 +11300,16 @@ static int __cdecl appForeground() {
     static const bool labDesktop = [] { const char *v = std::getenv("SS2VR_LAB_DESKTOP_OPTIONS"); return v && *v == '1'; }();
     desktop_options::frame((labDesktop || !vrInputLive()) && menus::interactiveMenu(), gameWindow());
     backdrop::frame(); // The menu backdrop starts, settles and stops between frames.
+    {
+        // Lab (SS2VR_LAB_LOAD=1): a load request at the main menu or over the frozen menu
+        // backdrop (no player update runs there): the load menu's own call.
+        static const bool labLoadBackdrop = [] { wchar_t v[2]{}; return GetEnvironmentVariableW(L"SS2VR_LAB_LOAD", v, 2) == 1 && v[0] == L'1'; }();
+        if (labLoadBackdrop && (backdrop::active() || !levelActive()) && GetFileAttributesA("Temp\\SS2VR\\load-request") != INVALID_FILE_ATTRIBUTES) {
+            DeleteFileA("Temp\\SS2VR\\load-request");
+            log("Lab load of Temp/SS2VR/user.sav requested over the menu backdrop");
+            labLoadPending = true;
+        }
+    }
     if (labLoadPending.exchange(false) && labLoadGame) {
         log("Lab load of Temp/SS2VR/user.sav issued");
         labLoadGame("Temp/SS2VR/user.sav");
@@ -13724,6 +13736,7 @@ bool attach(bool headless) {
     if (!headless) {
         ok = menus::initialize(g, internalHook) && ok;
         ok = backdrop::initializeObservers(g, e, internalHook, hook) && ok;
+        backdrop::setEnabled(settings.menuBackdrop);
         ok = remote_render::initialize(e, c, g, internalHook, settings.remoteHeadTracking,labRideControlConfigured,
             settings.immersiveVehicleGrips) && ok;
     }

@@ -6,7 +6,7 @@
 namespace ss2vr::game::backdrop {
 using RvaInstaller = bool (*)(HMODULE, uint32_t, void *, void **);
 using ExportInstaller = bool (*)(HMODULE, const char *, void *, void **);
-// Installs nothing unless one of the lab switches is set (returns true then).
+// Installs its hooks (VR only); they pass straight through while the backdrop is off.
 bool initializeObservers(HMODULE sam, HMODULE engine, RvaInstaller internal, ExportInstaller exported);
 // Main thread, between frames (appForeground): arm, start, settle, watch the session.
 void frame() noexcept;
@@ -14,4 +14,7 @@ void frame() noexcept;
 bool active() noexcept;
 // Engine settings the session changed (no player body), put back before cvars are saved.
 void restoreCvars() noexcept;
+// [Menu] Backdrop (VR options): off ends a running session at once; on starts one at
+// the next idle main menu. The lab switch SS2VR_LAB_BACKDROP=1 forces it on.
+void setEnabled(bool on) noexcept;
 } // namespace ss2vr::game::backdrop

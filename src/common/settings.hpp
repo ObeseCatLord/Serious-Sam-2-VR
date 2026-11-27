@@ -36,6 +36,7 @@ struct VrSettings {
     // A request posted in the same display frame as a finished pair when the game is
     // behind the display (the game never idles a display frame waiting for work).
     bool eagerRequests = false;
+    bool menuBackdrop = false;         // [Menu] Backdrop: a live Floaterra behind the VR main menu
     bool renderScaleSet = false; // [Render] Scale chosen in SS2VR.user.ini (never adjusted).
     float refreshRate = 0; // Requested display refresh rate (Hz, XR_FB_display_refresh_rate); 0: the runtime's.
     float drawDistance = 2; // Multiplies the game's model detail and clutter distances (1 = as configured).

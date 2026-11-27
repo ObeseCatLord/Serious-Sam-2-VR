@@ -37,7 +37,8 @@ GetProfile activeProfile = nullptr;
 // State (main thread: frame() from the foreground hook; stop, pause and start run there too).
 enum class State { Off, Loading, Settling, Live, Failed };
 std::atomic<State> state{State::Off};
-bool enabled = false;           // SS2VR_LAB_BACKDROP=1 (lab only until the setting exists)
+std::atomic<bool> enabled{false}; // [Menu] Backdrop or the lab switch
+bool hooksReady = false, labForced = false;
 void **gameGlobal = nullptr;    // Sam2Game+0x403350: the game object
 uintptr_t mainMenuVtable = 0;   // CMainMenu's vftable (export): the root main menu is current
 bool starting = false;          // Inside the backdrop's own local start (its first stop is ours)
@@ -288,9 +289,27 @@ void startSession(void *game) {
 } // namespace
 
 void frame() noexcept {
-    if (!enabled || !gameGlobal) return;
+    if (!gameGlobal) return;
     void *game = *gameGlobal;
     if (!game) return;
+    if (!enabled.load()) {
+        // Turned off (VR options): a running session ends now, the menu over black.
+        if (session()) { tearDown(game, "turned off"); setState(State::Off, "turned off"); }
+        return;
+    }
+    {
+        // Lab (SS2VR_LAB_BACKDROP_NEWGAME=<world>): the new-game start (the difficulty
+        // screen's Proceed calls 0x25d60 with the level) issued over the backdrop
+        // once Temp/SS2VR/newgame-request exists.
+        static char newGame[260] = {};
+        static const bool wanted = GetEnvironmentVariableA("SS2VR_LAB_BACKDROP_NEWGAME", newGame, sizeof newGame) > 0;
+        if (wanted && GetFileAttributesA("Temp\\SS2VR\\newgame-request") != INVALID_FILE_ATTRIBUTES) {
+            DeleteFileA("Temp\\SS2VR\\newgame-request");
+            log("Lab new game of %s over the menu backdrop (state %s)", newGame, name(state.load()));
+            localStart(game, nullptr, newGame);
+            return;
+        }
+    }
     const uint64_t now = GetTickCount64();
     const State v = state.load();
     if (v == State::Failed) return; // Once per process: the menu over black as before.
@@ -337,13 +356,19 @@ void frame() noexcept {
 }
 bool active() noexcept { return session(); }
 void restoreCvars() noexcept { hidePuppets(false); }
+void setEnabled(bool on) noexcept {
+    on = hooksReady && (on || labForced);
+    if (enabled.exchange(on) == on) return;
+    log("Backdrop %s", on ? "enabled" : "disabled");
+}
 
 bool initializeObservers(HMODULE samModule, HMODULE engine, RvaInstaller internal, ExportInstaller exported) {
+    // Installed for every VR player (the VR options can turn it on at any time);
+    // with the setting off every hook passes straight through.
     wchar_t v[2]{}, b[2]{};
-    enabled = GetEnvironmentVariableW(L"SS2VR_LAB_BACKDROP", b, 2) == 1 && b[0] == L'1';
+    labForced = GetEnvironmentVariableW(L"SS2VR_LAB_BACKDROP", b, 2) == 1 && b[0] == L'1';
     const bool observe = GetEnvironmentVariableW(L"SS2VR_LAB_BACKDROP_OBSERVE", v, 2) == 1 && v[0] == L'1';
-    if (!observe && !enabled) return true;
-    if (!observe) lines = 400; // Backdrop without the observer log: only its own lines.
+    if (!observe) lines = 400; // Without the observer log: only the backdrop's own lines.
     {
         wchar_t p[96]{};
         if (GetEnvironmentVariableW(L"SS2VR_LAB_BACKDROP_POSE", p, 96))
@@ -386,10 +411,10 @@ bool initializeObservers(HMODULE samModule, HMODULE engine, RvaInstaller interna
                        reinterpret_cast<void **>(&oLocalPause)) &&
               exported(engine, "?LocalUnPause@CSimulation@SeriousEngine@@QAEXXZ", reinterpret_cast<void *>(localUnPause),
                        reinterpret_cast<void **>(&oLocalUnPause));
-    if (!ok || !unblockWorldStart || !mainMenuVtable || !simAddNewSimulation || !simSetCurrent || !simIsLoading || !noPuppets)
-        enabled = false;
-    log("Backdrop hooks installed=%d observe=%d backdrop=%d mainMenuVtable=%08x pose=%.1f,%.1f,%.1f,%.2f", int(ok), int(observe),
-        int(enabled), unsigned(mainMenuVtable), pose[0], pose[1], pose[2], pose[3]);
+    hooksReady = ok && unblockWorldStart && mainMenuVtable && simAddNewSimulation && simSetCurrent && simIsLoading && noPuppets;
+    enabled = hooksReady && labForced;
+    log("Backdrop hooks installed=%d ready=%d observe=%d lab=%d mainMenuVtable=%08x pose=%.1f,%.1f,%.1f,%.2f", int(ok), int(hooksReady),
+        int(observe), int(labForced), unsigned(mainMenuVtable), pose[0], pose[1], pose[2], pose[3]);
     return ok;
 }
 } // namespace ss2vr::game::backdrop

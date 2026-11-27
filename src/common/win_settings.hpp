@@ -76,6 +76,7 @@ inline VrSettings loadSettings(const std::wstring &filename) {
     settings.shadowReuse = number(L"Render", L"ShadowReuse", 1, 0, 1) >= .5f;
     settings.shadowRefreshFrames = int(number(L"Render", L"ShadowRefreshFrames", 1, 1, 8) + .5f);
     settings.eagerRequests = number(L"Render", L"EagerRequests", 0, 0, 1) >= .5f;
+    settings.menuBackdrop = number(L"Menu", L"Backdrop", 0, 0, 1) >= .5f;
     settings.waterMirror = number(L"Render", L"WaterMirror", 0, 0, 1) >= .5f;
     settings.waterMirrorScale = number(L"Render", L"WaterMirrorScale", .5f, .25f, 1);
     settings.eyeReplay = number(L"Render", L"EyeReplay", 0, 0, 1) >= .5f;
