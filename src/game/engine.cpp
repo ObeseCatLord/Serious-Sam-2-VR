@@ -5213,7 +5213,38 @@ static void __fastcall sniperStep(void *weapon,void *) {
         if(aborted) { zoomChange(context.claim.serial,false,false,true); zoomRevokeFrames(weapon);nativeInputFailed(); }
     });
 }
+// CBaseWeaponEntity::OnStep (Sam2Game 0x4ee20) with its owner (+0x28) gone looks
+// the owner up again from its player index (+0xb8, vfunc 0x1ac = 0x49fa0) and then
+// re-attaches the weapon's five sounds (vfunc 0x1a4 = 0x49ae0), each through
+// 0x21d4e0, which uses hvHandleToPointer(sound handle)->+0x50 unchecked. A weapon
+// that outlived its puppet (a co-op respawn left it in neither hand) can hold
+// sound handles that no longer resolve: the 02:29 co-op crash, Sam2Game+0x21d4fc
+// with handle 0x286b. Such a step is left out: the game's own step does nothing
+// else without an owner (a failed lookup returns at 0x4f0b7), and the next tick
+// tries again. Only for the base lookup and re-attach (subclasses that replace
+// either keep their own step).
+static uintptr_t weaponReacquireTarget[2] = {0, 0}; // vfunc 0x1ac, vfunc 0x1a4 (absolute)
+static bool weaponReacquireWouldFault(void *weapon) {
+    if (!resolve || !weaponReacquireTarget[0] || !readableMemory(weapon, 0x84)) return false;
+    const uint32_t owner = primaryField(weapon, 0x28);
+    if ((owner && resolve(owner)) || primaryField(weapon, 0xb8) == 0xffffffffu) return false;
+    const auto *table = *static_cast<uintptr_t *const *>(weapon);
+    if (!readableMemory(table, 0x1b0) || table[0x1ac / 4] != weaponReacquireTarget[0] ||
+        table[0x1a4 / 4] != weaponReacquireTarget[1]) return false;
+    for (unsigned offset = 0x70; offset <= 0x80; offset += 4) {
+        const uint32_t sound = primaryField(weapon, offset);
+        if (!sound || !resolve(sound)) {
+            static std::atomic<unsigned> logged{0};
+            if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
+                log("Weapon step skipped: owner %08x gone and sound +0x%x handle %08x dead (id=%d player=%d)", owner,
+                    offset, sound, int(primaryField(weapon, 0xb4)), int(primaryField(weapon, 0xb8)));
+            return true;
+        }
+    }
+    return false;
+}
 static void __fastcall baseWeaponStep(void *weapon,void *) {
+    if (weaponReacquireWouldFault(weapon)) return;
     const auto caller=reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     auto *parent=zoomContext;
     MeleeStepFrame step;
@@ -13254,6 +13285,8 @@ bool attach(bool headless) {
     primaryOperatorReturn = reinterpret_cast<uintptr_t>(g) + 0xa6e09;
     primaryHeldReturn = reinterpret_cast<uintptr_t>(g) + 0xf6f1f;
     sniperBaseStepReturn = reinterpret_cast<uintptr_t>(g)+0x172830;
+    weaponReacquireTarget[0] = reinterpret_cast<uintptr_t>(g)+0x49fa0;
+    weaponReacquireTarget[1] = reinterpret_cast<uintptr_t>(g)+0x49ae0;
     sawVtable = reinterpret_cast<uintptr_t>(g)+0x2cdd10;
     sawReleaseReturn = reinterpret_cast<uintptr_t>(g)+0x165498;
     weaponHeldReturn = reinterpret_cast<uintptr_t>(g)+0xf6f1f;
