@@ -5,6 +5,7 @@
 #include "common/voice.hpp"
 #include "game.hpp"
 #include "native_finally.hpp"
+#include "native_memory.hpp"
 #include <array>
 #include <atomic>
 #include <bcrypt.h>
@@ -92,6 +93,13 @@ struct Peer : network::OrderedPosePolicy {
     uint64_t rateStart = 0, lastRelay = 0;
     unsigned rateCount = 0;
     ss2vr::voice::Admission voice; // Per-source voice budget and duplicates.
+    // Name tags: this peer's Identity (its Steam account), and the recipient
+    // server nonce each other slot was last sent it under (IdentityRelay).
+    network::Identity identity{};
+    bool identified = false;
+    uint64_t identitySerial = 0;
+    std::array<uint64_t, 18> identitySentNonce{}, identitySentSerial{};
+    uint64_t identitySentMs = 0;
     void resetForCapability(uint32_t nextBrain, uint32_t nextAvatar) noexcept {
         const bool owned = retainGameplayOwnership(brain, avatar, nextBrain, nextAvatar);
         *this = {};
@@ -138,6 +146,7 @@ struct Local {
     bool hasLatest = false;
     uint64_t inputSequence = 0;
     IntentInputBoundary intentBoundary[2];
+    uint64_t identityServerNonce = 0, lastIdentity = 0; // Identity sent under this capability.
 };
 static Local local;
 // Existing Local/Pending owners only. Preserve all native consumption tokens;
@@ -179,6 +188,41 @@ struct Remote {
     network::ObserverGestureIntents gestures;
 };
 static std::array<Remote, 18> remotes;
+// Client: other players' Identity (IdentityRelay), by local avatar handle.
+struct Persona {
+    uint32_t avatar = 0, incarnation = 0;
+    network::Identity identity{};
+};
+static std::array<Persona, 18> personas;
+static uint64_t nextIdentitySerial = 0;
+// The local Steam account (steam_api.dll's SteamUser/SteamFriends, the same
+// interfaces Engine.dll logs "Steam account" with at startup): SteamID64 via
+// ISteamUser::GetSteamID (slot 2, sret) and ISteamFriends::GetPersonaName
+// (slot 0). False without Steam.
+static bool localSteamIdentity(network::Identity &out) {
+    using SteamInterface = void *(__cdecl *)();
+    static const auto steamUser = loadProc<SteamInterface>(GetModuleHandleW(L"steam_api.dll"), "SteamUser");
+    static const auto steamFriends = loadProc<SteamInterface>(GetModuleHandleW(L"steam_api.dll"), "SteamFriends");
+    void *user = steamUser ? steamUser() : nullptr;
+    void *friends = steamFriends ? steamFriends() : nullptr;
+    uint64_t id = 0;
+    if (user && readableMemory(*static_cast<void **>(user), 12)) {
+        using GetSteamId = uint64_t *(__thiscall *)(void *, uint64_t *);
+        reinterpret_cast<GetSteamId>((*static_cast<void ***>(user))[2])(user, &id);
+    }
+    std::string name;
+    if (friends && readableMemory(*static_cast<void **>(friends), 4)) {
+        using GetPersonaName = const char *(__thiscall *)(void *);
+        const char *text = reinterpret_cast<GetPersonaName>((*static_cast<void ***>(friends))[0])(friends);
+        size_t n = 0;
+        while (text && n < 256 && readableMemory(text + n, 1) && text[n]) ++n;
+        if (text) name = sanitizePersona(std::string_view(text, n));
+    }
+    if (!id && name.empty()) return false;
+    out.steamId = id;
+    out.assign(name);
+    return true;
+}
 static uint64_t nonce() {
     uint64_t result = 0;
     if (BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(&result), sizeof(result),
@@ -306,6 +350,7 @@ static bool send(uint32_t brain, const network::Message &message, bool reliable,
 static void resetLocal() {
     local = {};
     remotes = {};
+    personas = {};
 }
 static void resetPeer(int slot) {
     if (slot >= 0 && slot < int(peers.size()))
@@ -449,6 +494,15 @@ static bool receiveServer(void *server, void *rpc, bool reliableTransport) {
             // Discard ACKs name the submitted capability, including retired ones;
             // they return credit without reviving that capability on either peer.
             reply = !receivePeer(peer, message.pose, now, ack.ack, ++peer.rateCount <= 40);
+        } else if (message.kind == network::Kind::Identity && peer.validation.serverNonce &&
+                   message.identity.clientNonce == peer.validation.clientNonce &&
+                   message.identity.serverNonce == peer.validation.serverNonce) {
+            if (!peer.identified || peer.identity.steamId != message.identity.steamId ||
+                peer.identity.view() != message.identity.view()) {
+                peer.identity = message.identity;
+                peer.identified = true;
+                peer.identitySerial = ++nextIdentitySerial; // Relayed again to everyone.
+            }
         } else if (message.kind == network::Kind::Voice && peer.validation.serverNonce &&
                    message.voice.clientNonce == peer.validation.clientNonce &&
                    message.voice.serverNonce == peer.validation.serverNonce) {
@@ -602,6 +656,23 @@ static void executeClientBody(void *unusedThis, int h, uint32_t brain, int j, in
                 if (mapper(client, message.voiceRelay.subjectAvatar, mapped) >= 0 && resolve(mapped[1]) &&
                     mapped[1] != local.avatar)
                     voiceSink(mapped[1], message.voiceRelay.subjectIncarnation, message.voiceRelay.voice);
+            }
+            if (message.kind == network::Kind::IdentityRelay && local.serverNonce &&
+                message.identityRelay.identity.clientNonce == local.clientNonce &&
+                message.identityRelay.identity.serverNonce == local.serverNonce) {
+                using MapEntity = int(__thiscall *)(void *, uint32_t, uint32_t *);
+                auto table = *reinterpret_cast<void ***>(client);
+                auto mapper = reinterpret_cast<MapEntity>(table[0xc8 / 4]);
+                uint32_t mapped[3]{};
+                if (mapper(client, message.identityRelay.subjectAvatar, mapped) >= 0 && resolve(mapped[1]) &&
+                    mapped[1] != local.avatar) {
+                    Persona *slot = nullptr;
+                    for (auto &entry : personas)
+                        if (entry.avatar == mapped[1]) { slot = &entry; break; }
+                    for (auto &entry : personas)
+                        if (!slot && (!entry.avatar || !resolve(entry.avatar))) slot = &entry;
+                    if (slot) *slot = {mapped[1], message.identityRelay.subjectIncarnation, message.identityRelay.identity};
+                }
             }
             if (message.kind == network::Kind::Relay) {
                 ++seenRelay;
@@ -811,6 +882,8 @@ static bool submitInput(void *player, network::PosePacket &admitted, bool reliab
     network::PendingIntents::HandoffReceipt pulseReceipt;
     void *submittedNet = nullptr;
     bool accepted = false;
+    network::Message identity{}; // Client: its Steam identity, once per capability and every 10 s.
+    bool sendIdentity = false;
     if (!withPeerLock([&] {
         if (local.net != currentNet() || local.brain != brain || local.avatar != avatar) {
             resetLocal();
@@ -931,6 +1004,15 @@ static bool submitInput(void *player, network::PosePacket &admitted, bool reliab
                 if (ready)
                     local.lastSent = now;
             }
+            if (local.serverNonce && local.clientNonce &&
+                (local.identityServerNonce != local.serverNonce || now - local.lastIdentity >= 10000)) {
+                local.identityServerNonce = local.serverNonce;
+                local.lastIdentity = now;
+                identity.kind = network::Kind::Identity;
+                identity.identity.clientNonce = local.clientNonce;
+                identity.identity.serverNonce = local.serverNonce;
+                sendIdentity = true;
+            }
         }
     }))
         return false;
@@ -942,6 +1024,13 @@ static bool submitInput(void *player, network::PosePacket &admitted, bool reliab
             handoff.granted = false;
             ReleaseSRWLockExclusive(&lock);
         }
+    }
+    if (sendIdentity && localSteamIdentity(identity.identity)) {
+        static unsigned traced = 0;
+        if (traced++ < 4)
+            log("Multiplayer client identity sent (SteamID %s, name %u bytes)",
+                identity.identity.steamId ? "known" : "unknown", unsigned(identity.identity.nameBytes));
+        send(brain, identity, true); // Older servers drop it (unknown kind).
     }
     if (accepted && sentPulseMask) {
         AcquireSRWLockExclusive(&lock);
@@ -1184,6 +1273,47 @@ static void settlePeerAck(const PeerAckOwner &entry, bool submitted) noexcept {
     ReleaseSRWLockExclusive(&lock);
 }
 } // namespace
+// Server: forwards each peer's Identity to every other negotiated peer, under
+// that recipient's nonces, once per (recipient capability, identity change)
+// and again every 20 s; reliable transport. Bounded by 18 x 17 small messages.
+static void relayIdentities() {
+    struct Pending { int slot; uint32_t brain; network::IdentityRelay relay; };
+    static std::array<Pending, 18 * 17> pending{};
+    size_t count = 0;
+    const uint64_t now = GetTickCount64();
+    if (!withPeerLock([&] {
+    for (int subjectSlot = 0; subjectSlot < int(peers.size()); ++subjectSlot) {
+        auto &subject = peers[subjectSlot];
+        if (!subject.identified || !subject.avatar || !subject.incarnation || !subject.validation.serverNonce)
+            continue;
+        const bool refresh = now - subject.identitySentMs >= 20000;
+        if (refresh) subject.identitySentMs = now;
+        for (int slot = 0; slot < int(peers.size()); ++slot) {
+            const auto &recipient = peers[slot];
+            if (slot == subjectSlot || !recipient.avatar || recipient.avatar == subject.avatar ||
+                !recipient.validation.serverNonce || !recipient.validation.clientNonce ||
+                !bound(activeServer, slot, recipient.brain) || count >= pending.size())
+                continue;
+            if (!refresh && subject.identitySentNonce[slot] == recipient.validation.serverNonce &&
+                subject.identitySentSerial[slot] == subject.identitySerial)
+                continue;
+            subject.identitySentNonce[slot] = recipient.validation.serverNonce;
+            subject.identitySentSerial[slot] = subject.identitySerial;
+            auto &entry = pending[count++];
+            entry = {slot, recipient.brain, {subject.identity, subject.avatar, subject.incarnation}};
+            entry.relay.identity.clientNonce = recipient.validation.clientNonce;
+            entry.relay.identity.serverNonce = recipient.validation.serverNonce;
+        }
+    }
+    }))
+        return;
+    for (size_t i = 0; i < count; ++i) {
+        network::Message message{};
+        message.kind = network::Kind::IdentityRelay;
+        message.identityRelay = pending[i].relay;
+        send(pending[i].brain, message, true, pending[i].slot);
+    }
+}
 void completeTick() {
     std::array<PeerAckOwner, 18> completed{};
     size_t count = 0, next = 0;
@@ -1209,6 +1339,7 @@ void completeTick() {
             const bool submitted = sendPeerAck(server, entry.slot, entry.brain, entry.incarnation, entry.ack);
             settlePeerAck(entry, submitted);
         }
+        if (server) relayIdentities();
     }, [&](bool aborted) noexcept {
         if (aborted)
             nativeInputFailed();
@@ -1488,5 +1619,35 @@ bool initialize(HMODULE engine, HMODULE core, HMODULE sam, HookInstaller install
     H("?Close@CClientInterface@SeriousEngine@@UAEXXZ", closeClient, originalClientClose);
 #undef H
     return ok;
+}
+bool personaName(uint32_t avatar, char *out, size_t size) {
+    if (!out || !size || !avatar || !hooksReady.load(std::memory_order_acquire)) return false;
+    out[0] = 0;
+    bool found = false;
+    withPeerLock<false>([&] {
+        const auto take = [&](const network::Identity &identity) {
+            const auto name = identity.view();
+            if (name.empty()) return;
+            const size_t n = name.size() < size ? name.size() : size - 1;
+            std::memcpy(out, name.data(), n);
+            out[n] = 0;
+            found = true;
+        };
+        if (activeServer && activeServer == currentNet()) {
+            for (const auto &peer : peers)
+                if (peer.avatar == avatar && peer.identified && peer.validation.serverNonce) { take(peer.identity); break; }
+        } else if (local.net && local.net == currentNet() && local.serverNonce) {
+            for (const auto &entry : personas)
+                if (entry.avatar == avatar) {
+                    // A newer pose capability under this handle is someone else (or a rejoin) until relayed again.
+                    bool stale = false;
+                    for (const auto &remote : remotes)
+                        stale |= remote.avatar == avatar && remote.incarnation && remote.incarnation != entry.incarnation;
+                    if (!stale) take(entry.identity);
+                    break;
+                }
+        }
+    });
+    return found;
 }
 } // namespace ss2vr::game::multiplayer

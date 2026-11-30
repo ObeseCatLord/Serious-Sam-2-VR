@@ -11155,11 +11155,11 @@ static void drawWeaponWheels() {
 }
 // Name tags ([Multiplayer] Nametags): each other player's name over their
 // head, as QuakeSpasm VR shows them, with a small microphone on the tag while
-// that player talks ([Voice] Indicators). The name is the game's player name
+// that player talks ([Voice] Indicators). The name
+// is the Steam persona name each SS2VR client reports about itself (relayed by
+// the server, multiplayer::personaName), else the game's player name
 // (CPlayerPuppetEntity+0x888, a CString whose first field is its text; read
-// by CPlayerBrainEntity::GetPuppetName, Sam2Game RVA 0xED320). Peers' Steam
-// IDs never reach a client (the game reads only its own Steam persona, to log
-// it at Steam init), so a Steam persona name is not available here.
+// by CPlayerBrainEntity::GetPuppetName, Sam2Game RVA 0xED320).
 // Collected on the game thread (voiceTick); drawn in each eye after the root
 // world, billboarded to the head, world-locked over the body, and sized with
 // distance so a tag stays readable far away. Never for the local player.
@@ -11172,19 +11172,24 @@ struct Nametag {
 static SRWLOCK nametagLock = SRWLOCK_INIT;
 static std::array<Nametag, 18> nametagList{};
 static unsigned nametagCount = 0;
-static void copyPlayerName(void *player, char (&out)[WheelTextMaxLength]) {
+// The tag text: the player's Steam persona name when their SS2VR client sent
+// it (multiplayer::personaName), else the game's player name; both without
+// markup or control characters, in the font's printable ASCII.
+static void copyPlayerName(void *player, uint32_t handle, char (&out)[WheelTextMaxLength]) {
     out[0] = 0;
-    const char *text = nullptr;
-    if (!readableMemory(static_cast<uint8_t *>(player) + 0x888, 4)) return;
-    std::memcpy(&text, static_cast<uint8_t *>(player) + 0x888, 4);
-    unsigned n = 0;
-    for (; text && n + 1 < WheelTextMaxLength && readableMemory(text + n, 1) && text[n]; ++n) {
-        const unsigned char c = static_cast<unsigned char>(text[n]);
-        out[n] = c >= 0x20 && c < 0x7f ? char(c) : '?';
+    char persona[MaxPersonaBytes + 1]{};
+    std::string text;
+    if (multiplayer::personaName(handle, persona, sizeof persona))
+        text = tagText(sanitizePersona(persona), WheelTextMaxLength - 1);
+    if (text.empty()) {
+        const char *name = nullptr;
+        if (!readableMemory(static_cast<uint8_t *>(player) + 0x888, 4)) return;
+        std::memcpy(&name, static_cast<uint8_t *>(player) + 0x888, 4);
+        size_t n = 0;
+        while (name && n < 128 && readableMemory(name + n, 1) && name[n]) ++n;
+        if (name) text = tagText(sanitizePersona(std::string_view(name, n)), WheelTextMaxLength - 1);
     }
-    out[n] = 0;
-    // Trim spaces; Serious Engine colour codes ("^c...") are left as typed.
-    while (n && out[n - 1] == ' ') out[--n] = 0;
+    std::snprintf(out, sizeof out, "%s", text.c_str());
 }
 static void nametagTick(void *p) {
     std::array<Nametag, 18> next{};
@@ -11198,7 +11203,7 @@ static void nametagTick(void *p) {
             baseViewOrigin(player, &view, 0);
             tag.position = view.p;
             tag.positioned = finite(view);
-            copyPlayerName(player, tag.name);
+            copyPlayerName(player, tag.player, tag.name);
             if (!tag.name[0]) std::snprintf(tag.name, sizeof tag.name, "Player");
             if (tag.player) ++count;
         }

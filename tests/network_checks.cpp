@@ -1004,7 +1004,50 @@ static void mixedGameplayOwnershipChecks() {
               decoded.relay.pose.clientNonce == 55 && decoded.relay.pose.serverNonce == 66,
           "existing relay wire carries VR presentation to the desktop capability");
 }
+static void identityChecks() {
+    // Sanitizing: markup, control characters and invalid UTF-8 go; 32 code points.
+    check(sanitizePersona("^cff0000Red^r Sam") == "Red Sam", "colour and style markup stripped");
+    check(sanitizePersona("a^^b") == "a^b", "a doubled caret is one caret");
+    check(sanitizePersona("  tab\tbed\n  x  ") == "tabbed x", "control characters stripped, spaces trimmed");
+    check(sanitizePersona("ok\xff\xc0\x80zz") == "okzz", "invalid and overlong UTF-8 dropped");
+    check(sanitizePersona("\xe2\x80\x8bzw\xc2\x85j") == "zwj", "format and C1 control characters dropped");
+    const std::string longName(40, 'x');
+    check(sanitizePersona(longName).size() == MaxPersonaCodePoints, "cut to 32 code points");
+    std::string kana;
+    for (int i = 0; i < 40; ++i) kana += "\xe3\x82\xab";
+    const auto cut = sanitizePersona(kana);
+    check(cut.size() == 3 * MaxPersonaCodePoints && sanitizePersona(cut) == cut, "UTF-8 cut on code points");
+    check(tagText("Caf\xc3\xa9 Sam", 31) == "Caf? Sam" && tagText("\xe3\x82\xab\xe3\x82\xab", 31).empty(),
+          "tag text is printable ASCII, empty without a letter or digit");
+    // Wire: both kinds round trip; malformed names are refused.
+    Message message{}, decoded{};
+    message.kind = Kind::Identity;
+    message.identity.clientNonce = 1;
+    message.identity.serverNonce = 2;
+    message.identity.steamId = 76561197960287930ull;
+    message.identity.assign("Sam \xc3\xa9");
+    std::string bytes;
+    check(encode(message, bytes) && parse(bytes, decoded) == ParseResult::Valid && decoded.kind == Kind::Identity &&
+              decoded.identity.steamId == 76561197960287930ull && decoded.identity.view() == "Sam \xc3\xa9",
+          "identity round trip");
+    message.kind = Kind::IdentityRelay;
+    message.identityRelay = {message.identity, 0x1234, 3};
+    check(encode(message, bytes) && parse(bytes, decoded) == ParseResult::Valid &&
+              decoded.kind == Kind::IdentityRelay && decoded.identityRelay.subjectAvatar == 0x1234 &&
+              decoded.identityRelay.identity.view() == "Sam \xc3\xa9",
+          "identity relay round trip");
+    message.kind = Kind::Identity;
+    message.identity.assign("bad\nname");
+    check(!encode(message, bytes), "unsanitized names are not sent");
+    message.identity.assign({});
+    message.identity.steamId = 0;
+    check(!encode(message, bytes), "an empty identity is not sent");
+    // An older parser (same wire version, unknown kind) sees these as malformed
+    // and drops them: emulate by checking the kind byte is new.
+    check(uint8_t(Kind::Identity) > uint8_t(Kind::VoiceRelay), "identity kinds are new kinds, not a wire version change");
+}
 int main() {
+    identityChecks();
     mixedGameplayOwnershipChecks();
     observerGestureChecks();
     gestureWireChecks();

@@ -3,6 +3,7 @@
 // Portable SS2 VR multiplayer payloads.  The native adapter owns CString framing,
 // Engine RPC delivery, player lifecycle, inventory, cadence, and server authority.
 #include "math.hpp"
+#include "persona.hpp"
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -32,7 +33,8 @@ constexpr uint64_t MaxPoseAgeMs = 200;
 constexpr uint64_t CapabilityLeaseMs = 1000;
 constexpr uint64_t AuthorityPoseAgeMs = CapabilityLeaseMs;
 
-enum class Kind : uint8_t { Hello = 1, Ack = 2, Pose = 3, Relay = 4, Voice = 5, VoiceRelay = 6 };
+enum class Kind : uint8_t { Hello = 1, Ack = 2, Pose = 3, Relay = 4, Voice = 5, VoiceRelay = 6, Identity = 7,
+                            IdentityRelay = 8 };
 enum class ParseResult : uint8_t { NotMod, Malformed, Valid };
 
 struct Hello {
@@ -148,6 +150,32 @@ struct VoiceRelay {
     uint32_t subjectAvatar = 0;
     uint32_t subjectIncarnation = 0;
 };
+// Name tags: a client names its Steam account (Identity, bound to its
+// negotiated capability by both nonces); the server forwards each to every
+// other negotiated peer (IdentityRelay, recipient's nonces, naming the
+// subject's avatar). Added without a wire version change: builds before these
+// kinds parse them as malformed and drop them (a server logs the first 32),
+// so mixed versions keep working and show game names.
+struct Identity {
+    uint64_t clientNonce = 0, serverNonce = 0;
+    uint64_t steamId = 0;     // SteamID64; 0 when unknown.
+    uint8_t nameBytes = 0;    // sanitizePersona UTF-8 (fixed storage: no heap
+    char name[MaxPersonaBytes]{}; // owner in messages that cross native calls).
+    std::string_view view() const { return {name, nameBytes <= MaxPersonaBytes ? nameBytes : 0u}; }
+    void assign(std::string_view text) {
+        nameBytes = uint8_t(text.size() <= MaxPersonaBytes ? text.size() : 0);
+        std::memcpy(name, text.data(), nameBytes);
+    }
+};
+struct IdentityRelay {
+    Identity identity{};
+    uint32_t subjectAvatar = 0;
+    uint32_t subjectIncarnation = 0;
+};
+inline bool validateIdentity(const Identity &v) {
+    return v.clientNonce && v.serverNonce && v.nameBytes <= MaxPersonaBytes && (v.steamId || v.nameBytes) &&
+           sanitizePersona(v.view()) == v.view();
+}
 inline bool validateVoice(const VoicePacket &v) {
     if (!v.clientNonce || !v.serverNonce || !v.talkspurt || v.frameCount > MaxVoiceFrames ||
         (v.flags & ~(VoiceStart | VoiceEnd)))
@@ -167,6 +195,8 @@ struct Message {
     Relay relay{};
     VoicePacket voice{};
     VoiceRelay voiceRelay{};
+    Identity identity{};
+    IdentityRelay identityRelay{};
 };
 
 inline bool validWeaponId(int16_t id) {
@@ -1064,6 +1094,26 @@ inline bool readVoice(Reader &r, VoicePacket &v) {
     }
     return true;
 }
+inline void writeIdentity(std::vector<uint8_t> &out, const Identity &v) {
+    put64(out, v.clientNonce);
+    put64(out, v.serverNonce);
+    put64(out, v.steamId);
+    put8(out, v.nameBytes);
+    out.insert(out.end(), v.name, v.name + v.nameBytes);
+}
+inline bool readIdentity(Reader &r, Identity &v) {
+    uint8_t length = 0;
+    if (!r.u64(v.clientNonce) || !r.u64(v.serverNonce) || !r.u64(v.steamId) || !r.u8(length) ||
+        length > MaxPersonaBytes)
+        return false;
+    v.nameBytes = length;
+    for (unsigned i = 0; i < length; ++i) {
+        uint8_t c = 0;
+        if (!r.u8(c)) return false;
+        v.name[i] = char(c);
+    }
+    return true;
+}
 } // namespace detail
 
 inline bool encode(const Message &message, std::string &carrier) {
@@ -1111,6 +1161,19 @@ inline bool encode(const Message &message, std::string &carrier) {
         detail::writeVoice(bytes, copy.voiceRelay.voice);
         detail::put32(bytes, copy.voiceRelay.subjectAvatar);
         detail::put32(bytes, copy.voiceRelay.subjectIncarnation);
+        break;
+    case Kind::Identity:
+        if (!validateIdentity(copy.identity))
+            return false;
+        detail::writeIdentity(bytes, copy.identity);
+        break;
+    case Kind::IdentityRelay:
+        if (!copy.identityRelay.subjectAvatar || !copy.identityRelay.subjectIncarnation ||
+            !validateIdentity(copy.identityRelay.identity))
+            return false;
+        detail::writeIdentity(bytes, copy.identityRelay.identity);
+        detail::put32(bytes, copy.identityRelay.subjectAvatar);
+        detail::put32(bytes, copy.identityRelay.subjectIncarnation);
         break;
     default:
         return false;
@@ -1171,6 +1234,18 @@ inline ParseResult parse(std::string_view carrier, Message &message) {
         if (!detail::readVoice(r, parsed.voiceRelay.voice) || !r.u32(parsed.voiceRelay.subjectAvatar) ||
             !r.u32(parsed.voiceRelay.subjectIncarnation) || !parsed.voiceRelay.subjectAvatar ||
             !parsed.voiceRelay.subjectIncarnation || !validateVoice(parsed.voiceRelay.voice))
+            return ParseResult::Malformed;
+        break;
+    case Kind::Identity:
+        parsed.kind = Kind::Identity;
+        if (!detail::readIdentity(r, parsed.identity) || !validateIdentity(parsed.identity))
+            return ParseResult::Malformed;
+        break;
+    case Kind::IdentityRelay:
+        parsed.kind = Kind::IdentityRelay;
+        if (!detail::readIdentity(r, parsed.identityRelay.identity) || !r.u32(parsed.identityRelay.subjectAvatar) ||
+            !r.u32(parsed.identityRelay.subjectIncarnation) || !parsed.identityRelay.subjectAvatar ||
+            !parsed.identityRelay.subjectIncarnation || !validateIdentity(parsed.identityRelay.identity))
             return ParseResult::Malformed;
         break;
     default:
