@@ -5463,8 +5463,55 @@ static bool weaponReacquireWouldFault(void *weapon) {
     }
     return false;
 }
+// The circular saw's engine loop left running with the saw in neither hand (the
+// motor hum). Its engine sound lives on the saw's own sound source (+0xdc), set by
+// its engine-state setter (Sam2Game 0x164df0, state at +0xe4: 0 off, 1 start, 2
+// loop Saw_Engine, 3 spin-down; called from BringUp, OnWeaponBroughtUp, PutDown,
+// OnWeaponPutDown). A saw that leaves the hand slots any other way keeps state 2:
+// - co-op death (likely): the dying puppet re-equips its choices (vfunc 0x240 =
+//   0xf6a50, unnamed; SetNewWeapon 12 and 0 on the dead puppet in the 11-28 log), then the
+//   new puppet gets the start weapon; the saw outlives its puppet, base OnStep finds
+//   the owner again by player index (+0xb8) and re-attaches its sounds (vfunc 0x1a4)
+//   onto the new puppet, still looping, so the hum follows the player;
+// - this adapter's SetCurrentWeapon picks (replaceWeapon) leave the replaced
+//   entity alive in neither hand, and saves restore such a saw (Save_0012).
+// (Both chains are read from the code and the log order, not seen happening: the
+// "Sound file" log names each file once, so no line marks when the hum began.)
+// A saw of a local puppet (IsLocal: the single player, or this client's own
+// player), or of no owner at all (held by nobody), that is in neither of its
+// owner's hand slots for a second is put to state 0 by the game's own setter (it
+// stops the channel). Other players' saws are left to their own clients.
+// Simulation thread.
+using SawEngineState = void(__thiscall *)(void *, int);
+static SawEngineState sawEngineState = nullptr;
+static void releaseStraySaw(void *weapon, uint32_t handle) {
+    struct Stray { uint32_t handle = 0; uint64_t since = 0; };
+    static Stray strays[8];
+    if (!sawEngineState || !sawVtable || !resolve || !handle || resolve(handle) != weapon ||
+        !readableMemory(weapon, 0xe8) || primaryField(weapon, 0) != sawVtable) return;
+    void *owner = resolve(primaryField(weapon, 0x28));
+    const bool running = primaryField(weapon, 0xe4) != 0;
+    const bool held = owner && (nativeHandle(owner, 0) == handle || nativeHandle(owner, 1) == handle);
+    Stray *slot = nullptr, *free = nullptr;
+    for (auto &s : strays) {
+        if (s.handle == handle) slot = &s;
+        else if (!free && (!s.handle || !resolve(s.handle))) free = &s;
+    }
+    if (!running || held || (owner && !local(owner))) { if (slot) *slot = {}; return; }
+    const uint64_t now = GetTickCount64();
+    if (!slot) { if (free) *free = {handle, now}; return; }
+    if (now - slot->since < 1000) return;
+    *slot = {};
+    void *source = resolve(primaryField(weapon, 0xdc)); // The setter uses source+0x50 unchecked.
+    if (!source || !readableMemory(source, 0x54) || !primaryField(source, 0x50)) return;
+    sawEngineState(weapon, 0);
+    static unsigned logged = 0;
+    if (logged++ < 8) log("Saw engine stopped: saw %08x in neither hand of its owner (%s, player=%d)", handle,
+                          owner ? "local" : "none", int(primaryField(weapon, 0xb8)));
+}
 static void __fastcall baseWeaponStep(void *weapon,void *) {
     if (weaponReacquireWouldFault(weapon)) return;
+    const uint32_t weaponHandle = pointerHandle ? pointerHandle(weapon) : 0; // The step may delete it.
     const auto caller=reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     auto *parent=zoomContext;
     MeleeStepFrame step;
@@ -5487,6 +5534,8 @@ static void __fastcall baseWeaponStep(void *weapon,void *) {
             nativeInputFailed();
         }
     });
+    withNativeFinally([&] { releaseStraySaw(weapon, weaponHandle); },
+        [](bool aborted) noexcept { if (aborted) nativeInputFailed(); });
 }
 static int __fastcall sniperFire(void *weapon,void *,float interval) {
     int result=0;
@@ -11667,6 +11716,24 @@ static void __fastcall soundListener(void *list, void *, float a, float b, const
     }
     originalSoundListener(list, a, b, placement, velocity);
 }
+// The saw engine guard's verdict (backstop to releaseStraySaw): a loop on a sound
+// source owned by the local player (CAspect owner, source+0x48: the saw's sources
+// are attached to its owner puppet) whose saw is in neither hand. Only the pointer
+// is compared: an owner from before a respawn may be gone. Single player keeps
+// the earlier rule for loops of any other owner or none: no saw in either hand.
+static void *sawGuardPlayer = nullptr;
+static bool sawGuardHeld = false;
+static bool sawLoopStray(void *source) {
+    void *player = sawGuardPlayer;
+    if (!player || !resolve) return false;
+    if (!source || primaryField(source, 0x48) != uint32_t(reinterpret_cast<uintptr_t>(player)))
+        return singlePlayer() && !sawGuardHeld;
+    for (const int hand : {0, 1}) {
+        void *w = heldHandle(player, hand) ? resolve(heldHandle(player, hand)) : nullptr;
+        if (w && sawVtable && primaryField(w, 0) == sawVtable && resolve(primaryField(w, 0xdc)) == source) return false;
+    }
+    return true;
+}
 static void maintainSpatialAudio() {
     LARGE_INTEGER sectionStart{}; QueryPerformanceCounter(&sectionStart);
     struct Section { LARGE_INTEGER start; ~Section() { notePerfSection(6, start); } } section{sectionStart};
@@ -11675,8 +11742,9 @@ static void maintainSpatialAudio() {
     spatial_audio::frame();
     spatial_audio::holdMusic(settings.filmsSilenceMusic && menus::levelFilmShowing());
     const auto s = copySnapshot();
-    spatial_audio::guardSawEngine(singlePlayer() && s.initialized && livePlayer(s),
-                                  s.ui.currentWeapon[0] == 0 || s.ui.currentWeapon[1] == 0);
+    sawGuardPlayer = s.initialized ? livePlayer(s) : nullptr;
+    sawGuardHeld = s.ui.currentWeapon[0] == 0 || s.ui.currentWeapon[1] == 0;
+    spatial_audio::guardSawEngine(sawGuardPlayer && (singlePlayer() || local(sawGuardPlayer)), sawLoopStray);
 }
 // [Render] DrawDistance: the game lowers model detail and culls small objects by
 // distance (ren_fLODBias, clamped 0..4: larger is coarser) and draws clutter out to
@@ -13759,6 +13827,7 @@ bool attach(bool headless) {
     weaponReacquireTarget[0] = reinterpret_cast<uintptr_t>(g)+0x49fa0;
     weaponReacquireTarget[1] = reinterpret_cast<uintptr_t>(g)+0x49ae0;
     sawVtable = reinterpret_cast<uintptr_t>(g)+0x2cdd10;
+    sawEngineState = reinterpret_cast<SawEngineState>(reinterpret_cast<uintptr_t>(g)+0x164df0);
     sawReleaseReturn = reinterpret_cast<uintptr_t>(g)+0x165498;
     weaponHeldReturn = reinterpret_cast<uintptr_t>(g)+0xf6f1f;
     baseHeldReturn[0] = reinterpret_cast<uintptr_t>(g)+0x4ef8b;

@@ -225,7 +225,9 @@ bool noteSoundFile(void *sound, unsigned long flags, const char *via) {
 }
 // The circular saw's engine loop left playing with no saw in hand (a constant
 // motor-like hum at the player, restored by saves too): channels that start it
-// are noted and stopped when the local player holds no saw (guardSawEngine).
+// are noted with their sound source and stopped when the caller's verdict says the
+// loop is the local player's and its saw is not in hand (guardSawEngine; the game
+// side stops such a saw first, engine.cpp releaseStraySaw: this is the backstop).
 // A noted channel lives inside an entity (the saw's sound source), which a level
 // change or a co-op respawn frees: its slot is cleared by the channel's own
 // destructor (~CSoundChannel), since freed heap memory stays readable and
@@ -239,7 +241,11 @@ ChannelPlaying channelPlaying = nullptr;
 ChannelSound channelSound = nullptr;
 ChannelStop channelStop = nullptr;
 ChannelDestroy originalChannelDestroy = nullptr;
-struct SawChannel { void *channel = nullptr, *sound = nullptr; uint64_t unheldSince = 0; };
+// The CSoundSource that started it (CSoundSource::Play forwards to its own channel
+// at source+0x50; ~CSoundSource runs ~CSoundChannel first, so a noted source lives
+// as long as its slot), or null for a channel played directly.
+struct SawChannel { void *channel = nullptr, *sound = nullptr, *source = nullptr; uint64_t unheldSince = 0; };
+thread_local void *playingSource = nullptr; // Inside CSoundSource::Play.
 SawChannel sawChannels[8];
 void __fastcall channelDestroy(void *self, void *edx) {
     AcquireSRWLockExclusive(&namesLock);
@@ -247,23 +253,28 @@ void __fastcall channelDestroy(void *self, void *edx) {
     ReleaseSRWLockExclusive(&namesLock);
     originalChannelDestroy(self, edx);
 }
-void noteSawChannel(void *channel, void *sound) {
+void noteSawChannel(void *channel, void *sound, void *source) {
     if (!originalChannelDestroy) return; // Its lifetime could not be followed.
     AcquireSRWLockExclusive(&namesLock);
     SawChannel *slot = nullptr;
     for (auto &c : sawChannels) if (c.channel == channel) slot = &c;
     for (auto &c : sawChannels) if (!slot && !c.channel) slot = &c;
-    if (slot) *slot = {channel, sound, 0};
+    if (slot) *slot = {channel, sound, source, 0};
     ReleaseSRWLockExclusive(&namesLock);
 }
 void __fastcall sourceSoundPlay(void *self, void *edx, void *sound, unsigned long flags) {
     noteSoundFile(sound, flags, "source");
+    void *outer = playingSource;
+    playingSource = self;
     originalSourceSoundPlay(self, edx, sound, flags);
+    playingSource = outer;
 }
 void __fastcall channelSoundPlay(void *self, void *edx, void *sound, unsigned long flags) {
     const bool saw = noteSoundFile(sound, flags, "channel");
     originalChannelSoundPlay(self, edx, sound, flags);
-    if (saw && (flags & 1)) noteSawChannel(self, sound); // A looping saw engine.
+    void *source = playingSource && readableMemory(playingSource, 0x54) &&
+                   *reinterpret_cast<void *const *>(static_cast<uint8_t *>(playingSource) + 0x50) == self ? playingSource : nullptr;
+    if (saw && (flags & 1)) noteSawChannel(self, sound, source); // A looping saw engine.
 }
 // Level music held silent (holdMusic): CSoundChannel::Update(float) is how the
 // engine sets each channel's volume every mixer update (Engine 1A1090, thiscall):
@@ -521,7 +532,7 @@ void holdMusic(bool hold) {
     musicGain.store(gain, std::memory_order_relaxed);
 }
 
-void guardSawEngine(bool active, bool sawHeld) {
+void guardSawEngine(bool active, SawStray stray) {
     if (!channelPlaying || !channelSound || !channelStop) return;
     const uint64_t now = GetTickCount64();
     SawChannel pending[8];
@@ -532,12 +543,12 @@ void guardSawEngine(bool active, bool sawHeld) {
         if (!c.channel) continue;
         bool drop = !readableMemory(c.channel, 0x20) || !channelPlaying(c.channel, nullptr) ||
                     channelSound(c.channel, nullptr) != c.sound;
-        if (!drop && active && !sawHeld) {
+        if (!drop && active && stray && stray(c.source)) {
             if (!c.unheldSince) c.unheldSince = now;
             else if (now - c.unheldSince > 1000) {
                 channelStop(c.channel, nullptr);
                 static unsigned logged = 0;
-                if (logged++ < 8) log("Saw engine loop stopped: no saw in hand");
+                if (logged++ < 8) log("Saw engine loop stopped: no saw in hand (source %p)", c.source);
                 drop = true;
             }
         } else c.unheldSince = 0;
