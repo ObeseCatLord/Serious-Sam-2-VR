@@ -26,6 +26,8 @@ struct VrSettings {
     bool singlePassLazyState = true;   // Half state kept on the device between consecutive pass draws.
     bool waterMirror = false; // Water reflects a mirrored render of the world (else the surroundings cube, the default).
     float waterMirrorScale = .5f; // That render's size, as a fraction of an eye's.
+    int lensFlares = 1; // In VR: 0 none, 1 only the glow at the light, 2 the game's own (its rings follow the head).
+    float lensFlareStrength = .5f; // In VR: the flares' brightness, 0 to 1 (1 = the game's own).
     int shadowRefreshFrames = 1; // A caster with an unchanged light projection is rendered anew every this many frames.
     bool shadowReuse = true; // Dynamic shadow images rendered once per frame and reused for the second eye.
     bool desktopWorld = false; // Also draw the world into the desktop window on VR frames (costs a third render).
@@ -95,6 +97,8 @@ struct VrSettings {
     bool physicalMelee = false; // Unique-saw single-player integration gate.
     bool headFade = false;
     bool remoteHeadTracking = true;
+    // [Multiplayer] Nametags: names over other players' heads, with a mic while they talk.
+    bool nametags = true;
     float headRadius = .12f, headClearanceMargin = .05f;
     Pose gripOffset[WeaponCount];
     // Hand-held weapon model scale: [Weapons] Scale (0 = automatic, matching the

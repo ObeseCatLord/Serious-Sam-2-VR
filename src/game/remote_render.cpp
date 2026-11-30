@@ -8,6 +8,7 @@
 #include "common/model_tree.hpp"
 #include "common/head_palette.hpp"
 #include "common/arm_ik.hpp"
+#include "common/remote_avatar.hpp"
 #include "common/palette_provenance.hpp"
 #include "common/presentation_identity.hpp"
 #include "common/frame_policy.hpp"
@@ -105,6 +106,30 @@ struct ArmWeaponDelta {
 };
 static std::array<std::array<ArmWeaponDelta, 2>, MaxBindings> armWeaponDeltas{};
 static uint32_t scopeName = 0, scopeBoneName = 0;
+// The pose a remote VR player's body shows (remote_avatar.hpp): rooted at the
+// native head, then smoothed per player. Simulation thread only (freezePair).
+static std::array<std::pair<uint32_t, AvatarSmoother>, MaxBindings> avatarSmoothers{};
+static AvatarPose avatarPose(const network::PosePacket &pose) {
+    return rootAvatarAtHead(AvatarPose{pose.head, {pose.grip[0], pose.grip[1]}});
+}
+static void showAvatarPose(network::PosePacket &pose, const AvatarPose &shown) {
+    pose.head = shown.head;
+    pose.grip[0] = shown.grip[0];
+    pose.grip[1] = shown.grip[1];
+}
+static void smoothAvatarPose(uint32_t player, uint32_t incarnation, network::PosePacket &pose) {
+    LARGE_INTEGER counter{}, frequency{};
+    QueryPerformanceCounter(&counter);
+    QueryPerformanceFrequency(&frequency);
+    const double now = frequency.QuadPart ? double(counter.QuadPart) / double(frequency.QuadPart) : 0;
+    auto *slot = &avatarSmoothers[0];
+    for (auto &candidate : avatarSmoothers)
+        if (candidate.first == player) { slot = &candidate; break; }
+        else if (candidate.second.seconds < slot->second.seconds) slot = &candidate; // Least recently used.
+    if (slot->first != player) *slot = {player, {}};
+    showAvatarPose(pose, slot->second.step(avatarPose(pose), pose.validMask, player, incarnation,
+                                           pose.trackingGeneration, now));
+}
 static bool headTrackingEnabled = false;
 static bool rideObservationEnabled = false;
 static bool rideGripEnabled=false,rideDiagnosticEnabled=false;
@@ -466,6 +491,7 @@ static void postModelPassBody(const multiplayer::PresentationReadGuard& presenta
             if (!player)
                 continue;
             sample = presentationGuard.sample(binding.playerHandle);
+            showAvatarPose(sample.pose, avatarPose(sample.pose));
         }
         const bool current=currentBinding(binding, sample, player, frozenPair ? &presentationGuard : nullptr);
         if(modelInvalidated)return;
@@ -562,6 +588,36 @@ struct HeadPassStorage {
     std::vector<PaletteBone> boneViews;
     std::vector<uint8_t> ownersUsed;
 };
+// The posed Head joint of a body (owner) in world space: canonical (skinning)
+// x bind, as poseArms reads its arm joints. The head turns about this point
+// only, so the neck never stretches.
+static bool headPivot(size_t owner, std::span<const NativeBone> bones, std::span<const PaletteBone> boneViews,
+                      std::span<const Matrix34> worlds, Vec3 &out) {
+    if (!headName || owner >= worlds.size() || boneViews.size() != bones.size()) return false;
+    size_t head = bones.size();
+    for (size_t b = 0; b < boneViews.size(); ++b)
+        if (boneViews[b].owner == int32_t(owner) && boneViews[b].named && boneViews[b].name == headName) head = b;
+    if (head == bones.size() || !bones[head].definition ||
+        !readableMemory(static_cast<const uint8_t *>(bones[head].definition) + 0x48, sizeof(Matrix34)))
+        return false;
+    void *evaluated = nullptr;
+    Matrix34 *canonical = nullptr;
+    int32_t canonicalCount = 0;
+    std::memcpy(&evaluated, reinterpret_cast<void *>(engineBase + 0x2eab68), 4);
+    if (!readableMemory(evaluated, 0x28)) return false;
+    std::memcpy(&canonical, static_cast<uint8_t *>(evaluated) + 0x20, 4);
+    std::memcpy(&canonicalCount, static_cast<uint8_t *>(evaluated) + 0x24, 4);
+    if (canonicalCount < int32_t(bones.size()) || size_t(canonicalCount) > MaxNativeBones ||
+        !readableMemory(canonical + head, sizeof(Matrix34)))
+        return false;
+    Matrix34 inverseBind, bind;
+    std::memcpy(&inverseBind, static_cast<const uint8_t *>(bones[head].definition) + 0x48, sizeof(Matrix34));
+    if (!affineInverse(inverseBind, bind)) return false;
+    const Matrix34 frame = affineMultiply(canonical[head], bind);
+    if (!finiteMatrix(frame)) return false;
+    out = matrixApply(worlds[owner], matrixTranslation(frame));
+    return std::isfinite(out.x + out.y + out.z);
+}
 // Networked VRIK: each arm of a remote VR player's body reaches for that
 // player's tracked hand. A hand holding a weapon follows it (the bones move as
 // the model pass moved the weapon, so the hand keeps its native hold); an
@@ -748,9 +804,13 @@ static void postPaletteBody(const multiplayer::PresentationReadGuard& presentati
         if (ownersUsed[owner]) { paletteFault(); return; }
         ownersUsed[owner] = 1;
         const auto &pose = entry.binding.sample.pose;
-        if ((pose.validMask & 1) && !identityTrackingDelta(pose.head)) {
+        Vec3 pivot{};
+        if ((pose.validMask & 1) && !identityTrackingDelta(pose.head) &&
+            headPivot(owner, bones, boneViews, worlds, pivot)) {
+            // Rotation only (the pose is rooted at the head, remote_avatar.hpp),
+            // in the body's frame, about the Head joint.
             const auto result = retargetHeadPalette(boneViews, mappings, drawOwners, worlds, int32_t(owner), headName,
-                                                    entry.body, pose.head, changed, next);
+                                                    Pose{entry.body.q, pivot}, Pose{pose.head.q, {}}, changed, next);
             if (result == HeadPaletteResult::Invalid) { paletteFault(); return; }
             if (result == HeadPaletteResult::Changed) {
                 changedHead = true;
@@ -2187,6 +2247,7 @@ uint32_t freezePair(uint32_t localPlayer) {
                     continue;
                 }
                 entry.binding.sample = sample;
+                smoothAvatarPose(entry.binding.playerHandle, sample.incarnation, entry.binding.sample.pose);
                 void *player = nullptr;
                 entry.bodyValid = currentBinding(entry.binding, sample, player, &guard) &&
                                   bodyAnchor(player, entry.binding.rider, entry.body);
@@ -2216,6 +2277,15 @@ bool commitPair(Slot &slot, const Request &request, bool localEligible, uint32_t
     return committed;
 }
 
+bool frozenBodyAnchor(uint32_t player, Pose &body) noexcept {
+    if (!frozenPair || !currentFrozenOwner || !player) return false;
+    for (const auto &entry : frozen)
+        if (entry.bodyValid && entry.binding.playerHandle == player && finite(entry.body)) {
+            body = entry.body;
+            return true;
+        }
+    return false;
+}
 void useFrozenPair(bool enabled) {
     frozenPair = enabled;
 }

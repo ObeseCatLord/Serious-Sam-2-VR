@@ -86,6 +86,11 @@ int main() {
     pose.validMask = 7; pose.nativeWeaponId[0] = pose.nativeWeaponId[1] = 13;
     MuzzleBinding binding{10,10,10,4,4,30,30,30,31,13,0,true,true,true,true,1000,900};
     check(eligibleAuthorityMuzzle(pose, binding), "Valid native authoritative hand rejected");
+    {
+        // A pose one internet send cycle old (stop-and-wait ACK, 250 ms) still aims the shot.
+        auto late = binding; late.nowMs = late.receivedMs + 250;
+        check(eligibleAuthorityMuzzle(pose, late), "Authoritative hand rejected one send cycle late");
+    }
     for (unsigned hand = 0; hand < 2; ++hand) {
         auto b = binding; b.hand = hand;
         auto p = pose; p.validMask &= uint8_t(~(2u << hand));
@@ -102,7 +107,7 @@ int main() {
         case 3: b.otherHandle = b.handle; break;
         case 4: b.currentHandle++; break;
         case 5: b.boundHandle++; break;
-        case 6: b.receivedMs = 799; break;
+        case 6: b.nowMs = b.receivedMs + network::AuthorityPoseAgeMs + 1; break;
         case 7: b.receivedMs = 1001; break;
         case 8: b.peerValid = false; break;
         case 9: b.sampleValid = false; break;

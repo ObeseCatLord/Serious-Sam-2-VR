@@ -1,6 +1,7 @@
 #include "hook_memory.hpp"
 #include "single_pass.hpp"
 #include "common/shader_patch.hpp"
+#include "common/screen_grab.hpp"
 #include "common/water_reflection.hpp"
 #include "common/water_mirror.hpp"
 #include "water_mirror.hpp"
@@ -907,84 +908,122 @@ bool waterDraw() noexcept {
 // Reflective materials: the view position (object space) per eye, from the
 // centre camera's plus the eye's world offset turned into the object's space by
 // its object-to-absolute rows. Restored after the draw.
-// Right-eye twins of engine screen grabs (render thread). Each key texture is
-// held (AddRef) so its address cannot be reused by another texture while it
-// maps to a twin; all go with the device's other resources.
-struct GrabTwin { IDirect3DTexture9 *texture = nullptr, *twin = nullptr; IDirect3DSurface9 *surface = nullptr, *level = nullptr; bool fresh = false; };
-static GrabTwin grabTwins[8];
+// Right-eye twins of engine screen grabs (render thread; common/screen_grab.hpp).
+// Each key texture is held (AddRef) so its address cannot be reused by another
+// texture while it maps to a twin; all go with the device's other resources.
+// `twin` is null for a grab that cannot have one; `current` says the twin holds
+// the right eye's image of the grab's latest copy.
+struct GrabTwin { IDirect3DTexture9 *texture = nullptr, *twin = nullptr; IDirect3DSurface9 *surface = nullptr, *level = nullptr;
+                  bool current = false; uint64_t used = 0; };
+static GrabTwin grabTwins[48]; // The engine keeps a pool of power-of-two grabs by size (V1071: 9 within a minute).
 static unsigned grabTwinCount = 0;
+static uint64_t grabClock = 0;
+// Samplers looked at per draw (every grab seen sits on sampler 2; one GetTexture each, per pass draw).
+constexpr DWORD GrabSamplers = 8;
+static void releaseGrabTwin(GrabTwin &g) noexcept {
+    if (g.surface) g.surface->Release();
+    if (g.twin) g.twin->Release();
+    if (g.texture) g.texture->Release();
+    g = {};
+}
 static void releaseGrabTwins() noexcept {
-    for (unsigned i = 0; i < grabTwinCount; ++i) {
-        auto &g = grabTwins[i];
-        if (g.surface) g.surface->Release();
-        if (g.twin) g.twin->Release();
-        if (g.texture) g.texture->Release();
-        g = {};
-    }
+    for (unsigned i = 0; i < grabTwinCount; ++i) releaseGrabTwin(grabTwins[i]);
     grabTwinCount = 0;
+}
+static GrabTwin *grabOf(IDirect3DSurface9 *level) noexcept {
+    for (unsigned i = 0; i < grabTwinCount; ++i)
+        if (grabTwins[i].level == level) return &grabTwins[i];
+    return nullptr;
 }
 IDirect3DSurface9 *grabTwinSurface(IDirect3DDevice9 *d, IDirect3DSurface9 *target) noexcept {
     if (!d || !target) return nullptr;
+    if (GrabTwin *known = grabOf(target)) return known->surface;
     IDirect3DTexture9 *texture = nullptr;
     if (FAILED(target->GetContainer(__uuidof(IDirect3DTexture9), reinterpret_cast<void **>(&texture))) || !texture) return nullptr;
-    for (unsigned i = 0; i < grabTwinCount; ++i)
-        if (grabTwins[i].texture == texture) { texture->Release(); grabTwins[i].fresh = true; return grabTwins[i].surface; }
     D3DSURFACE_DESC desc{};
     IDirect3DSurface9 *level = nullptr;
-    const bool single = texture->GetLevelCount() == 1 && SUCCEEDED(texture->GetSurfaceLevel(0, &level)) && level == target;
+    const bool first = SUCCEEDED(texture->GetSurfaceLevel(0, &level)) && level == target;
     if (level) level->Release();
-    if (!single || FAILED(target->GetDesc(&desc)) || !(desc.Usage & D3DUSAGE_RENDERTARGET) || desc.Pool != D3DPOOL_DEFAULT) {
-        texture->Release();
-        return nullptr;
+    if (!first || FAILED(target->GetDesc(&desc))) { texture->Release(); return nullptr; } // Draws sample level 0 grabs only.
+    if (grabTwinCount == std::size(grabTwins)) { // The one copied longest ago makes room (never all: others are in use this frame).
+        unsigned oldest = 0;
+        for (unsigned i = 1; i < grabTwinCount; ++i)
+            if (grabTwins[i].used < grabTwins[oldest].used) oldest = i;
+        releaseGrabTwin(grabTwins[oldest]);
+        grabTwins[oldest] = grabTwins[--grabTwinCount];
+        grabTwins[grabTwinCount] = {};
     }
-    if (grabTwinCount == std::size(grabTwins)) releaseGrabTwins(); // New grabs each level: start over.
     GrabTwin g{texture};
     g.level = target; // Compared only (the key texture's reference keeps it alive).
-    g.fresh = true;
-    if (FAILED(d->CreateTexture(desc.Width, desc.Height, 1, D3DUSAGE_RENDERTARGET, desc.Format, D3DPOOL_DEFAULT, &g.twin, nullptr)) ||
+    const bool eligible = texture->GetLevelCount() == 1 && (desc.Usage & D3DUSAGE_RENDERTARGET) && desc.Pool == D3DPOOL_DEFAULT;
+    if (!eligible || FAILED(d->CreateTexture(desc.Width, desc.Height, 1, D3DUSAGE_RENDERTARGET, desc.Format, D3DPOOL_DEFAULT, &g.twin, nullptr)) ||
         FAILED(g.twin->GetSurfaceLevel(0, &g.surface))) {
         if (g.twin) g.twin->Release();
-        texture->Release();
-        return nullptr;
+        g.twin = nullptr; g.surface = nullptr; // Kept: its draws get the neutral image, not the left eye's.
     }
     static unsigned traced = 0;
-    if (traced++ < 16) log("Single pass right-eye screen grab %ux%u format=%d", desc.Width, desc.Height, int(desc.Format));
+    if (traced++ < 32)
+        log("Single pass right-eye screen grab %ux%u format=%d%s", desc.Width, desc.Height, int(desc.Format),
+            g.twin ? "" : " cannot have a twin (neutral image for its draws)");
     grabTwins[grabTwinCount++] = g;
     return g.surface;
 }
-// Whether a fresh grab is bound to any sampler (such draws need per-eye regions).
+// Whether a screen grab is bound to any sampler (such draws need per-eye regions).
 static bool grabBound(IDirect3DDevice9 *d) noexcept {
     if (!grabTwinCount) return false;
     bool found = false;
-    for (DWORD s = 0; s < 8 && !found; ++s) {
+    for (DWORD s = 0; s < GrabSamplers && !found; ++s) {
         IDirect3DBaseTexture9 *bound = nullptr;
         if (FAILED(d->GetTexture(s, &bound)) || !bound) continue;
         for (unsigned i = 0; i < grabTwinCount && !found; ++i)
-            found = grabTwins[i].fresh && static_cast<IDirect3DBaseTexture9 *>(grabTwins[i].texture) == bound;
+            found = static_cast<IDirect3DBaseTexture9 *>(grabTwins[i].texture) == bound;
         bound->Release();
     }
     return found;
 }
-// While a stereo draw samples a grabbed screen image, the right eye's regions
-// sample its twin (the right eye's own image) instead of the left eye's.
+// While a draw of the pass samples a grabbed screen image, the right eye's
+// regions sample its twin (the right eye's own image) instead of the left
+// eye's. A grab whose twin is not current is replaced by the neutral image for
+// both eyes: never one eye's view in the other.
 struct GrabTwinScope {
     IDirect3DDevice9 *d = nullptr;
     DWORD stage[4]{};
     IDirect3DTexture9 *left[4]{}, *right[4]{};
     unsigned count = 0, applied = 0;
+    NeutralImages neutral;
     GrabTwinScope(IDirect3DDevice9 *device, bool stereo) noexcept {
-        if (!stereo || !grabTwinCount) return;
+        if (!grabTwinCount) return;
         d = device;
-        for (DWORD s = 0; s < 8 && count < 4; ++s) {
+        // Lab (SS2VR_LAB_GRAB_TRACE=1): which programs sample which grabs.
+        static const bool trace = [] { wchar_t v[2]{}; return GetEnvironmentVariableW(L"SS2VR_LAB_GRAB_TRACE", v, 2) == 1 && v[0] == L'1'; }();
+        uint32_t without = 0;
+        for (DWORD s = 0; s < GrabSamplers; ++s) {
             IDirect3DBaseTexture9 *bound = nullptr;
             if (FAILED(d->GetTexture(s, &bound)) || !bound) continue;
-            for (unsigned i = 0; i < grabTwinCount; ++i)
-                if (grabTwins[i].fresh && static_cast<IDirect3DBaseTexture9 *>(grabTwins[i].texture) == bound) {
-                    stage[count] = s; left[count] = grabTwins[i].texture; right[count] = grabTwins[i].twin; ++count;
-                    break;
+            for (unsigned i = 0; i < grabTwinCount; ++i) {
+                const GrabTwin &g = grabTwins[i];
+                if (static_cast<IDirect3DBaseTexture9 *>(g.texture) != bound) continue;
+                const bool shown = screen_grab::sourceFor(1, g.twin != nullptr, g.current) == screen_grab::Source::Twin && count < 4;
+                if (shown) { stage[count] = s; left[count] = g.texture; right[count] = g.twin; ++count; }
+                else without |= 1u << s;
+                static uint64_t seen[64]; static unsigned traced = 0;
+                if ((trace || !shown) && traced < (trace ? 64u : 12u)) {
+                    const uint32_t hash = enginePixelShader ? pixelInfo(enginePixelShader).hash : 0u;
+                    const uint64_t key = (uint64_t(hash) << 16) ^ (uint64_t(s) << 8) ^ (stereo ? 1u : 0u) ^ (shown ? 2u : 0u) ^ (waterDraw() ? 4u : 0u) ^
+                                         (uint64_t(reinterpret_cast<uintptr_t>(g.texture)) << 32);
+                    if (std::find(seen, seen + traced, key) == seen + traced) {
+                        seen[traced++] = key;
+                        D3DSURFACE_DESC desc{}; g.texture->GetLevelDesc(0, &desc);
+                        log("Screen grab %ux%u format=%d on sampler %lu of program %08x: %s (twin=%d current=%d stereo=%d water=%d set=%d)",
+                            desc.Width, desc.Height, int(desc.Format), s, hash, shown ? "each eye its own image" : "neutral image, no right-eye image",
+                            int(g.twin != nullptr), int(g.current), int(stereo), int(waterDraw()), waterSetOf(engineShader));
+                    }
                 }
+                break;
+            }
             bound->Release();
         }
+        if (without) neutral.bind(d, without);
     }
     void eye(unsigned e) noexcept {
         const unsigned want = e & 1;
@@ -992,7 +1031,7 @@ struct GrabTwinScope {
         for (unsigned i = 0; i < count; ++i) d->SetTexture(stage[i], want ? right[i] : left[i]);
         applied = want;
     }
-    ~GrabTwinScope() { eye(0); }
+    ~GrabTwinScope() { if (d) { eye(0); neutral.restore(d); } }
 };
 struct ReflectionViewScope {
     IDirect3DDevice9 *d;
@@ -1618,6 +1657,15 @@ void setMainView(const float *v) noexcept {
     mainCameraValid = std::isfinite(mainCamera[0] + mainCamera[1] + mainCamera[2]);
 }
 IDirect3DSurface9 *grabTwin(IDirect3DDevice9 *d, IDirect3DSurface9 *target) noexcept { return grabTwinSurface(d, target); }
+void grabCopied(IDirect3DSurface9 *target, bool twinFilled, long w, long h) noexcept {
+    GrabTwin *g = grabOf(target);
+    if (!g) return;
+    static unsigned traced = 0;
+    if (g->current != twinFilled && traced < 12 && ++traced)
+        log("Screen grab %p right-eye image %s (copy of %ldx%ld)", static_cast<void *>(g->texture), twinFilled ? "current" : "out of date", w, h);
+    g->current = twinFilled;
+    g->used = ++grabClock;
+}
 void releaseDeviceResources() noexcept {
     releaseGrabTwins();
     // D3DPOOL_DEFAULT resources must be gone before IDirect3DDevice9::Reset; all
@@ -1740,7 +1788,7 @@ void afterRenderTarget(IDirect3DDevice9 *d, DWORD index, IDirect3DSurface9 *targ
     // The engine drawing into a grabbed image (not a whole-screen copy): its
     // right-eye twin is stale until the next copy, so both eyes use the image.
     for (unsigned i = 0; target && i < grabTwinCount; ++i)
-        if (grabTwins[i].level == target) grabTwins[i].fresh = false;
+        if (grabTwins[i].level == target) grabTwins[i].current = false;
     if (!active || index || !target || mirroring) return;
     // SetRenderTarget resets the viewport and scissor rectangle to the target;
     // the wide target stands in for an eye-sized one.

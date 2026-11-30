@@ -46,6 +46,9 @@ bool claimRideGpuAttempt(const RideMainDrawCopy &copy) noexcept;
 void recordRideMainDraw(const RideMainDrawCopy &copy,const RideDrawGpuCopy *gpu=nullptr) noexcept;
 ScopeRasterStatus copyScopeRaster(void *instance, Matrix34 &affine, ScopeSurfaceLayout &layout);
 
+// The native anchor (eye place) the current frozen pair poses a remote VR
+// player's body at; false outside a pair or for players without a VR pose.
+bool frozenBodyAnchor(uint32_t player, Pose &body) noexcept;
 // Called on the simulation thread after the original CPlayerOnStep.
 void observePlayer(void *player);
 void invalidatePlayer(void *player);

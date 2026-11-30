@@ -20,6 +20,7 @@
 #include "hud_wrist.hpp"
 #include "single_pass.hpp"
 #include "water_mirror.hpp"
+#include "../common/screen_grab.hpp"
 #include "env_probe.hpp"
 #include "common/env_probe.hpp"
 #include "scope_gpu.hpp"
@@ -1964,17 +1965,33 @@ static HRESULT WINAPI stretch(IDirect3DDevice9 *d, IDirect3DSurface9 *source, co
                               IDirect3DSurface9 *target, const RECT *targetRect,
                               D3DTEXTUREFILTERTYPE filter) {
     scopeGpuOutput(d);
-    // The engine's whole-screen copies (bloom's source, the water's screen image)
-    // during the single pass come from the double-wide target: both eyes side by
-    // side, which every eye then showed squeezed into its own view (a faint
-    // second scene split at each eye's centre, fixed to the head). One eye's
-    // half is copied instead; blurred glow tolerates the other eye's image.
+    // The engine's screen copies (bloom's source, the water's image of what lies
+    // under it, haze, glass) during the single pass come from the double-wide
+    // target: both eyes side by side, which every eye then showed squeezed into
+    // its own view (a faint second scene split at each eye's centre, fixed to the
+    // head). One eye's half is copied instead (common/screen_grab.hpp). The
+    // engine also copies only an object's screen rectangle: that is the left
+    // eye's pixels as asked, and the same rectangle of the right eye's half
+    // belongs in the grab's twin. (Until V1071 only whole-screen copies had a
+    // twin: the right eye saw those objects filled with a rectangle of the left
+    // eye's view, which moved with the head.)
+    // Lab (SS2VR_LAB_GRAB_PARTS=0): rectangle copies as before, to compare;
+    // =2: their twins are never filled, which shows the neutral image in their place.
+    static const wchar_t labPartsMode = [] { wchar_t v[2]{}; return GetEnvironmentVariableW(L"SS2VR_LAB_GRAB_PARTS", v, 2) == 1 ? v[0] : L'1'; }();
+    static const bool labParts = labPartsMode != L'0';
+    const bool labUnfilled = labPartsMode == L'2' && sourceRect;
     RECT half{};
-    if (activeEye >= 0 && !sourceRect && width && height) {
+    screen_grab::Plan plan{};
+    bool perEye = false;
+    const bool tracked = labParts || !sourceRect;
+    if (activeEye >= 0 && width && height && tracked) {
         D3DSURFACE_DESC desc{};
         IDirect3DSurface9 *resolved = eyeSurface(source);
-        if (resolved && SUCCEEDED(resolved->GetDesc(&desc)) && desc.Width == 2 * width && desc.Height == height) {
-            half = {0, 0, LONG(width), LONG(height)};
+        const screen_grab::Rect asked = sourceRect ? screen_grab::Rect{sourceRect->left, sourceRect->top, sourceRect->right, sourceRect->bottom} : screen_grab::Rect{};
+        if (resolved && SUCCEEDED(resolved->GetDesc(&desc)) &&
+            screen_grab::plan(desc.Width, desc.Height, width, height, sourceRect ? &asked : nullptr, plan)) {
+            perEye = true;
+            half = {plan.left.left, plan.left.top, plan.left.right, plan.left.bottom};
             sourceRect = &half;
         }
     }
@@ -1982,13 +1999,19 @@ static HRESULT WINAPI stretch(IDirect3DDevice9 *d, IDirect3DSurface9 *source, co
         observeUiOutput(d, [&] {
             replay::recordStretch(eyeSurface(source), sourceRect, eyeSurface(target), targetRect, filter);
             return originalStretch(d, eyeSurface(source), sourceRect, eyeSurface(target), targetRect, filter); }, target, false);
-    // The right eye's half into the grab's twin, which the right eye's draws
-    // sample: refraction, haze and glass then show each eye its own image.
-    if (sourceRect == &half && SUCCEEDED(result) && eyeSurface(target) == target) {
-        if (IDirect3DSurface9 *twin = single_pass::grabTwin(d, target)) {
-            const RECT right{LONG(width), 0, LONG(2 * width), LONG(height)};
-            if (FAILED(originalStretch(d, eyeSurface(source), &right, twin, targetRect, filter))) eyeInvalid = true;
+    // The right eye's image of the same copy into the grab's twin, which the
+    // right eye's draws sample. Any other copy into a grab leaves its twin out
+    // of date: no eye is shown that grab until a copy fills both again.
+    if (SUCCEEDED(result) && target && eyeSurface(target) == target && tracked) {
+        bool filled = false;
+        if (perEye) {
+            if (IDirect3DSurface9 *twin = single_pass::grabTwin(d, target)) {
+                const RECT right{plan.right.left, plan.right.top, plan.right.right, plan.right.bottom};
+                filled = !labUnfilled && SUCCEEDED(originalStretch(d, eyeSurface(source), &right, twin, targetRect, filter));
+                if (!filled && !labUnfilled) eyeInvalid = true;
+            }
         }
+        single_pass::grabCopied(target, filled, half.right - half.left, half.bottom - half.top);
     }
     if ((activeEye >= 0 || scopeScratch) && FAILED(result))
         eyeInvalid = true;
@@ -2004,6 +2027,7 @@ static HRESULT WINAPI readTarget(IDirect3DDevice9 *d, IDirect3DSurface9 *source,
 static HRESULT WINAPI fill(IDirect3DDevice9 *d, IDirect3DSurface9 *target, const RECT *rect, D3DCOLOR color) {
     scopeGpuOutput(d);
     HRESULT result = observeUiOutput(d, [&] { replay::recordFill(eyeSurface(target), rect, color); return originalFill(d, eyeSurface(target), rect, color); }, target, false);
+    if (SUCCEEDED(result) && target && eyeSurface(target) == target) single_pass::grabCopied(target, false, 0, 0);
     if ((activeEye >= 0 || scopeScratch) && FAILED(result))
         eyeInvalid = true;
     return result;
@@ -3782,6 +3806,28 @@ static void presentBody(IDirect3DDevice9 *d) {
     if (indexHands && nativeMenu)
         for (auto &b : navigation.buttons) b &= ~uint32_t(Menu);
     MenuAction action = menuNavigation.sample(navigation, menuVisible, valid, menus::pointerAvailable());
+    {
+        // Diagnostics: native menu commands and the pointer are applied in the
+        // game's own menu input poll (menus). A native menu up while that poll does
+        // not run takes no controller input at all; say so, with window focus.
+        // The poll runs only while a menu exists, so it is judged from 1 s after
+        // the menu appeared: no poll since then is a stall.
+        static unsigned stalls = 0;
+        static uint64_t menuSince = 0;
+        static bool reported = false;
+        const bool up = nativeMenu && !menus::movieOnTop();
+        if (!up) { menuSince = 0; reported = false; }
+        else if (!menuSince) menuSince = now;
+        const uint64_t polled = menus::lastPollMs();
+        if (up && valid && !reported && now - menuSince > 1000 && polled < menuSince) {
+            reported = true;
+            if (stalls < 16) {
+                ++stalls;
+                log("Menu input poll not run in the %llu ms a native menu has been up (foreground=%d focus=%u)",
+                    static_cast<unsigned long long>(now - menuSince), int(foregroundGame()), unsigned(input.focused));
+            }
+        }
+    }
     // The weapon wheel's menu bubble opens the pause menu exactly as Menu does.
     if (wheelMenuRequested(now) && action == MenuAction::None && valid && !menuVisible)
         action = MenuAction::Back;

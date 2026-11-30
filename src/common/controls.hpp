@@ -128,6 +128,28 @@ inline bool menuPointerEligible(const MenuPointer &pointer, const Input &input, 
            pointer.trigger <= 1 && std::isfinite(pointer.u) && std::isfinite(pointer.v) && pointer.u >= 0 &&
            pointer.u <= 1 && pointer.v >= 0 && pointer.v <= 1;
 }
+// Diagnostics only: which group of menuPointerEligible's conditions failed (0:
+// none). 1 pointer inactive/unset, 2 menu frame (future or > MenuPointerFrameLag
+// behind), 4 interaction generation, 8 focus/head/hand, 0x10 primary action,
+// 0x20 recentre held, 0x40 session/reference/sequence, 0x80 age (>= 150 ms),
+// 0x100 trigger or hit out of range.
+inline uint32_t menuPointerRejection(const MenuPointer &pointer, const Input &input, uint64_t menuSequence,
+                                     uint32_t generation, uint64_t now) {
+    uint32_t r = 0;
+    if (!pointer.active || pointer.hand >= 2 || !pointer.inputSequence || !pointer.menuSequence) return 1;
+    if (pointer.menuSequence > menuSequence || menuSequence - pointer.menuSequence > MenuPointerFrameLag) r |= 2;
+    if (!generation || pointer.interactionGeneration != generation) r |= 4;
+    if (!input.focused || !input.headValid || !input.handValid[pointer.hand]) r |= 8;
+    if (!primaryActionEligible(input, pointer.hand) ||
+        pointer.primaryInputGeneration != input.primaryInputGeneration[pointer.hand]) r |= 0x10;
+    if (recenterHeld(input)) r |= 0x20;
+    if (pointer.session != input.session || pointer.reference != input.reference ||
+        pointer.inputSequence > input.sequence) r |= 0x40;
+    if (pointer.tickMs > now || input.tickMs > now || now - pointer.tickMs >= 150 || now - input.tickMs >= 150) r |= 0x80;
+    if (!std::isfinite(pointer.trigger) || pointer.trigger < 0 || pointer.trigger > 1 || !std::isfinite(pointer.u) ||
+        !std::isfinite(pointer.v) || pointer.u < 0 || pointer.u > 1 || pointer.v < 0 || pointer.v > 1) r |= 0x100;
+    return r;
+}
 // The native menu cursor position (640x480 menu space) under a pointer hit at
 // (u, v) of the published menu image. That image is the 2D band the game
 // letterboxes into its canvas (gfx_fAspectRatio), but the cursor's 640x480
