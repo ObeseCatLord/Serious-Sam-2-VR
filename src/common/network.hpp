@@ -19,6 +19,18 @@ constexpr uint8_t WireVersion = 7;
 constexpr uint8_t HandMask = 0x03;
 constexpr uint8_t PoseValidMask = 0x07; // bit 0: head, bits 1/2: left/right grip.
 constexpr uint64_t MaxPoseAgeMs = 200;
+// A client may send its next Pose only after the server's ACK of the previous one
+// (one consumption credit per capability), so on an internet link a pose reaches
+// the server once per round trip plus a server tick: 120-250 ms measured on the
+// public co-op server (2026-11-28), with longer reliable-channel stalls. The
+// client keeps its capability (and predicts its own fire) for this long after the
+// last ACK; the server keeps an accepted pose as current authority (fire, hand
+// aim, tracking continuity) for the same time since it arrived. A server window
+// shorter than the send cycle retired the held trigger at every late pose, so
+// server shots went missing or left from the native view while the client still
+// showed them.
+constexpr uint64_t CapabilityLeaseMs = 1000;
+constexpr uint64_t AuthorityPoseAgeMs = CapabilityLeaseMs;
 
 enum class Kind : uint8_t { Hello = 1, Ack = 2, Pose = 3, Relay = 4, Voice = 5, VoiceRelay = 6 };
 enum class ParseResult : uint8_t { NotMod, Malformed, Valid };
@@ -1304,7 +1316,7 @@ struct PeerState {
         return true;
     }
     bool fresh(uint64_t localTick) const {
-        return hasPose && localTick >= lastPoseLocalTick && localTick - lastPoseLocalTick <= MaxPoseAgeMs;
+        return hasPose && localTick >= lastPoseLocalTick && localTick - lastPoseLocalTick <= AuthorityPoseAgeMs;
     }
     bool physicalFireAllowed(unsigned hand) const {
         return hand < 2 && physicalReleaseObserved[hand];
@@ -1423,7 +1435,7 @@ struct OrderedPosePolicy {
                 sample.pulseZoomMask &= uint8_t(~(1u << hand));
             }
         const bool valid = hasActive && validation.fresh(now) && now >= activeReceivedMs &&
-                           now - activeReceivedMs <= MaxPoseAgeMs;
+                           now - activeReceivedMs <= AuthorityPoseAgeMs;
         if (relay) {
             // The wire keeps an accepted historical pulse distinct from live
             // physical-down fire. Capture this interval's filtered pulse before

@@ -114,6 +114,11 @@ static std::array<Peer, 18> peers;
 // the log every 5 s (reportDiagnostics) so a session's traffic is visible.
 static std::atomic<unsigned> seenHello{0}, seenPose{0}, seenVoice{0}, seenAck{0}, seenRelay{0}, seenVoiceRelay{0},
     sentHello{0}, sentPose{0}, sentVoice{0};
+// Server: time between Poses arriving from one slot (the client sends its next
+// Pose only after the ACK of the last one). The worst gap is reset per summary.
+static std::array<uint64_t, 18> lastPoseArrival{};
+static std::atomic<unsigned> poseGapsOver200{0}, poseGapsOverLease{0};
+static std::atomic<uint64_t> worstPoseGap{0};
 static network::PosePacket lastRelayPose{};
 static uint32_t lastRelayAvatar = 0;
 static uint64_t tickSerial = 0;
@@ -305,6 +310,8 @@ static void resetLocal() {
 static void resetPeer(int slot) {
     if (slot >= 0 && slot < int(peers.size()))
         peers[slot] = {};
+    if (slot >= 0 && slot < int(lastPoseArrival.size()))
+        lastPoseArrival[size_t(slot)] = 0; // A new player's first Pose is not a gap.
 }
 static bool sendPeerAck(void *server, int slot, uint32_t brain, uint32_t incarnation,
                         const network::Ack &token) {
@@ -428,6 +435,13 @@ static bool receiveServer(void *server, void *rpc, bool reliableTransport) {
             reply = peer.validation.clientNonce == message.hello.nonce && peer.validation.serverNonce != 0;
         } else if (message.kind == network::Kind::Pose && reliableTransport) {
             ++seenPose;
+            if (auto &last = lastPoseArrival[size_t(slot) % lastPoseArrival.size()]; last && now >= last) {
+                const uint64_t gap = now - last;
+                if (gap > 200) ++poseGapsOver200;
+                if (gap > network::AuthorityPoseAgeMs) ++poseGapsOverLease;
+                if (gap > worstPoseGap.load()) worstPoseGap.store(gap);
+            }
+            lastPoseArrival[size_t(slot) % lastPoseArrival.size()] = now;
             if (now - peer.rateStart >= 1000) {
                 peer.rateStart = now;
                 peer.rateCount = 0;
@@ -560,7 +574,7 @@ static void executeClientBody(void *unusedThis, int h, uint32_t brain, int j, in
                 ++seenAck;
                 const uint64_t now = GetTickCount64();
                 if (local.credits.acknowledge(message.ack, local.clientNonce, local.serverNonce,
-                                             !local.serverNonce || now - local.lastAck <= 500)) {
+                                             !local.serverNonce || now - local.lastAck <= network::CapabilityLeaseMs)) {
                     if (!message.ack.intentEpoch[0] || !message.ack.intentEpoch[1]) {
                         return; // Retired/exhausted metadata can retire credit, never grant a lease.
                     }
@@ -691,7 +705,7 @@ bool negotiatedLocal() {
         return false;
     bool result = false;
     withPeerLock<false>([&] {
-        result = local.serverNonce && local.net == currentNet() && GetTickCount64() - local.lastAck <= 500;
+        result = local.serverNonce && local.net == currentNet() && GetTickCount64() - local.lastAck <= network::CapabilityLeaseMs;
     });
     return result;
 }
@@ -844,7 +858,7 @@ static bool submitInput(void *player, network::PosePacket &admitted, bool reliab
                 admitted = packet;
             }
         } else if (isClient()) {
-            if ((local.serverNonce && now - local.lastAck > 500) ||
+            if ((local.serverNonce && now - local.lastAck > network::CapabilityLeaseMs) ||
                 (!local.serverNonce && local.lastHello && now - local.lastHello > 500 &&
                  local.credits.hasOutstandingCapability(local.clientNonce, 0))) {
                 local.credits.revokeHellos(); // Unanswered: a new Hello may go out.
@@ -974,7 +988,7 @@ bool localPrimaryAllowed(void *player, unsigned hand, uint32_t intentEpoch,
     AcquireSRWLockShared(&lock);
     const bool allowed = net && local.net == net && avatar && local.avatar == avatar &&
         local.clientNonce && local.serverNonce && local.lastAck && now >= local.lastAck &&
-        now - local.lastAck <= 500 && local.hasLatest && local.inputSequence == inputSequence &&
+        now - local.lastAck <= network::CapabilityLeaseMs && local.hasLatest && local.inputSequence == inputSequence &&
         local.intentBoundary[hand].epoch == intentEpoch &&
         local.pending.currentPrimaryIntent(local.latest, hand, intentEpoch, primaryGeneration, requireFire);
     ReleaseSRWLockShared(&lock);
@@ -991,7 +1005,7 @@ bool localGestureAllowed(void *player, unsigned hand, uint32_t intentEpoch,
     AcquireSRWLockShared(&lock);
     const bool allowed = net && local.net == net && avatar && local.avatar == avatar &&
         local.clientNonce && local.serverNonce && local.lastAck && now >= local.lastAck &&
-        now - local.lastAck <= 500 && local.hasLatest && local.inputSequence == inputSequence &&
+        now - local.lastAck <= network::CapabilityLeaseMs && local.hasLatest && local.inputSequence == inputSequence &&
         local.intentBoundary[hand].epoch == intentEpoch &&
         local.pending.currentGestureIntent(local.latest, hand, intentEpoch, gestureGeneration,
                                            gestureSequence, requireDown);
@@ -1008,7 +1022,7 @@ bool localZoomAllowed(void *player,unsigned hand,uint32_t intentEpoch,
     const uint8_t bit=uint8_t(1u<<hand);
     const bool allowed=net && local.net==net && avatar && local.avatar==avatar &&
         local.clientNonce && local.serverNonce && local.lastAck && now>=local.lastAck &&
-        now-local.lastAck<=500 && local.hasLatest && local.inputSequence==inputSequence &&
+        now-local.lastAck<=network::CapabilityLeaseMs && local.hasLatest && local.inputSequence==inputSequence &&
         local.intentBoundary[hand].epoch==intentEpoch &&
         network::matchesIntentEpoch(local.latest,hand,intentEpoch) &&
         local.latest.zoomInputGeneration[hand]==zoomGeneration &&
@@ -1111,6 +1125,9 @@ void reportDiagnostics() noexcept {
         seenVoiceRelay.load(), sentHello.load(), sentPose.load(), sentVoice.load(), negotiated, int(local.serverNonce != 0),
         lastRelayAvatar, double(r.head.p.x), double(r.head.p.y), double(r.head.p.z), double(r.grip[0].p.x),
         double(r.grip[0].p.y), double(r.grip[0].p.z), double(r.grip[1].p.x), double(r.grip[1].p.y), double(r.grip[1].p.z));
+    if (const uint64_t worst = worstPoseGap.exchange(0); isSrv && worst)
+        log("Multiplayer server pose gaps: over200ms=%u overLease=%u worst=%llums (lease %llums)", poseGapsOver200.load(),
+            poseGapsOverLease.load(), (unsigned long long)worst, (unsigned long long)network::AuthorityPoseAgeMs);
 }
 bool beginTick() {
     if (!hooksReady.load(std::memory_order_acquire) || !isServer || !isServer())
@@ -1227,7 +1244,7 @@ Sample authority(void *player) {
             result.liveIntentEpoch[0] = peer.validation.intentEpoch[0];
             result.liveIntentEpoch[1] = peer.validation.intentEpoch[1];
             peer.validation.filterWeaponIntents(result.pose);
-            if (GetTickCount64() - result.receivedMs > network::MaxPoseAgeMs)
+            if (GetTickCount64() - result.receivedMs > network::AuthorityPoseAgeMs)
                 result.valid = false;
             break;
         }
