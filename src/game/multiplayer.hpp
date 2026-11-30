@@ -16,6 +16,8 @@ void reportDiagnostics() noexcept;
 // capability incarnation; null (dedicated server) only relays.
 using VoiceSink = void (*)(uint32_t avatar, uint32_t incarnation, const network::VoicePacket &packet);
 void setVoiceSink(VoiceSink sink);
+// Client tracking stream rate in Hz ([Multiplayer] PoseStreamHz; 0 = off).
+void setPoseStreamHz(unsigned hz);
 // Someone to talk to: a client negotiated with its server, or a listen host
 // with at least one negotiated peer.
 bool voiceSession();

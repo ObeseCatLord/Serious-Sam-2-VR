@@ -379,7 +379,18 @@ static const LaunchOptions &launchOptions() {
 static int(__fastcall *labOriginalClientConnect)(void *, void *, int, int) = nullptr;
 static uint32_t *labSteamGameserver = nullptr, *labServerLobby = nullptr, *labServerAddress = nullptr;
 static int32_t *labServerPort = nullptr;
+// cli_iMaxOutBPS (Sam2.ini, 7500 by default) caps a client's upload per second;
+// the session socket takes it when a connection opens. A VR client sends its
+// head/hand stream (network::PoseStreamDefaultHz Poses of ~380 bytes) besides
+// its controls and voice, which 7500 cannot carry.
+constexpr int32_t VrClientOutBps = 48000;
+static int32_t *clientMaxOutBps = nullptr;
 static int __fastcall labClientConnect(void *client, void *edx, int a, int b) {
+    if (clientMaxOutBps && *clientMaxOutBps > 0 && *clientMaxOutBps < VrClientOutBps) {
+        log("Multiplayer: client upload limit %d -> %d bytes/s (VR head and hand stream)", int(*clientMaxOutBps),
+            int(VrClientOutBps));
+        *clientMaxOutBps = VrClientOutBps;
+    }
     // The server browser also names the server's address (host order) and game
     // port, which +connect clears: the client queries and authenticates with them.
     char address[64]{};
@@ -414,6 +425,7 @@ bool installServerConnect() noexcept {
     labServerLobby = reinterpret_cast<uint32_t *>(GetProcAddress(engine, "?net_idSteamServerLobby@SeriousEngine@@3VCSteamID@@A"));
     labServerAddress = reinterpret_cast<uint32_t *>(GetProcAddress(engine, "?net_ulServerAddress@SeriousEngine@@3KA"));
     labServerPort = reinterpret_cast<int32_t *>(GetProcAddress(engine, "?net_iServerPort@SeriousEngine@@3JA"));
+    clientMaxOutBps = reinterpret_cast<int32_t *>(GetProcAddress(engine, "?cli_iMaxOutBPS@SeriousEngine@@3JA"));
     void *connect = reinterpret_cast<void *>(GetProcAddress(engine, "?Connect@CClientInterface@SeriousEngine@@UAEHHH@Z"));
     if (!labSteamGameserver || !labServerLobby || !connect ||
         createHook(connect, reinterpret_cast<void *>(labClientConnect), reinterpret_cast<void **>(&labOriginalClientConnect)) != MH_OK ||

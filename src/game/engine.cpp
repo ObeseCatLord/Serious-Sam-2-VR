@@ -756,6 +756,8 @@ static void pollSettingsFile() {
     settings.hudMode = fresh.hudMode;
     settings.hudWristScale = fresh.hudWristScale;
     settings.voice = fresh.voice;
+    settings.poseStreamHz = fresh.poseStreamHz;
+    multiplayer::setPoseStreamHz(fresh.poseStreamHz);
     single_pass::setInstancing(fresh.singlePassInstancing);
     single_pass::setLazyState(fresh.singlePassLazyState);
     settings.menuBackdrop = fresh.menuBackdrop;
@@ -1683,6 +1685,14 @@ static unsigned mountHand(const Snapshot &s, unsigned nativeHand) {
     }
     return nativeHand;
 }
+// The controller holding native slot n: a lone weapon's slot is held by its
+// mounted controller and the empty slot by the other one; otherwise controller n.
+static unsigned slotController(const Snapshot &s, unsigned n) {
+    if (n >= 2) return n;
+    if (const unsigned m = mountHand(s, n); m != n) return m;
+    if (const unsigned o = 1 - n; mountHand(s, o) == n) return o;
+    return n;
+}
 // While the serious bomb is held the other hand is its lighter (bomb_fuse.hpp).
 // A weapon dual wielding keeps in that hand (the native bomb pick puts it away)
 // is neither drawn, aimed nor fired meanwhile.
@@ -1775,6 +1785,49 @@ static PuppetMethod originalInitializeHud = nullptr;
 static void __fastcall serverInitializeHud(void *, void *) {
     static bool logged = false;
     if (!logged) { logged = true; log("Dedicated server: player HUD initialization skipped"); }
+}
+// Co-op diagnostics: damage that props and destructible static models (crates)
+// take, on the server and on clients, with who dealt it and whether it broke
+// them. A crate a VR player shoots should show here on the server with that
+// player's handle and, after enough hits, destroyed=1.
+using DamageReceiver = void(__thiscall *)(void *, uint32_t);
+using LastDamage = int32_t(__thiscall *)(void *);
+using LastDamager = uint32_t *(__thiscall *)(void *, uint32_t *); // sret Handle
+using EntityTest = int(__thiscall *)(void *);
+struct DamageProbe {
+    const char *kind;
+    DamageReceiver original = nullptr;
+    LastDamage amount = nullptr;
+    LastDamager damager = nullptr;
+    EntityTest destroyed = nullptr;
+};
+static DamageProbe propDamage{"prop"}, staticModelDamage{"static model"};
+static void observeDamage(DamageProbe &probe, void *self, uint32_t damage) {
+    // Lab (SS2VR_LAB_DAMAGE_LOG=1): also in single player, to compare.
+    static const bool everywhere = [] {
+        wchar_t v[2]{};
+        return GetEnvironmentVariableW(L"SS2VR_LAB_DAMAGE_LOG", v, 2) == 1 && v[0] == L'1';
+    }();
+    const uint32_t handle = pointerHandle && self ? pointerHandle(self) : 0; // Before the original can destroy it.
+    probe.original(self, damage);
+    if (!singlePlayer || (singlePlayer() && !everywhere) || !probe.amount || !probe.damager || !probe.destroyed ||
+        !handle || !resolve || resolve(handle) != self)
+        return;
+    static std::atomic<unsigned> seen{0};
+    const unsigned n = ++seen;
+    if (n > 300 && n % 200) return;
+    uint32_t by = 0;
+    probe.damager(self, &by);
+    void *byEntity = by && resolve ? resolve(by) : nullptr;
+    log("Co-op damage %s entity=%08x amount=%d damager=%08x vrDamager=%d destroyed=%d role=%s (#%u)", probe.kind,
+        unsigned(handle), int(probe.amount(self)), unsigned(by),
+        int(by && multiplayer::knownVrAvatar(by)) | int(byEntity && pointerHandle ? multiplayer::knownVrAvatar(
+            primaryField(byEntity, 0x28)) : 0) << 1,
+        probe.destroyed(self), singlePlayer() ? "single" : multiplayer::server() ? "server" : "client", n);
+}
+static void __fastcall propReceiveDamage(void *self, void *, uint32_t damage) { observeDamage(propDamage, self, damage); }
+static void __fastcall staticModelReceiveDamage(void *self, void *, uint32_t damage) {
+    observeDamage(staticModelDamage, self, damage);
 }
 // CSteamOnlineInterface::ChallengeAuthenticate(client, CSteamID&, ticket, size):
 // a game server hands the ticket to SendUserConnectAndAuthenticate; the
@@ -3710,49 +3763,54 @@ static void update(void *p) {
         if (enabled)
             packet.validMask = 1;
         bool newPhysicalSample = input.sequence != physicalSequence;
-        for (unsigned h = 0; h < 2; ++h) {
+        // The packet is indexed by native weapon slot, as the server reads it (its
+        // aim, fire admission and remote weapon placement use slot n throughout).
+        // Slot n's data comes from the controller holding it: a lone weapon the
+        // game put in the other slot (a sniper in slot 0, a pick from the left
+        // wheel in slot 1) is held by its mounted controller, and the empty slot
+        // takes the other one. Each controller's own state stays its own.
+        for (unsigned n = 0; n < 2; ++n) {
+            const unsigned h = rider.handheld() ? slotController(s, n) : n;
             const bool valid = enabled && input.handValid[h] && finite(input.hand[h]);
-            packet.grip[h].p = packet.head.p; // Canonical inactive-hand pose shares the current rig origin.
-            // Controller h holds the native slot mounted on it (a lone weapon may be on the other).
-            const unsigned held = s.handle[h] && mountHand(s, h) == h ? h : (mountHand(s, 1 - h) == h ? 1 - h : h);
+            packet.grip[n].p = packet.head.p; // Canonical inactive-hand pose shares the current rig origin.
             // Seated, the controller's grip point too (weaponTracking): peers' arm
             // IK reaches for it, and the aim pose put a rider's hands ahead of it.
-            const Pose grip = rider.handheld() ? weaponGrip(input, h, s.ui.currentWeapon[held])
+            const Pose grip = rider.handheld() ? weaponGrip(input, h, s.ui.currentWeapon[n])
                                                : weaponTracking(input, h);
-            capture.grip[h] = grip; // Preserve the actual pre-clamp capture for retained taps.
+            capture.grip[n] = grip; // Preserve the actual pre-clamp capture for retained taps.
             if (s.initialized && valid && finite(grip))
-                packet.grip[h] = bodyHandTracking(s.origin, s.turn, input.head, grip);
+                packet.grip[n] = bodyHandTracking(s.origin, s.turn, input.head, grip);
             if (valid)
-                packet.validMask |= uint8_t(2u << h);
+                packet.validMask |= uint8_t(2u << n);
             const bool primaryNeutral = samplePrimaryNeutral(input.trigger[h],
                 input.focused && input.handValid[h] && primaryActionEligible(input, h),
                 newPhysicalSample, physicalDown[h], releasedSerial[h]);
             if (valid && primaryNeutral)
-                packet.primaryNeutralSampleMask |= uint8_t(1u << h);
+                packet.primaryNeutralSampleMask |= uint8_t(1u << n);
             if (physicalDown[h])
-                packet.physicalDownMask |= uint8_t(1u << h);
-            if (s.fire[h] && physicalDown[h] && valid)
-                packet.fireMask |= uint8_t(1u << h);
+                packet.physicalDownMask |= uint8_t(1u << n);
+            if (s.fire[n] && physicalDown[h] && valid) // Fire flags are already slot indexed.
+                packet.fireMask |= uint8_t(1u << n);
             if (!valid || s.ui.wheel[h].open || pendingSelection[h] >= 0 || recenterHeld(input))
-                packet.wheelOrEquipBlockedMask |= uint8_t(1u << h);
-            packet.releasedSerial[h] = releasedSerial[h];
-            packet.primaryInputGeneration[h] = input.primaryInputGeneration[h];
-            packet.zoomInputGeneration[h] = input.zoomInputGeneration[h];
+                packet.wheelOrEquipBlockedMask |= uint8_t(1u << n);
+            packet.releasedSerial[n] = releasedSerial[h];
+            packet.primaryInputGeneration[n] = input.primaryInputGeneration[h];
+            packet.zoomInputGeneration[n] = input.zoomInputGeneration[h];
             if (newPhysicalSample && input.focused && input.handValid[h] &&
                 (input.zoomActiveMask & (1u << h)) && input.zoomInputGeneration[h] &&
                 !(input.zoomDownMask & (1u << h)) && zoomReleasedSerial[h] != UINT32_MAX)
                 ++zoomReleasedSerial[h];
             if (input.zoomDownMask & (1u << h))
-                packet.zoomPhysicalDownMask |= uint8_t(1u << h);
+                packet.zoomPhysicalDownMask |= uint8_t(1u << n);
             if (valid && primaryActionEligible(input, h))
-                packet.primarySampleEligibleMask |= uint8_t(1u << h);
+                packet.primarySampleEligibleMask |= uint8_t(1u << n);
             if (valid && (input.zoomActiveMask & (1u << h)) && input.zoomInputGeneration[h])
-                packet.zoomSampleEligibleMask |= uint8_t(1u << h);
-            packet.zoomReleasedSerial[h] = zoomReleasedSerial[h];
-            if (s.zoom[h] && valid)
-                packet.zoomMask |= uint8_t(1u << h);
-            packet.requestedWeapon[h] = int16_t(pendingSelection[h]);
-            packet.nativeWeaponId[h] = int16_t(s.ui.currentWeapon[h]);
+                packet.zoomSampleEligibleMask |= uint8_t(1u << n);
+            packet.zoomReleasedSerial[n] = zoomReleasedSerial[h];
+            if (s.zoom[n] && valid) // Zoom flags are slot indexed too (from the mounted hand).
+                packet.zoomMask |= uint8_t(1u << n);
+            packet.requestedWeapon[n] = int16_t(pendingSelection[n]); // A lone pick goes to the server's solo slot.
+            packet.nativeWeaponId[n] = int16_t(s.ui.currentWeapon[n]);
         }
         if (!rider.handheld())
             suppressHandheld(packet);
@@ -4063,7 +4121,9 @@ static uint8_t primarySourceHands(PreparedPlayer &entry, bool capture, bool *val
             entry.session = source.input.session; entry.reference = source.input.reference;
             for (unsigned hand = 0; hand < 2; ++hand) {
                 entry.intentEpoch[hand] = source.intentEpoch[hand];
-                entry.primaryGeneration[hand] = source.input.primaryInputGeneration[hand];
+                // Slot indexed, from the controller holding the slot (as the network Pose).
+                entry.primaryGeneration[hand] =
+                    source.input.primaryInputGeneration[source.rider.handheld() ? slotController(source, hand) : hand];
             }
         }
         if (entry.sequence != source.input.sequence || entry.receivedMs != source.input.tickMs ||
@@ -4071,11 +4131,12 @@ static uint8_t primarySourceHands(PreparedPlayer &entry, bool capture, bool *val
             entry.session != source.input.session || entry.reference != source.input.reference) return 0;
         if (valid) *valid = true;
         for (unsigned hand = 0; hand < 2; ++hand)
-            if (source.handle[hand] == entry.weaponHandle[hand] && source.fire[hand] &&
-                source.input.handValid[hand] && finite(source.input.hand[hand]) &&
-                !source.selecting[hand] && !source.ui.wheel[hand].open &&
+            if (const unsigned c = source.rider.handheld() ? slotController(source, hand) : hand;
+                source.handle[hand] == entry.weaponHandle[hand] && source.fire[hand] &&
+                source.input.handValid[c] && finite(source.input.hand[c]) &&
+                !source.selecting[c] && !source.ui.wheel[c].open &&
                 entry.intentEpoch[hand] == source.intentEpoch[hand] &&
-                entry.primaryGeneration[hand] == source.input.primaryInputGeneration[hand] &&
+                entry.primaryGeneration[hand] == source.input.primaryInputGeneration[c] &&
                 (!multiplayer::remoteClient() || multiplayer::localPrimaryAllowed(entry.subject, hand,
                     entry.intentEpoch[hand], entry.primaryGeneration[hand], entry.sequence)))
                 fire |= uint8_t(1u << hand);
@@ -5266,7 +5327,8 @@ static ZoomIntent zoomIntent(ZoomContext &context,NativeZoomQuery purpose=Native
         !snapshot.ui.wheel[out.hand].open && snapshot.input.handValid[out.hand] && finite(snapshot.input.hand[out.hand]);
     if(out.admitted && multiplayer::remoteClient())
         out.admitted=multiplayer::localZoomAllowed(out.owner,out.hand,snapshot.intentEpoch[out.hand],
-            snapshot.input.zoomInputGeneration[out.hand],snapshot.input.sequence);
+            snapshot.input.zoomInputGeneration[snapshot.rider.handheld() ? slotController(snapshot,out.hand) : out.hand],
+            snapshot.input.sequence);
     out.desired=out.admitted && snapshot.zoom[out.hand];
     return out;
 }
@@ -10094,7 +10156,7 @@ static bool currentControls(int index, const Snapshot &snapshot, const ControlSa
         return true;
     return captured.input.sequence == snapshot.input.sequence &&
         multiplayer::localPrimaryAllowed(snapshot.player, hand, captured.intentEpoch[hand],
-            captured.input.primaryInputGeneration[hand], captured.input.sequence, active);
+            captured.input.primaryInputGeneration[controller], captured.input.sequence, active);
 }
 static void rideGripFail(unsigned reason) {
     static uint32_t seen=0;
@@ -12147,7 +12209,7 @@ static void __fastcall poll(void *b, void *) {
     if (enabled && client && s.rider.handheld())
         for (unsigned h = 0; h < 2; ++h)
             fire[h] = fire[h] && multiplayer::localPrimaryAllowed(s.player, h, s.intentEpoch[h],
-                s.input.primaryInputGeneration[h], s.input.sequence);
+                s.input.primaryInputGeneration[slotController(s, h)], s.input.sequence);
     updateSteeringWheel(s); // Before controlsLock: may load a native texture.
     loadWeaponWheelTextures(s);
     if (settings.nametags && singlePlayer && !singlePlayer() && nativeMainThread && nativeMainThread())
@@ -13580,6 +13642,7 @@ bool attach(bool headless) {
         settingsWritten(settingsSeen);
         if (!headless) desktop_options::start(settingsFile, settings);
     }
+    multiplayer::setPoseStreamHz(settings.poseStreamHz);
     setDesktopWorld(settings.desktopWorld);
     setEyeReplay(settings.eyeReplay);
     setSinglePass(settings.singlePass);
@@ -14002,6 +14065,27 @@ bool attach(bool headless) {
     }
 #define H(module, name, fn, orig)                                                                            \
     ok = hook(module, name, reinterpret_cast<void *>(fn), reinterpret_cast<void **>(&orig)) && ok
+    {
+        // Optional co-op damage diagnostics (observeDamage); nothing depends on them.
+        const auto probe = [&](DamageProbe &p, const char *receive, const char *amount, const char *damager,
+                               const char *destroyed, void *detour) {
+            p.amount = loadProc<LastDamage>(g, amount);
+            p.damager = loadProc<LastDamager>(g, damager);
+            p.destroyed = loadProc<EntityTest>(g, destroyed);
+            if (p.amount && p.damager && p.destroyed)
+                hook(g, receive, detour, reinterpret_cast<void **>(&p.original));
+        };
+        probe(propDamage, "?OnReceiveDamage@CPropEntity@SeriousEngine@@UAEXV?$Handle@VCDamage@SeriousEngine@@@2@@Z",
+              "?GetLastDamage@CPropEntity@SeriousEngine@@QAEJXZ",
+              "?GetLastDamager@CPropEntity@SeriousEngine@@QAE?AV?$Handle@VCBaseEntity@SeriousEngine@@@2@XZ",
+              "?IsDestroyed@CPropEntity@SeriousEngine@@UAEHXZ", reinterpret_cast<void *>(propReceiveDamage));
+        probe(staticModelDamage,
+              "?OnReceiveDamage@CStaticModelEntity@SeriousEngine@@UAEXV?$Handle@VCDamage@SeriousEngine@@@2@@Z",
+              "?GetLastDamage@CStaticModelEntity@SeriousEngine@@QAEJXZ",
+              "?GetLastDamager@CStaticModelEntity@SeriousEngine@@QAE?AV?$Handle@VCBaseEntity@SeriousEngine@@@2@XZ",
+              "?IsDestroyed@CStaticModelEntity@SeriousEngine@@UAEHXZ",
+              reinterpret_cast<void *>(staticModelReceiveDamage));
+    }
     if (!headless) {
         H(c, "?sysIsAppForeground@SeriousEngine@@YAHXZ", appForeground, originalAppForeground);
         H(c, "?strTranslate@SeriousEngine@@YAPBDPBD@Z", translate, originalTranslate);

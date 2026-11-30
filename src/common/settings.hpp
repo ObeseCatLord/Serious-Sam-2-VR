@@ -110,6 +110,8 @@ struct VrSettings {
     bool remoteHeadTracking = true;
     // [Multiplayer] Nametags: names over other players' heads, with a mic while they talk.
     bool nametags = true;
+    // [Multiplayer] PoseStreamHz: head/hand updates sent between acknowledged poses (0 = off).
+    unsigned poseStreamHz = 45;
     float headRadius = .12f, headClearanceMargin = .05f;
     Pose gripOffset[WeaponCount];
     // Hand-held weapon model scale: [Weapons] Scale (0 = automatic, matching the

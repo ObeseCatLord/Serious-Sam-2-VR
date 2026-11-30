@@ -1046,7 +1046,61 @@ static void identityChecks() {
     // and drops them: emulate by checking the kind byte is new.
     check(uint8_t(Kind::Identity) > uint8_t(Kind::VoiceRelay), "identity kinds are new kinds, not a wire version change");
 }
+static void streamChecks() {
+    // Tracking stream: unreliable Poses refine the last reliable one.
+    OrderedPosePolicy peer;
+    check(peer.validation.bindCapability(11, 22), "stream peer binds");
+    auto base = validPose(1);
+    base.releasedSerial[0] = 3;
+    Ack ack{};
+    PosePacket sample{};
+    check(peer.receive(base, 1000, ack) && peer.freeze(1010, sample), "stream base accepted and frozen");
+    auto stream = base;
+    stream.grip[0] = pose(.5f, .1f, 0);
+    stream.head = pose(.1f, .25f, .3f);
+    stream.releasedSerial[0] = 9; // Advances with every released sample: not an edge.
+    stream.primaryNeutralSampleMask = 0;
+    check(peer.refreshTracking(stream, 1040) && peer.active.grip[0].p.x == .5f && peer.activeReceivedMs == 1040,
+          "stream moves the active hand and refreshes its age");
+    check(peer.freeze(1050, sample) && sample.grip[0].p.x == .5f && sample.sequence == 1,
+          "the next frozen sample carries the streamed hand under the same sequence");
+    check(peer.freeze(1040 + AuthorityPoseAgeMs, sample), "stream freshness counts from the stream");
+    auto fire = stream;
+    manualDown(fire, 1);
+    check(!peer.refreshTracking(fire, 1060), "a stream cannot carry a fire edge");
+    auto later = stream;
+    later.sequence = 2;
+    check(!peer.refreshTracking(later, 1060), "a stream names only the reliable Pose it refines");
+    auto foreign = stream;
+    foreign.serverNonce = 23;
+    check(!peer.refreshTracking(foreign, 1060), "a stream of another capability is ignored");
+    auto weapon = stream;
+    weapon.nativeWeaponId[0] = 3;
+    check(!peer.refreshTracking(weapon, 1060), "a weapon change waits for the reliable path");
+    check(peer.finishInterval(ack) && ack.acceptedSequence == 1, "streams never change the consumption token");
+    auto next = validPose(2);
+    next.releasedSerial[0] = 10;
+    check(peer.receive(next, 1100, ack), "the next reliable Pose is accepted after streams");
+    auto pulsed = validPose(3);
+    pulsed.pulseMask = 1;
+    check(!sameStreamIntent(pulsed, pulsed), "a pulsed base is never refined");
+    // Stall-aware client lease.
+    check(leaseLive(1500, 1000, 1490) && !leaseLive(2100, 1000, 2090), "lease times the server's silence");
+    check(leaseLive(2100, 1000, 1100), "a client stall in progress does not expire the lease");
+    check(settleClientStall(2100, 1000, 1100) == 2000 && leaseLive(2100, 2000, 2100),
+          "the first frame after a stall moves the ACK time past it");
+    check(!leaseLive(3200, 2000, 3190), "the server's own silence after the stall still expires it");
+    check(settleClientStall(1200, 1000, 1100) == 1000, "an ordinary frame gap is not a stall");
+    check(!leaseLive(1000 + MaxForgivenStallMs + CapabilityLeaseMs + 100, 1000, 1010) &&
+              settleClientStall(20000, 1000, 1010) == 1000 + MaxForgivenStallMs,
+          "a level load's long stall is forgiven only up to its bound");
+    check(affordablePoseStreamHz(45, 7500) == 0, "the stock 7500 bytes/s upload leaves no room for a stream");
+    check(affordablePoseStreamHz(45, 48000) == 45, "the raised upload limit carries 45 Hz");
+    check(affordablePoseStreamHz(45, 20000) == 27 && affordablePoseStreamHz(0, 48000) == 0,
+          "a smaller limit scales the stream down; 0 stays off");
+}
 int main() {
+    streamChecks();
     identityChecks();
     mixedGameplayOwnershipChecks();
     observerGestureChecks();

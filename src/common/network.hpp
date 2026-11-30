@@ -32,6 +32,50 @@ constexpr uint64_t MaxPoseAgeMs = 200;
 // showed them.
 constexpr uint64_t CapabilityLeaseMs = 1000;
 constexpr uint64_t AuthorityPoseAgeMs = CapabilityLeaseMs;
+// A client frame gap longer than this is the client's own stall (level load,
+// hitch): it does not count against the lease, which times the server's silence.
+constexpr uint64_t ClientStallMs = 250;
+// At most this much of a stall is forgiven: a level load or a long cutscene still
+// expires the lease, as before (the next level hands the client a new player).
+constexpr uint64_t MaxForgivenStallMs = 2000;
+// Upload reserved beside the stream (controls, reliable Poses, voice) and the
+// size of one stream Pose on the wire (carrier ASCII, length, RPC framing).
+constexpr unsigned StreamReserveBytesPerSecond = 9000, StreamPoseWireBytes = 400;
+// The stream rate the client's upload limit leaves room for (0: none).
+inline unsigned affordablePoseStreamHz(unsigned requested, int32_t uploadBytesPerSecond) {
+    if (!requested || uploadBytesPerSecond <= int32_t(StreamReserveBytesPerSecond)) return 0;
+    const unsigned room = (unsigned(uploadBytesPerSecond) - StreamReserveBytesPerSecond) / StreamPoseWireBytes;
+    const unsigned hz = requested < room ? requested : room;
+    return hz < 10 ? 0 : hz; // A trickle is not worth its bandwidth.
+}
+// Tracking stream: between the reliable (acknowledged) Poses, which carry every
+// intent change, the client sends its newest head and hand coordinates
+// unreliably at this rate (Hz; [Multiplayer] PoseStreamHz, 0 = off). Each names
+// the reliable Pose it refines (same sequence and identical intent), so the
+// server only moves the hands and refreshes that Pose's freshness. Servers
+// older than the stream ignore unreliable Poses: no wire change.
+constexpr unsigned PoseStreamDefaultHz = 45, PoseStreamMaxHz = 90;
+// The client's capability lease: the time since the server's last ACK, minus
+// the client's own stall still in progress (no frame since lastSeen for longer
+// than ClientStallMs). Without that, a 0.6 s local hitch expired the lease on
+// the wall clock and turned VR play off although the server never went quiet.
+inline bool leaseLive(uint64_t now, uint64_t lastAck, uint64_t lastSeen) {
+    if (!lastAck || now < lastAck) return false;
+    uint64_t age = now - lastAck;
+    if (lastSeen && now >= lastSeen && now - lastSeen > ClientStallMs) {
+        const uint64_t stall = now - lastSeen < MaxForgivenStallMs ? now - lastSeen : MaxForgivenStallMs;
+        age = age > stall ? age - stall : 0;
+    }
+    return age <= CapabilityLeaseMs;
+}
+// At the first frame after a stall: the ACK time moved past the stall, as
+// leaseLive already counted it (never later than now).
+inline uint64_t settleClientStall(uint64_t now, uint64_t lastAck, uint64_t lastSeen) {
+    if (!lastAck || !lastSeen || now < lastSeen || now - lastSeen <= ClientStallMs) return lastAck;
+    const uint64_t stall = now - lastSeen < MaxForgivenStallMs ? now - lastSeen : MaxForgivenStallMs;
+    const uint64_t moved = lastAck + stall;
+    return moved < now ? moved : now;
+}
 
 enum class Kind : uint8_t { Hello = 1, Ack = 2, Pose = 3, Relay = 4, Voice = 5, VoiceRelay = 6, Identity = 7,
                             IdentityRelay = 8 };
@@ -1445,6 +1489,38 @@ struct PeerState {
     }
 };
 
+// A stream Pose refines a reliable one only when every intent field matches:
+// the coordinates, the sequence and the per-sample release witnesses (serials
+// that advance on every released input sample, the neutral-sample mask) may
+// differ; anything else (fire, zoom, gestures, weapons, epochs, validity) is an
+// edge that only the reliable path may carry. A base with a one-interval pulse
+// is never refined: its pulse was consumed with it.
+inline bool sameStreamIntent(const PosePacket &stream, const PosePacket &base) {
+    if (base.pulseMask || base.pulseZoomMask || base.gesturePulseMask || stream.pulseMask ||
+        stream.pulseZoomMask || stream.gesturePulseMask)
+        return false;
+    PosePacket a = stream;
+    a.head = base.head;
+    a.grip[0] = base.grip[0];
+    a.grip[1] = base.grip[1];
+    a.sequence = base.sequence;
+    a.primaryNeutralSampleMask = base.primaryNeutralSampleMask;
+    for (unsigned hand = 0; hand < 2; ++hand) {
+        a.releasedSerial[hand] = base.releasedSerial[hand];
+        a.zoomReleasedSerial[hand] = base.zoomReleasedSerial[hand];
+    }
+    Message x{}, y{};
+    x.kind = y.kind = Kind::Pose;
+    x.pose = a;
+    y.pose = base;
+    std::string ax, ay;
+    try {
+        return encode(x, ax) && encode(y, ay) && ax == ay;
+    } catch (...) {
+        return false;
+    }
+}
+
 // The native adapter owns the scheduler boundary. This policy owns only the
 // single immutable receive slot and its exact consumption/discard token.
 struct OrderedPosePolicy {
@@ -1457,6 +1533,7 @@ struct OrderedPosePolicy {
     // must reset this fact before a different pawn can claim it.
     bool xrGameplayOwned = false;
     uint64_t pendingReceivedMs = 0, activeReceivedMs = 0;
+    PosePacket streamBase; // The last accepted reliable Pose, unfiltered (stream identity).
 
     bool gameplayOwned() const noexcept {
         return xrGameplayOwned && validation.serverNonce != 0;
@@ -1485,6 +1562,24 @@ struct OrderedPosePolicy {
         pending = pose;
         pendingReceivedMs = now;
         hasPending = true;
+        streamBase = incoming; // Unfiltered, as the client sent it.
+        return true;
+    }
+    // Unreliable tracking stream: newer head/hand coordinates for the reliable
+    // Pose it names (pending, else active). Never intent, never a token or ACK.
+    bool refreshTracking(PosePacket stream, uint64_t now) {
+        PosePacket *target = hasPending ? &pending : hasActive ? &active : nullptr;
+        uint64_t *received = hasPending ? &pendingReceivedMs : &activeReceivedMs;
+        if (!target || !validation.serverNonce || stream.clientNonce != validation.clientNonce ||
+            stream.serverNonce != validation.serverNonce || stream.sequence != target->sequence ||
+            streamBase.sequence != stream.sequence || !validation.fresh(now) || !validatePose(stream) ||
+            !sameStreamIntent(stream, streamBase))
+            return false;
+        target->head = stream.head;
+        target->grip[0] = stream.grip[0];
+        target->grip[1] = stream.grip[1];
+        *received = now;
+        validation.lastPoseLocalTick = now;
         return true;
     }
     bool freeze(uint64_t now, PosePacket &sample, PosePacket *relay = nullptr) {
