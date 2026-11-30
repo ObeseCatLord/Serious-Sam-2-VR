@@ -7,6 +7,9 @@ bool initialize(HMODULE sam, HookInstaller install);
 bool active();
 uint32_t captureGeneration();
 bool pointerAvailable();
+// GetTickCount64 of the latest native menu input poll (0: never). Diagnostics: a
+// native menu that is up while its poll does not run takes no command or pointer.
+uint64_t lastPollMs();
 // Queue one native menu system command (syscmdOk 0x0B, syscmdBack 0x0C, Left/
 // Right/Up/Down 0x0D-0x10, F1/F2 0x15/0x16) for the next menu poll. No OS input,
 // so it works without window focus. Returns false when no native menu is open.

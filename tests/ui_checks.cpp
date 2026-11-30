@@ -166,6 +166,11 @@ int main() {
               !menuPointerEligible(pointer, menuInput, 19, 4, 101) &&
               !menuPointerEligible(pointer, menuInput, 20, 5, 101),
           "A stale or future visual frame, or a changed menu identity, rejects the old pointer");
+    check(menuPointerRejection(pointer, menuInput, 20, 4, 101) == 0 &&
+              menuPointerRejection(pointer, menuInput, 21 + MenuPointerFrameLag, 4, 101) == 2 &&
+              menuPointerRejection(pointer, menuInput, 20, 5, 101) == 4 &&
+              menuPointerRejection(pointer, menuInput, 20, 4, 300) == 0x80,
+          "The diagnostic rejection names exactly the failing pointer condition");
     menuInput.primaryActiveMask = 0;
     check(!menuPointerEligible(pointer, menuInput, 20, 4, 101),
           "Inactive trigger with tracked hand cannot click or supply a menu neutral");

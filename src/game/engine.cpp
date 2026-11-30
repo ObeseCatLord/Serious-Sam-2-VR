@@ -658,6 +658,7 @@ static void clearCalibration(int h) {
 }
 static WeaponWheel wheels[2];
 static GripJump gripJumps[2]; // Game thread only.
+static bool clientCarryLive[2]{}; // Game thread only: this update's hand is live (grip carry, client).
 // Game-local presentation of each open wheel; WheelUi is its fixed IPC subset.
 // Kept beside the copied Snapshot rather than growing every snapshot copy.
 struct WheelPresentation {
@@ -2121,6 +2122,73 @@ static bool gripCarryAuthority(void *player) {
         deleteArray && preDeleteArray && postDeleteArray && player && local(player) &&
         (singlePlayer() || multiplayer::server());
 }
+// Co-op client grip pickup. A client has no authority over props, so the hand
+// carry above (TakeObject on the local puppet) is server-side only and a client's
+// grip did nothing (co-op 2026-11-28: no "Grip carry" line at all in the client
+// log). Here the same grab scan instead presses the native Use for one short pulse,
+// which the client already sends to the server as its native action: the server's
+// stock carry takes the prop (the one the player looks at, held in front, not in
+// the hand). Releasing the grip pulses Use again to drop it, only while the
+// replicated carry handle (puppet+0x564) shows a carried object.
+struct ClientUseCarry {
+    int hand = -1;              // Grip hand that asked for the carry (-1: none).
+    uint64_t pulseUntil = 0;    // Use is held until this tick (ms).
+    uint64_t pressedAt = 0;
+    uint64_t releasedAt = 0;    // Grip let go (live sample) before the carry was seen (0: held).
+    bool seenCarry = false, reported = false;
+};
+static ClientUseCarry clientUseCarry; // Game thread only.
+static constexpr uint64_t ClientUsePulseMs = 150, ClientCarryWaitMs = 1500;
+static bool clientUseCarryAvailable(void *player) {
+    return hooksReady.load(std::memory_order_acquire) && hullsInRange && hullOwner && hullBody && deleteArray &&
+        preDeleteArray && postDeleteArray && player && local(player) && multiplayer::remoteClient() &&
+        !gripCarryAuthority(player);
+}
+static bool clientCarrying(void *player) {
+    const uint32_t carried = player ? primaryField(player, 0x564) : 0;
+    return carried && resolve(carried);
+}
+// Grip state for the client carry; called every update after the grab scan.
+// Only a live sample (controls on, hand tracked, input focused) with the grip
+// up is a release: a pause, a tracking drop or lost focus keeps the carry, and
+// a release before the carry replicated still drops it once it shows.
+static void updateClientUseCarry(void *player, const bool gripDown[2], const bool live[2], bool onFoot) {
+    auto &c = clientUseCarry;
+    if (c.hand < 0) return;
+    const uint64_t now = GetTickCount64();
+    const bool carrying = clientCarrying(player);
+    const auto finish = [&c](uint64_t pulseUntil) { c = {}; c.pulseUntil = pulseUntil; };
+    const auto drop = [&](const char *why) {
+        log("Grip carry (client): %s, Use to drop hand=%d", why, c.hand);
+        finish(std::max(c.pulseUntil, now) + ClientUsePulseMs); // Second Use drops it (stock toggle).
+    };
+    if (carrying && !c.seenCarry) {
+        c.seenCarry = true;
+        log("Grip carry (client): native carry seen hand=%d after %llu ms", c.hand,
+            static_cast<unsigned long long>(now - c.pressedAt));
+    }
+    if (!c.reported && !c.seenCarry && now - c.pressedAt > 1000) {
+        c.reported = true; // Bounded evidence: Use sent but no carry replicated (yet).
+        log("Grip carry (client): no native carry seen 1 s after Use hand=%d", c.hand);
+    }
+    if (c.seenCarry && !carrying) { // Ended natively (Use, Fire throw, death): nothing to drop.
+        log("Grip carry (client): native carry ended hand=%d", c.hand);
+        finish(c.pulseUntil);
+        return;
+    }
+    if (c.releasedAt) {
+        if (carrying && now >= c.pulseUntil) drop("carry showed after the grip was released");
+        else if (!carrying && now - c.releasedAt > ClientCarryWaitMs) finish(c.pulseUntil); // Nothing was taken.
+        return;
+    }
+    if (!live[c.hand] || (gripDown[c.hand] && onFoot)) return; // Still held, or not a release.
+    if (carrying) {
+        if (now >= c.pulseUntil) drop("grip released");
+        else c.releasedAt = now; // The pick-up press is still held: drop after it.
+    } else
+        c.releasedAt = now;
+}
+static bool clientUsePulse() { return GetTickCount64() < clientUseCarry.pulseUntil; }
 static bool handWorldPose(const Snapshot &s, void *player, unsigned h, Pose &out) {
     Pose body;
     const auto &in = s.input;
@@ -2868,7 +2936,8 @@ static void update(void *p) {
         const bool gripDown = valid && (input.buttons[h] & Wheel) && !twoHandGrip[h] &&
             !(grenadeThrow.holding() && grenadeThrow.hand == unsigned(h)); // A hand holding a grenade does not grab.
         if (gripDown && !gripCarry.gripDown[h] && rider.handheld() && gripCarry.hand < 0 &&
-            gripCarry.requestHand < 0 && !wheels[h].open && gripCarryAuthority(p)) {
+            gripCarry.requestHand < 0 && !wheels[h].open && clientUseCarry.hand < 0 &&
+            (gripCarryAuthority(p) || clientUseCarryAvailable(p))) {
             Snapshot reach = s;
             reach.input = input;
             Pose hand;
@@ -2920,7 +2989,15 @@ static void update(void *p) {
                     if (body && finite(placement)) hand.p = placement.p;
                     log("Grip carry pointed hand=%d at %.2f m", h, std::sqrt(dot(gap, gap)));
                 }
-                if (hull) {
+                if (hull && clientUseCarryAvailable(p)) {
+                    if (clientCarrying(p)) {
+                        log("Grip carry (client): already carrying natively, grip ignored hand=%d", h);
+                    } else {
+                        const uint64_t now = GetTickCount64();
+                        clientUseCarry = {h, now + ClientUsePulseMs, now, false, false};
+                        log("Grip carry (client): takeable object at hand=%d, native Use sent", h);
+                    }
+                } else if (hull) {
                     gripCarry.requestHand = h;
                     gripCarry.requestHull = hull;
                     gripCarry.requestPose = hand;
@@ -2947,9 +3024,11 @@ static void update(void *p) {
             }
         }
         gripCarry.gripDown[h] = gripDown;
+        clientCarryLive[h] = valid && inputFocused(input);
+        if (h == 1) updateClientUseCarry(p, gripCarry.gripDown, clientCarryLive, rider.handheld());
         // Carry wins over jump; in vehicles the grip grasps instead.
         gripJumps[h].update(gripDown, (input.wheelAdmissionMask & (1u << h)) != 0, rider.handheld(),
-                            gripCarry.requestHand == h || gripCarry.hand == h);
+                            gripCarry.requestHand == h || gripCarry.hand == h || clientUseCarry.hand == h);
         int selected = wheels[h].sample(input, unsigned(h), ui.weapon, ui.count, wheelAllowed, wheelBubbles(), ui.usable);
         if (wheels[h].refused >= 0)
             log("Weapon wheel hand=%d refused id=%d: not enough ammo to fire", h, wheels[h].refused);
@@ -3421,7 +3500,7 @@ static void update(void *p) {
     }
     const bool useButton = ((input.buttons[0] | input.buttons[1]) & Button::Use) != 0;
     if (!useButton) useAwaitsRelease = false;
-    s.use = enabled && !resettingControls && useButton && !useAwaitsRelease;
+    s.use = enabled && !resettingControls && ((useButton && !useAwaitsRelease) || clientUsePulse());
     uint32_t contextualButtons = 0, leftContextual = 0, rightContextual = 0;
     for (unsigned h=0;h<2;++h)
     {
@@ -3728,6 +3807,15 @@ static void __cdecl limitFrameRate(long fps) {
     } else if (fps > 0 && fps < 90 && vrInputLive() && !levelActive()) {
         static bool noted = false;
         if (!noted) { noted = true; log("Menu frame cap %ld raised to 90 at the front end", fps); }
+        fps = 90;
+    } else if (fps > 0 && fps < 90 && vrInputLive() && menus::interactiveMenu()) {
+        // A menu over a level without the live world behind it (the menu view not
+        // eligible: a co-op client leaving, a player not live): the game draws the
+        // menu alone over a held frame, and the 33 fps cap made its cursor and
+        // laser lag (co-op 2026-11-28: 30.3 ms frames, no pairs, under a menu).
+        // The headset paces these frames (bridge paceMenuToHeadset).
+        static bool noted = false;
+        if (!noted) { noted = true; log("Menu frame cap %ld raised to 90 over a level without the live world", fps); }
         fps = 90;
     }
     originalLimitFrameRate(fps);
