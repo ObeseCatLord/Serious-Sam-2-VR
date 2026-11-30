@@ -5509,16 +5509,28 @@ static void __fastcall sniperStep(void *weapon,void *) {
 // sound handles that no longer resolve: the 02:29 co-op crash, Sam2Game+0x21d4fc
 // with handle 0x286b. Such a step is left out: the game's own step does nothing
 // else without an owner (a failed lookup returns at 0x4f0b7), and the next tick
-// tries again. Only for the base lookup and re-attach (subclasses that replace
-// either keep their own step).
-static uintptr_t weaponReacquireTarget[2] = {0, 0}; // vfunc 0x1ac, vfunc 0x1a4 (absolute)
+// tries again. Only for the base lookup and re-attach, and for the circular saw,
+// whose re-attach (InitializeSoundSources, 0x164830) calls the base one (0x49ae0)
+// first and then attaches its engine source (+0xdc) the same way: an orphaned saw
+// used to pass this guard (its vfunc 0x1a4 is not the base one) and crash in the
+// base re-attach all the same. Other subclasses that replace either keep their
+// own step.
+static uintptr_t weaponReacquireTarget[3] = {0, 0, 0}; // vfunc 0x1ac, vfunc 0x1a4, saw's 0x1a4 (absolute)
 static bool weaponReacquireWouldFault(void *weapon) {
     if (!resolve || !weaponReacquireTarget[0] || !readableMemory(weapon, 0x84)) return false;
     const uint32_t owner = primaryField(weapon, 0x28);
     if ((owner && resolve(owner)) || primaryField(weapon, 0xb8) == 0xffffffffu) return false;
     const auto *table = *static_cast<uintptr_t *const *>(weapon);
-    if (!readableMemory(table, 0x1b0) || table[0x1ac / 4] != weaponReacquireTarget[0] ||
-        table[0x1a4 / 4] != weaponReacquireTarget[1]) return false;
+    if (!readableMemory(table, 0x1b0) || table[0x1ac / 4] != weaponReacquireTarget[0]) return false;
+    const bool saw = weaponReacquireTarget[2] && table[0x1a4 / 4] == weaponReacquireTarget[2];
+    if (table[0x1a4 / 4] != weaponReacquireTarget[1] && !saw) return false;
+    if (saw && readableMemory(weapon, 0xe0) && (!primaryField(weapon, 0xdc) || !resolve(primaryField(weapon, 0xdc)))) {
+        static std::atomic<unsigned> logged{0};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
+            log("Weapon step skipped: saw owner %08x gone and engine sound handle %08x dead (player=%d)", owner,
+                primaryField(weapon, 0xdc), int(primaryField(weapon, 0xb8)));
+        return true;
+    }
     for (unsigned offset = 0x70; offset <= 0x80; offset += 4) {
         const uint32_t sound = primaryField(weapon, offset);
         if (!sound || !resolve(sound)) {
@@ -13899,6 +13911,7 @@ bool attach(bool headless) {
     sniperBaseStepReturn = reinterpret_cast<uintptr_t>(g)+0x172830;
     weaponReacquireTarget[0] = reinterpret_cast<uintptr_t>(g)+0x49fa0;
     weaponReacquireTarget[1] = reinterpret_cast<uintptr_t>(g)+0x49ae0;
+    weaponReacquireTarget[2] = reinterpret_cast<uintptr_t>(g)+0x164830; // CCircularSawWeaponEntity::InitializeSoundSources
     sawVtable = reinterpret_cast<uintptr_t>(g)+0x2cdd10;
     sawEngineState = reinterpret_cast<SawEngineState>(reinterpret_cast<uintptr_t>(g)+0x164df0);
     sawReleaseReturn = reinterpret_cast<uintptr_t>(g)+0x165498;
