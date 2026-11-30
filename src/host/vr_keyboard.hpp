@@ -36,7 +36,7 @@ struct OpenVrKeyboard {
     HMODULE client = nullptr;
     void *core = nullptr, *overlay = nullptr;
     uint64_t handle = 0;
-    bool failed = false, shown = false, password = false;
+    bool failed = false, shown = false, password = false, entered = false;
     uint32_t generation = 0;
     std::function<void(const char *)> log;
     template <class F> F slot(void *object, unsigned index) { return reinterpret_cast<F>((*static_cast<void ***>(object))[index]); }
@@ -100,6 +100,7 @@ struct OpenVrKeyboard {
         std::snprintf(m, sizeof m, "SteamVR keyboard: shown for field %u (%s) result %d", forGeneration, passwordField ? "password" : "text", result);
         log(m);
         shown = result == 0;
+        entered = false;
         generation = forGeneration;
         return shown;
     }
@@ -119,7 +120,10 @@ struct OpenVrKeyboard {
             if (type == 1201 && !password) { // KeyboardCharInput
                 te::KeyEvent keys[8];
                 const size_t count = te::keyEvents(reinterpret_cast<const char *>(event + 16), strnlen(reinterpret_cast<const char *>(event + 16), 8), keys, 8);
-                for (size_t i = 0; i < count; ++i) put(keys[i]);
+                for (size_t i = 0; i < count; ++i) {
+                    if (keys[i].kind == te::KeyKind::Enter) entered = true;
+                    put(keys[i]);
+                }
             } else if (type == 1202) { // KeyboardDone
                 if (password) {
                     char text[512]{};
@@ -128,7 +132,8 @@ struct OpenVrKeyboard {
                     const size_t count = te::keyEvents(text, strnlen(text, sizeof text), keys, 255);
                     for (size_t i = 0; i < count; ++i) put(keys[i]);
                 }
-                put(te::KeyEvent{te::KeyKind::Enter, 0});
+                if (!entered) put(te::KeyEvent{te::KeyKind::Enter, 0}); // Once, whether typed or Done.
+                entered = true;
                 shown = false;
                 closed = true;
             } else if (type == 1200) { // KeyboardClosed

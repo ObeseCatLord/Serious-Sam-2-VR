@@ -2,6 +2,7 @@
 #include "common/text_entry.hpp"
 #include "common/winpath.hpp"
 #include "game.hpp"
+#include "menu.hpp"
 #include <cstring>
 #include <string>
 #include <unordered_map>
@@ -47,6 +48,10 @@
 namespace ss2vr::game::text_entry {
 namespace te = ss2vr::text_entry;
 namespace {
+bool labTypingWanted() {
+    static const bool wanted = [] { wchar_t v[4]{}; return GetEnvironmentVariableW(L"SS2VR_LAB_TYPE", v, 4) > 0; }();
+    return wanted;
+}
 constexpr const char *PromptName = "SS2VRPassword";
 struct NativeString { char *text; }; // SeriousEngine::CString: one pointer.
 uintptr_t sam = 0;
@@ -73,11 +78,13 @@ void(__fastcall *startJoin)(uintptr_t) = nullptr;
 void(__cdecl *closeMenus)() = nullptr;
 int(__cdecl *menuInteractive)() = nullptr;
 void *(__cdecl *matchmakingServers)() = nullptr;
+void *(__cdecl *steamNetworking)() = nullptr;
 uintptr_t enterTextTable = 0, enterTextPopupTable = 0, enterTextLargeTable = 0;
 uintptr_t busyTables[16]{};
 
 // Hooks' originals.
 int(__fastcall *originalProcessMessage)(void *, void *, void *) = nullptr;
+void(__fastcall *originalConnectRequest)(void *, void *) = nullptr;
 void(__fastcall *originalServerResponded)(void *, void *, uint32_t, int) = nullptr;
 void(__cdecl *originalPopupEvent)(const char *, const char *, int) = nullptr;
 int(__fastcall *originalListCommand)(void *, void *, int, int) = nullptr;
@@ -92,6 +99,7 @@ uint32_t read32(uintptr_t at) { uint32_t v = 0; if (readable(at, 4)) std::memcpy
 uintptr_t game() { return sam ? read32(sam + 0x403350) : 0; }
 uintptr_t currentMenu() { return sam ? read32(sam + 0x40a270) : 0; }
 
+bool resolveConnect(HMODULE engine, HMODULE core);
 // ---- Steam listing: what the server browser knows about each server ----------
 struct ServerInfo {
     uint32_t ip = 0, port = 0;
@@ -180,6 +188,11 @@ struct Target {
 };
 Target attempt;             // The last Connect's server.
 bool attemptUsedSaved = false;
+// Whether this join's connect request (CNMConnectRequest::AcquireData, which reads
+// the password cvar) has gone out. A refusal before it is the previous
+// connection's, still queued on the same Steam session (V1303: a join again right
+// after a refusal got the old "password required" back at once).
+bool requestTracked = false, requestSent = false;
 bool baselineKnown = false; // The cvar's own value (user.cfg) before any saved password replaced it.
 std::string baselinePassword;
 struct Prompt {
@@ -215,9 +228,11 @@ std::string savedFor(const Target &t) {
 } // namespace
 
 void beforeConnect() {
-    if (!enabled || !connectPassword) return;
+    if (!resolveConnect(GetModuleHandleW(L"Engine.dll"), GetModuleHandleW(L"Core.dll"))) return;
     if (!baselineKnown) { baselinePassword = currentPassword(); baselineKnown = true; }
     attempt = joinTarget();
+    requestTracked = enabled;
+    requestSent = false;
     const std::string saved = savedFor(attempt);
     attemptUsedSaved = !saved.empty();
     // A saved password for this server, else the cvar's own value (user.cfg): a
@@ -257,11 +272,47 @@ void openWhenReady() {
     const uintptr_t notifications = g ? read32(g + 0x120) : 0;
     const bool ready = g && menu && menuInteractive && menuInteractive() && !busyMenu(menu) &&
                        (!notifications || !read32(notifications + 0x10));
+    // Lab typing (nobody to press OK): the disconnect notification is confirmed.
+    static uint64_t labConfirmed = 0;
+    if (!ready && labTypingWanted() && now - prompt.since > 4000 && now - labConfirmed > 2500 && menu && menuInteractive &&
+        menuInteractive() && menus::queueCommand(0x0b)) {
+        labConfirmed = now;
+        log("Lab typing: confirmed the menu in front of the prompt");
+    }
+    static uint64_t traced = 0;
+    if (!ready && now - traced > 5000) {
+        traced = now;
+        log("Join password: prompt waits (menu %08x table %x interactive %d notifications %u)", unsigned(menu),
+            menu ? unsigned(read32(menu) - sam) : 0u, menu && menuInteractive ? menuInteractive() : 0,
+            notifications ? read32(notifications + 0x10) : 0u);
+    }
     if (!ready) { prompt.readySince = 0; return; }
     if (!prompt.readySince) prompt.readySince = now;
     if (now - prompt.readySince < 400) return;
     prompt.pending = false;
     openPrompt();
+}
+// The refused connection's last packets (the server's disconnect message, resent)
+// stay in Steam's P2P queue, channel 0, which the engine's Steam socket reads
+// (CSteamSocket::Receive: ISteamNetworking slot 2 ReadP2PPacket, slot 1
+// IsP2PPacketAvailable). A new client read them first and took the old refusal as
+// its own (V1303, V1304). They are dropped before joining again.
+unsigned drainOldPackets() {
+    void *networking = steamNetworking ? steamNetworking() : nullptr;
+    if (!networking || !readable(uintptr_t(networking), 4)) return 0;
+    using Available = bool(__thiscall *)(void *, uint32_t *, int);
+    using Read = bool(__thiscall *)(void *, void *, uint32_t, uint32_t *, uint64_t *, int);
+    void **table = *static_cast<void ***>(networking);
+    unsigned dropped = 0;
+    static uint8_t scrap[65536];
+    uint32_t size = 0;
+    while (dropped < 512 && reinterpret_cast<Available>(table[1])(networking, &size, 0)) {
+        uint32_t read = 0;
+        uint64_t remote = 0;
+        if (!reinterpret_cast<Read>(table[2])(networking, scrap, sizeof scrap, &read, &remote, 0)) break;
+        ++dropped;
+    }
+    return dropped;
 }
 // Joins the prompt's server again the way the server list does.
 void rejoin(const Target &t) {
@@ -275,7 +326,8 @@ void rejoin(const Target &t) {
     *reinterpret_cast<uint32_t *>(sam + 0x402fa4) = 0;
     auto *specified = reinterpret_cast<NativeString *>(sam + 0x4030a0);
     if (specified->text && specified->text[0] && stringAssign) stringAssign(specified, "");
-    log("Join password: joining %s again", t.key().c_str());
+    const unsigned dropped = drainOldPackets();
+    log("Join password: joining %s again (%u old packets dropped)", t.key().c_str(), dropped);
     closeMenus();
     startJoin(g);
 }
@@ -302,6 +354,7 @@ void __cdecl popupEvent(const char *name, const char *event, int argument) {
     const Target t = prompt.target;
     const bool accept = !std::strcmp(event, "OnAccept");
     const std::string password = accept ? takeEnteredText() : std::string(); // Cancel removed it already.
+    log("Join password: prompt %s (%u characters)", event, unsigned(password.size()));
     if (password.empty()) {
         if (prompt.savedWasWrong) {
             forgetPassword(t.addressKey());
@@ -342,11 +395,21 @@ int __fastcall listCommand(void *list, void *edx, int command, int argument) {
 }
 // The client's network messages: a refused join (disconnect, type 5) whose reason
 // is a password asks for one.
+void __fastcall connectRequest(void *request, void *edx) {
+    originalConnectRequest(request, edx); // Reads net_strConnectPassword into the request.
+    requestSent = true;
+    log("Join password: connect request sent (%s)", currentPassword().empty() ? "no password" : "with a password");
+}
 int __fastcall processMessage(void *client, void *edx, void *message) {
     const uintptr_t m = uintptr_t(message);
     if (enabled && readable(m, 0x18) && read32(m + 4) == 5) {
         const auto reason = reinterpret_cast<const char *>(uintptr_t(read32(m + 0x14)));
         const te::Refusal refusal = readable(uintptr_t(reason), 1) ? te::classifyRefusal(reason) : te::Refusal::None;
+        if (refusal != te::Refusal::None && requestTracked && !requestSent) {
+            // The previous connection's refusal: this join's request is still to come.
+            log("Join password: an earlier connection's refusal ignored (this join's request is not sent yet)");
+            return 1;
+        }
         if (refusal != te::Refusal::None) {
             prompt = {};
             prompt.pending = true;
@@ -365,6 +428,8 @@ int __fastcall processMessage(void *client, void *edx, void *message) {
 int WINAPI toUnicode(UINT key, UINT scan, const BYTE *state, LPWSTR buffer, int size, UINT flags) {
     uint16_t unit = 0;
     if (te::injectedUnit(scan, unit) && buffer && size > 0) {
+        static unsigned traced = 0;
+        if (traced < 48) { ++traced; log("Text entry: character delivered to the game's text translation"); }
         buffer[0] = wchar_t(unit);
         if (size > 1) buffer[1] = 0;
         return 1;
@@ -401,6 +466,7 @@ Field focusedField() {
 Field lastField;
 uint64_t fieldSince = 0;
 uint32_t focusGeneration = 0, keysRead = 0, hostKeyboard = 0, hostGeneration = 0;
+uint32_t enteredGeneration = 0; // Enter sent for this field: later keys are not for it.
 WORD keyDown = 0;
 void post(WORD key, uint32_t lParam) {
     if (const HWND window = gameWindow()) PostMessageW(window, (lParam & 0x80000000u) ? WM_KEYUP : WM_KEYDOWN, key, LPARAM(lParam));
@@ -412,6 +478,12 @@ uint32_t keyLParam(WORD key, bool up) {
 }
 // One key per frame: Core keeps only the last key message for the translation.
 void inject(te::KeyEvent e) {
+    static unsigned traced = 0;
+    if (traced < 48) {
+        ++traced;
+        log("Text entry: key %s%s", e.kind == te::KeyKind::Char ? "character" : e.kind == te::KeyKind::Enter ? "Enter" : "Backspace",
+            gameWindow() ? "" : " (no game window)");
+    }
     if (e.kind == te::KeyKind::Backspace) { keyDown = VK_BACK; post(VK_BACK, keyLParam(VK_BACK, false)); }
     else if (e.kind == te::KeyKind::Enter) { keyDown = VK_RETURN; post(VK_RETURN, keyLParam(VK_RETURN, false)); }
     else { keyDown = 'A'; post('A', te::injectedLParam(e.unit)); } // ToUnicode answers the unit.
@@ -421,6 +493,7 @@ void inject(te::KeyEvent e) {
 std::wstring labText;
 size_t labTyped = 0;
 bool labEnter = false, labStarted = false;
+uint64_t labDelayMs = 1500;
 void labTypingInit() {
     static bool done = false;
     if (done) return;
@@ -429,6 +502,8 @@ void labTypingInit() {
     if (GetEnvironmentVariableW(L"SS2VR_LAB_TYPE", v, 256)) labText = v;
     wchar_t e[2]{};
     labEnter = GetEnvironmentVariableW(L"SS2VR_LAB_TYPE_ENTER", e, 2) == 1 && e[0] == L'1';
+    wchar_t delay[16]{};
+    if (GetEnvironmentVariableW(L"SS2VR_LAB_TYPE_DELAY_MS", delay, 16)) labDelayMs = _wtoi(delay);
     if (!labText.empty()) log("Lab typing: %u characters%s", unsigned(labText.size()), labEnter ? " and Enter" : "");
 }
 bool labKey(te::KeyEvent &e) {
@@ -456,23 +531,28 @@ void textPoll() {
             t.focusGeneration = focusGeneration;
             t.maxChars = 0;
             std::strncpy(t.description, field.password ? "Server password" : field.chat ? "Chat" : "Text", sizeof t.description - 1);
+            if (t.hostKeyboard != hostKeyboard || t.hostGeneration != hostGeneration)
+                log("Text entry: headset keyboard for field %u: %s", t.hostGeneration,
+                    t.hostKeyboard == TextKeyboardSteamVR ? "SteamVR" : t.hostKeyboard == TextKeyboardWayVR ? "WayVR"
+                    : t.hostKeyboard == TextKeyboardUnavailable ? "none available" : "none");
             hostKeyboard = t.hostKeyboard;
             hostGeneration = t.hostGeneration;
             if (t.keyWrite - keysRead > TextEntryRing) keysRead = t.keyWrite - TextEntryRing;
             while (keysRead != t.keyWrite && !haveKey) {
                 const uint32_t word = t.keys[keysRead % TextEntryRing];
                 ++keysRead;
-                haveKey = field.active() && te::unpackKey(word, key);
+                haveKey = field.active() && focusGeneration != enteredGeneration && te::unpackKey(word, key);
             }
         }
     }
     if (!haveKey && field.active() && !field.chat) {
-        if (!labStarted && (!labText.empty() || labEnter) && GetTickCount64() - fieldSince > 1500) {
+        if (!labStarted && (!labText.empty() || labEnter) && GetTickCount64() - fieldSince > labDelayMs) {
             labStarted = true;
             log("Lab typing starts");
         }
         if (labStarted) haveKey = labKey(key);
     }
+    if (haveKey && key.kind == te::KeyKind::Enter) enteredGeneration = focusGeneration;
     if (haveKey) inject(key);
 }
 } // namespace
@@ -496,9 +576,12 @@ void poll() {
     textPoll();
 }
 
-void initialize(HMODULE samModule, HMODULE engine, HMODULE core, ExportHook hook, InternalHook internalHook) {
-    if (!samModule || !engine || !core || !hook || !internalHook) return;
-    sam = reinterpret_cast<uintptr_t>(samModule);
+namespace {
+// Engine/Core exports and the password file; also used by a command-line +connect,
+// which comes before the engine attach (initialize).
+bool resolveConnect(HMODULE engine, HMODULE core) {
+    if (connectPassword && stringAssign) return true;
+    if (!engine || !core) return false;
     const auto proc = [](HMODULE m, const char *name) { return reinterpret_cast<void *>(GetProcAddress(m, name)); };
     stringConstruct = reinterpret_cast<decltype(stringConstruct)>(proc(core, "??0CString@SeriousEngine@@QAE@PBD@Z"));
     stringDestruct = reinterpret_cast<decltype(stringDestruct)>(proc(core, "??1CString@SeriousEngine@@QAE@XZ"));
@@ -512,8 +595,21 @@ void initialize(HMODULE samModule, HMODULE engine, HMODULE core, ExportHook hook
     serverLobby = static_cast<uint32_t *>(proc(engine, "?net_idSteamServerLobby@SeriousEngine@@3VCSteamID@@A"));
     serverAddress = static_cast<uint32_t *>(proc(engine, "?net_ulServerAddress@SeriousEngine@@3KA"));
     serverPort = static_cast<int32_t *>(proc(engine, "?net_iServerPort@SeriousEngine@@3JA"));
-    if (const HMODULE steam = GetModuleHandleW(L"steam_api.dll"))
+    std::wstring bin;
+    if (storeFile.empty() && moduleDirectory(nullptr, bin)) storeFile = bin + L"SS2VR\\SS2VR.passwords.ini";
+    return connectPassword && stringAssign && steamGameserver && serverLobby && serverAddress && serverPort;
+}
+} // namespace
+
+void initialize(HMODULE samModule, HMODULE engine, HMODULE core, ExportHook hook, InternalHook internalHook) {
+    if (!samModule || !engine || !core || !hook || !internalHook) return;
+    sam = reinterpret_cast<uintptr_t>(samModule);
+    const auto proc = [](HMODULE m, const char *name) { return reinterpret_cast<void *>(GetProcAddress(m, name)); };
+    resolveConnect(engine, core);
+    if (const HMODULE steam = GetModuleHandleW(L"steam_api.dll")) {
         matchmakingServers = reinterpret_cast<decltype(matchmakingServers)>(proc(steam, "SteamMatchmakingServers"));
+        steamNetworking = reinterpret_cast<decltype(steamNetworking)>(proc(steam, "SteamNetworking"));
+    }
     openPopup = reinterpret_cast<decltype(openPopup)>(sam + 0x19c230);
     storeGet = reinterpret_cast<decltype(storeGet)>(sam + 0x19b4a0);
     storeRemove = reinterpret_cast<decltype(storeRemove)>(sam + 0x19b5d0);
@@ -542,14 +638,14 @@ void initialize(HMODULE samModule, HMODULE engine, HMODULE core, ExportHook hook
     if (!resolved) { log("Join password and text entry unavailable: native symbols missing (table %d)", int(tableOk)); return; }
     bool ok = hook(engine, "?ProcessMessage@CClientInterface@SeriousEngine@@MAEHPAVCNetworkMessage@2@@Z",
                    reinterpret_cast<void *>(processMessage), reinterpret_cast<void **>(&originalProcessMessage));
+    ok = hook(engine, "?AcquireData@CNMConnectRequest@SeriousEngine@@UAEXXZ", reinterpret_cast<void *>(connectRequest),
+              reinterpret_cast<void **>(&originalConnectRequest)) && ok;
     ok = internalHook(engine, 0x1a9170, reinterpret_cast<void *>(serverResponded), reinterpret_cast<void **>(&originalServerResponded)) && ok;
     ok = internalHook(samModule, 0x1a1130, reinterpret_cast<void *>(popupEvent), reinterpret_cast<void **>(&originalPopupEvent)) && ok;
     ok = internalHook(samModule, 0x1cb1b0, reinterpret_cast<void *>(listCommand), reinterpret_cast<void **>(&originalListCommand)) && ok;
     ok = hook(GetModuleHandleW(L"user32.dll"), "ToUnicode", reinterpret_cast<void *>(toUnicode), reinterpret_cast<void **>(&originalToUnicode)) && ok;
-    std::wstring bin;
-    if (moduleDirectory(nullptr, bin)) storeFile = bin + L"SS2VR\\SS2VR.passwords.ini";
     // Detours pass through until every hook is in place.
-    enabled = ok && originalProcessMessage && originalServerResponded && originalPopupEvent && originalListCommand && originalToUnicode;
+    enabled = ok && originalProcessMessage && originalConnectRequest && originalServerResponded && originalPopupEvent && originalListCommand && originalToUnicode;
     log("Join password and text entry %s (VrKeyboard=%d SavePasswords=%d)", enabled ? "ready" : "unavailable", keyboardSetting,
         int(savePasswords));
 }
