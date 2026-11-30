@@ -265,6 +265,33 @@ void __fastcall channelSoundPlay(void *self, void *edx, void *sound, unsigned lo
     originalChannelSoundPlay(self, edx, sound, flags);
     if (saw && (flags & 1)) noteSawChannel(self, sound); // A looping saw engine.
 }
+// Level music held silent (holdMusic): CSoundChannel::Update(float) is how the
+// engine sets each channel's volume every mixer update (Engine 1A1090, thiscall):
+// the channel's class volume (effects / snd_fMusicVolume for SCF_MUSIC 0x08 /
+// movie for SCF_MOVIE 0x40) times the factor, which its caller (1A3DBF) passes as
+// 1 or as the voice ducking level while a voice line plays. A music channel (not a
+// voice, 0x20, which ignores the factor) gets the factor scaled by musicGain, so
+// nothing the game saves (snd_fMusicVolume) is written, no channel is paused (a
+// replicated music change resumes paused ones) and no channel pointer is kept.
+using ChannelUpdate = void(__fastcall *)(void *, void *, float);
+ChannelUpdate originalChannelUpdate = nullptr;
+std::atomic<float> musicGain{1.f};
+std::atomic<unsigned> musicScaled{0};
+constexpr uint32_t ScfMusic = 0x08, ScfVoice = 0x20, ScfMovie = 0x40; // Movie class wins over music (1A1206).
+void __fastcall channelUpdate(void *self, void *edx, float factor) {
+    const float gain = musicGain.load(std::memory_order_relaxed);
+    if (gain < 1.f && self && (*static_cast<const uint32_t *>(self) & (ScfMusic | ScfVoice | ScfMovie)) == ScfMusic) {
+        factor *= gain;
+        musicScaled.fetch_add(1, std::memory_order_relaxed);
+    }
+    originalChannelUpdate(self, edx, factor);
+}
+void hookChannelUpdate(HMODULE engine) {
+    void *update = reinterpret_cast<void *>(GetProcAddress(engine, "?Update@CSoundChannel@SeriousEngine@@QAEXM@Z"));
+    const bool ok = update && createHook(update, reinterpret_cast<void *>(channelUpdate), reinterpret_cast<void **>(&originalChannelUpdate)) == MH_OK &&
+                    MH_EnableHook(update) == MH_OK;
+    log("Level music hold %s", ok ? "ready (co-op films silence the level music)" : "unavailable (sound channel update not hooked)");
+}
 void hookSoundNames(HMODULE engine) {
     const HMODULE core = GetModuleHandleW(L"Core.dll");
     resourceFileOf = core ? reinterpret_cast<ResourceFileOf>(GetProcAddress(core,
@@ -476,6 +503,24 @@ void __cdecl startup(int api, long frequency) {
 void configure(const Config &c) { config = c; }
 void measureBackend() { stream_recovery::install(); backend_perf::install(); }
 
+void holdMusic(bool hold) {
+    // Out in 0.25 s as the film starts, back in over 1.5 s after it.
+    static uint64_t last = 0;
+    static bool held = false;
+    const uint64_t now = GetTickCount64();
+    const float seconds = last && now > last ? std::min(.25f, float(now - last) / 1000.f) : 0.f;
+    last = now;
+    if (hold != held) {
+        held = hold;
+        static unsigned logged = 0;
+        if (logged++ < 64) log("Level music %s (music channel updates scaled so far: %u)", hold ? "held silent for a film" : "returns after the film",
+                               musicScaled.load(std::memory_order_relaxed));
+    }
+    float gain = musicGain.load(std::memory_order_relaxed);
+    gain = hold ? std::max(0.f, gain - seconds * 4.f) : std::min(1.f, gain + seconds / 1.5f);
+    musicGain.store(gain, std::memory_order_relaxed);
+}
+
 void guardSawEngine(bool active, bool sawHeld) {
     if (!channelPlaying || !channelSound || !channelStop) return;
     const uint64_t now = GetTickCount64();
@@ -510,7 +555,7 @@ void installStartupHook() {
     wchar_t crash[2]{};
     if (GetEnvironmentVariableW(L"SS2VR_LAB_CRASH_TRACE", crash, 2) == 1 && crash[0] == L'1') AddVectoredExceptionHandler(1, crashTrace);
     HMODULE engine = GetModuleHandleW(L"Engine.dll");
-    if (engine) hookSoundNames(engine);
+    if (engine) { hookSoundNames(engine); hookChannelUpdate(engine); }
     void *target = engine ? reinterpret_cast<void *>(GetProcAddress(engine, "?sfxStartup_t@SeriousEngine@@YAXW4SfxAPI@1@J@Z")) : nullptr;
     if (!target || createHook(target, reinterpret_cast<void *>(startup), reinterpret_cast<void **>(&originalStartup)) != MH_OK ||
         MH_EnableHook(target) != MH_OK) {

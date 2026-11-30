@@ -4,6 +4,7 @@
 #include "common/session_focus.hpp"
 #include "game.hpp"
 #include "multiplayer.hpp"
+#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -331,6 +332,7 @@ static int(__cdecl *queueLevelFilms)(const char *, int, float) = nullptr;
 // player other than the one at the change.
 static std::string pendingOutro, pendingLevel;
 static uint32_t playerAtChange = 0;
+static uint64_t filmsQueuedAt = 0;
 static bool levelFilms(uintptr_t game, const char *world) {
     const bool network = multiplayer::remoteClient() || multiplayer::server();
     return game && world && network && read32(game + 0x10) && !read32(base + 0x40334c);
@@ -351,9 +353,29 @@ void playPendingFilms() {
         const int episode = queueLevelFilms(pendingLevel.c_str(), 2, queued > 0 ? -1.f : 2.f);
         queued += episode + queueLevelFilms(pendingLevel.c_str(), 0, queued > 0 || episode > 0 ? -1.f : .5f);
     }
+    if (queued > 0) filmsQueuedAt = std::max<uint64_t>(1, GetTickCount64());
     traceLevelFilms("play", queued, pendingLevel.c_str());
     pendingLevel.clear();
     pendingOutro.clear();
+}
+// The films play over a level whose world keeps running, so its music (started
+// at the load from the server's replicated music state) would play under them;
+// single player shows them before the load (or after the level), with no level
+// music. Only films queued here count (not levelActive: a client's snapshot is not
+// initialized before VR negotiates, and the first film plays before that): from the
+// queueing (up to 5 s for the movie process to come to the front, the first film
+// fades in over 2 s) until no movie has been in front for 1 s (chained films hold).
+bool levelFilmShowing() {
+    static uint64_t lastMovie = 0;
+    if (!filmsQueuedAt || !(multiplayer::remoteClient() || multiplayer::server())) {
+        filmsQueuedAt = lastMovie = 0;
+        return false;
+    }
+    const uint64_t now = GetTickCount64();
+    if (movieOnTop()) lastMovie = now;
+    const bool showing = lastMovie ? now - lastMovie < 1000 : now - filmsQueuedAt < 5000;
+    if (!showing) filmsQueuedAt = lastMovie = 0;
+    return showing;
 }
 static int __fastcall levelStart(void *game, void *edx, const char *world) {
     const bool films = levelFilms(uintptr_t(game), world);

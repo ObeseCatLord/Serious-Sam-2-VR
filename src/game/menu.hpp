@@ -26,4 +26,8 @@ bool interactiveMenu();
 // Co-op level films the last level change left waiting for the local player (main
 // thread, after a simulation step): queued once that player is live in the new level.
 void playPendingFilms();
+// One of those films is showing over the live network level (or was queued a
+// moment ago, or the last one ended under a second ago, so chained films hold).
+// Main thread, once per frame.
+bool levelFilmShowing();
 } // namespace ss2vr::game::menus

@@ -75,6 +75,10 @@ struct VrSettings {
     // [Audio] Spatial: the game's sound on OpenAL Soft with HRTF and the tracked
     // head as the listener; Occlusion: sounds behind walls are muffled.
     bool spatialAudio = true, audioOcclusion = true;
+    // [Audio] FilmsSilenceMusic: a co-op level film (episode, intro, outro: played
+    // over the running level) silences the level music, as single player plays
+    // them with none; the music fades back in after the film.
+    bool filmsSilenceMusic = true;
     // [HUD] Mode: 1 the game's HUD as watch faces on the wrists (health, armor,
     // lives, Netricsa left; ammo, grenades right; the rest head-mounted), 0 all
     // head-mounted. WristScale: metres the HUD's full width spans on a wrist.

@@ -753,6 +753,7 @@ static void pollSettingsFile() {
     settings.rideHeadPitch = fresh.rideHeadPitch;
     settings.gripTurnRateDegrees = fresh.gripTurnRateDegrees;
     settings.audioOcclusion = fresh.audioOcclusion; // [Audio] Spatial picks the sound backend at startup.
+    settings.filmsSilenceMusic = fresh.filmsSilenceMusic;
     settings.hudMode = fresh.hudMode;
     settings.hudWristScale = fresh.hudWristScale;
     settings.voice = fresh.voice;
@@ -11672,6 +11673,7 @@ static void maintainSpatialAudio() {
     spatial_audio::configure({settings.spatialAudio, settings.audioOcclusion});
     hud_wrist::configure(settings.hudMode == 1, settings.hudWristScale, settings.hudWristOffset);
     spatial_audio::frame();
+    spatial_audio::holdMusic(settings.filmsSilenceMusic && menus::levelFilmShowing());
     const auto s = copySnapshot();
     spatial_audio::guardSawEngine(singlePlayer() && s.initialized && livePlayer(s),
                                   s.ui.currentWeapon[0] == 0 || s.ui.currentWeapon[1] == 0);
