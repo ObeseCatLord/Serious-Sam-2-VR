@@ -87,12 +87,15 @@ static uint64_t advancePresentationRevision() {
 static bool compatiblePose(const network::PosePacket &a, const network::PosePacket &b) {
     return samePresentationIdentity(1, 1, a, 1, 1, b, true, true);
 }
-struct Peer : network::OrderedPosePolicy {
+struct Peer : network::PeerInput {
     uint32_t brain = 0, avatar = 0, incarnation = 0;
     uint64_t frozenTick = 0, presentationRevision = 0;
     Sample frozen;
-    uint64_t rateStart = 0, lastRelay = 0, streamRateStart = 0;
-    unsigned rateCount = 0, streamRateCount = 0;
+    uint64_t rateStart = 0, lastRelay = 0;
+    unsigned rateCount = 0;
+    // Lease heartbeat and intent epochs last sent to this client (completeTick).
+    uint64_t lastAckMs = 0;
+    uint32_t ackedEpoch[2]{};
     ss2vr::voice::Admission voice; // Per-source voice budget and duplicates.
     // Name tags: this peer's Identity (its Steam account), and the recipient
     // server nonce each other slot was last sent it under (IdentityRelay).
@@ -109,11 +112,10 @@ struct Peer : network::OrderedPosePolicy {
         avatar = nextAvatar;
     }
 };
-static bool receivePeer(Peer &peer, const network::PosePacket &pose, uint64_t now,
-                        network::Ack &discard, bool capacity = true) {
+static bool receivePeer(Peer &peer, const network::PosePacket &pose, uint64_t now, bool capacity = true) {
     const bool previouslyValid = peer.validation.fresh(now);
-    const auto previous = peer.hasPending ? peer.pending : peer.active;
-    const bool accepted = peer.receive(pose, now, discard, capacity);
+    const auto previous = peer.hasLatest ? peer.latest : peer.active;
+    const bool accepted = peer.receive(pose, now, capacity);
     if (accepted && (!previouslyValid || !peer.presentationRevision || !compatiblePose(previous, pose)))
         peer.presentationRevision = advancePresentationRevision();
     return accepted;
@@ -123,15 +125,18 @@ static std::array<Peer, 18> peers;
 // the log every 5 s (reportDiagnostics) so a session's traffic is visible.
 static std::atomic<unsigned> seenHello{0}, seenPose{0}, seenVoice{0}, seenAck{0}, seenRelay{0}, seenVoiceRelay{0},
     sentHello{0}, sentPose{0}, sentVoice{0};
-// Server: time between Poses arriving from one slot (the client sends its next
-// Pose only after the ACK of the last one). The worst gap is reset per summary.
+// Server: time between accepted Poses from one slot (the client streams them at
+// its input rate). The worst gap is reset per summary.
 static std::array<uint64_t, 18> lastPoseArrival{};
-static std::atomic<unsigned> poseGapsOver200{0}, poseGapsOverLease{0};
-// Tracking stream Poses (unreliable): server received/applied, client sent.
-static std::atomic<unsigned> seenStream{0}, appliedStream{0}, sentStream{0};
-static std::atomic<unsigned> poseStreamHz{network::PoseStreamDefaultHz};
+static std::atomic<unsigned> poseGapsOver100{0}, poseGapsOverAuthority{0}, refusedPose{0};
+// Rebuilt presses (fire, gesture) the server served, and those lost to a
+// backlog cap or lack of admission are not counted: see PressEdges.
+static std::atomic<unsigned> servedPresses{0}, sentAcks{0};
+// Client: presses counted into the stream.
+static std::atomic<unsigned> countedPresses{0};
+static std::atomic<unsigned> poseStreamHz{network::InputStreamDefaultHz};
 // Engine cli_iMaxOutBPS: the client's upload limit the stream must fit (raised
-// at connect, bridge.cpp); unknown means no stream.
+// at connect, bridge.cpp); unknown means the minimum rate.
 static const int32_t *clientUploadLimit = nullptr;
 static std::atomic<uint64_t> worstPoseGap{0};
 static network::PosePacket lastRelayPose{};
@@ -153,13 +158,13 @@ struct Local {
     uint32_t brain = 0, avatar = 0;
     uint64_t clientNonce = 0, serverNonce = 0;
     uint64_t lastHello = 0, lastSent = 0, lastAck = 0;
-    uint64_t lastSeen = 0, lastStream = 0; // Last submitted frame (stall-aware lease); last stream Pose.
-    network::PosePacket lastReliable; // The last reliable Pose handed to transport (the stream's base).
-    bool hasLastReliable = false;
+    uint64_t lastSeen = 0; // Last submitted frame (stall-aware lease).
     uint32_t sequence = 0;
     uint8_t lastFireMask = 0;
-    network::PendingIntents pending;
-    network::ConsumptionCredits credits;
+    // Cumulative admitted presses per slot under this capability (the stream's
+    // pressSerial/gesturePressSerial).
+    uint16_t pressSerial[2]{}, gesturePressSerial[2]{};
+    network::LocalIntents pending;
     network::PosePacket latest;
     network::LocalPoseCapture capture;
     uint8_t lastGestureDownMask = 0;
@@ -311,8 +316,7 @@ static network::ParseResult decode(const uint8_t *data, int length, network::Mes
         return network::ParseResult::Malformed;
     return network::parse(std::string_view(reinterpret_cast<const char *>(data + 2), bytes), message);
 }
-static bool send(uint32_t brain, const network::Message &message, bool reliable, int slot = -1,
-                 network::TransportPhase *phase = nullptr) {
+static bool send(uint32_t brain, const network::Message &message, bool reliable, int slot = -1) {
     if (!brain || !currentNet())
         return false;
     const bool localSourceResolved = resolve(brain) != nullptr;
@@ -322,8 +326,7 @@ static bool send(uint32_t brain, const network::Message &message, bool reliable,
         return false;
     const int selector = chatSelector();
     std::string carrier;
-    // Direct codec allocation failures are definitely before native transport.
-    // Contain them here so callers retain/revoke their original exact token.
+    // Direct codec allocation failures are contained here (before native transport).
     try {
         if (selector < 0 || !network::encode(message, carrier))
             return false;
@@ -355,14 +358,10 @@ static bool send(uint32_t brain, const network::Message &message, bool reliable,
     createMemory(stream.data(), bytes.data(), int(count) + 2);
     (reliable ? reliableCtor : unreliableCtor)(rpc.data());
     (reliable ? reliableData : unreliableData)(rpc.data(), 0, target, selector, stream.data());
-    if (phase)
-        *phase = network::TransportPhase::EnteredCall;
     if (slot < 0)
         sendNative(rpc.data());
     else
         sendToNative(rpc.data(), slot);
-    if (phase)
-        *phase = network::TransportPhase::ReturnedCall;
     (reliable ? reliableDtor : unreliableDtor)(rpc.data());
     streamDtor(stream.data());
     return true; // Native transport cloned the complete immutable RPC.
@@ -379,7 +378,7 @@ static void resetPeer(int slot) {
         lastPoseArrival[size_t(slot)] = 0; // A new player's first Pose is not a gap.
 }
 static bool sendPeerAck(void *server, int slot, uint32_t brain, uint32_t incarnation,
-                        const network::Ack &token) {
+                        const network::Ack &token, bool reliable = true) {
     network::Ack ack = token;
     ack.intentEpoch[0] = ack.intentEpoch[1] = 0;
     bool current = false;
@@ -399,7 +398,7 @@ static bool sendPeerAck(void *server, int slot, uint32_t brain, uint32_t incarna
     network::Message message{};
     message.kind = network::Kind::Ack;
     message.ack = ack;
-    return send(brain, message, true, slot); // Also verifies the native slot binding.
+    return send(brain, message, reliable, slot); // Also verifies the native slot binding.
 }
 static VoiceSink voiceSink = nullptr;
 // The listen host's own voice names this capability incarnation (peers count up from 1).
@@ -429,7 +428,7 @@ static void relayVoice(const network::VoicePacket &voice, uint32_t speaker, uint
             ++(sent ? slotVoice[size_t(to[i].slot)].relayed : slotVoice[size_t(to[i].slot)].relayFailed);
     }
 }
-static bool receiveServer(void *server, void *rpc, bool reliableTransport) {
+static bool receiveServer(void *server, void *rpc) {
     if (!hooksReady.load(std::memory_order_acquire))
         return false;
     auto data = reinterpret_cast<uint8_t *>(uintptr_t(read32(rpc, 0x20)));
@@ -455,10 +454,6 @@ static bool receiveServer(void *server, void *rpc, bool reliableTransport) {
     const uint64_t now = GetTickCount64();
     network::Message ack{};
     ack.kind = network::Kind::Ack;
-    // A capability replacement can retire at most the current interval and
-    // one pending token. Fixed storage owns no heap across native getters.
-    std::array<network::Ack, 2> discarded{};
-    size_t discardCount = 0;
     uint32_t incarnation = 0;
     bool reply = false;
     std::array<VoiceRecipient, 18> voiceTo{};
@@ -489,44 +484,30 @@ static bool receiveServer(void *server, void *rpc, bool reliableTransport) {
                     if (negotiatedLogs++ < 64)
                         log("Multiplayer VR client negotiated slot=%d brain=%08x avatar=%08x incarnation=%u", slot, brain, avatar,
                             nextIncarnation + 1);
-                    network::Ack old{};
-                    if (peer.finishInterval(old))
-                        discarded[discardCount++] = old;
-                    if (peer.discardPending(old))
-                        discarded[discardCount++] = old;
                     peer.resetForCapability(brain, avatar);
                     peer.incarnation = ++nextIncarnation;
                     peer.validation.bindCapability(message.hello.nonce, serverNonce);
                 }
             }
             reply = peer.validation.clientNonce == message.hello.nonce && peer.validation.serverNonce != 0;
-        } else if (message.kind == network::Kind::Pose && reliableTransport) {
+        } else if (message.kind == network::Kind::Pose) {
+            // The client's input stream (unreliable; the newest sequence wins).
+            // Nothing is acknowledged per Pose: completeTick sends the lease.
             ++seenPose;
-            if (auto &last = lastPoseArrival[size_t(slot) % lastPoseArrival.size()]; last && now >= last) {
-                const uint64_t gap = now - last;
-                if (gap > 200) ++poseGapsOver200;
-                if (gap > network::AuthorityPoseAgeMs) ++poseGapsOverLease;
-                if (gap > worstPoseGap.load()) worstPoseGap.store(gap);
-            }
-            lastPoseArrival[size_t(slot) % lastPoseArrival.size()] = now;
             if (now - peer.rateStart >= 1000) {
                 peer.rateStart = now;
                 peer.rateCount = 0;
             }
-            // Discard ACKs name the submitted capability, including retired ones;
-            // they return credit without reviving that capability on either peer.
-            reply = !receivePeer(peer, message.pose, now, ack.ack, ++peer.rateCount <= 40);
-        } else if (message.kind == network::Kind::Pose) {
-            // Unreliable: the client's tracking stream refining its last reliable
-            // Pose (coordinates and freshness only). Nothing is acknowledged.
-            ++seenStream;
-            if (now - peer.streamRateStart >= 1000) {
-                peer.streamRateStart = now;
-                peer.streamRateCount = 0;
-            }
-            if (++peer.streamRateCount <= network::PoseStreamMaxHz && peer.refreshTracking(message.pose, now)) {
-                ++appliedStream;
+            if (receivePeer(peer, message.pose, now, ++peer.rateCount <= network::MaxPosesPerSecond)) {
+                if (auto &last = lastPoseArrival[size_t(slot) % lastPoseArrival.size()]; last && now >= last) {
+                    const uint64_t gap = now - last;
+                    if (gap > 100) ++poseGapsOver100;
+                    if (gap > network::AuthorityPoseAgeMs) ++poseGapsOverAuthority;
+                    if (gap > worstPoseGap.load()) worstPoseGap.store(gap);
+                }
                 lastPoseArrival[size_t(slot) % lastPoseArrival.size()] = now;
+            } else {
+                ++refusedPose; // Late (reordered), another capability, malformed or over the rate.
             }
         } else if (message.kind == network::Kind::Identity && peer.validation.serverNonce &&
                    message.identity.clientNonce == peer.validation.clientNonce &&
@@ -564,8 +545,6 @@ static bool receiveServer(void *server, void *rpc, bool reliableTransport) {
         relayVoice(message.voice, voiceSpeaker, incarnation, voiceTo, voiceCount);
         if (voiceSink) voiceSink(voiceSpeaker, incarnation, message.voice); // The listen host hears it.
     }
-    for (size_t i = 0; i < discardCount; ++i)
-        sendPeerAck(server, slot, brain, incarnation, discarded[i]);
     if (reply && !sendPeerAck(server, slot, brain, incarnation, ack.ack)) {
         static unsigned traced = 0;
         if (traced++ < 16)
@@ -578,7 +557,7 @@ static void dispatchServer(void *server, void *rpc, bool reliableTransport) noex
     // Decode may allocate and native entity lookup can unwind. Each reentered
     // RPC boundary contains GNU errors locally; native SEH still propagates.
     withNativeFinally([&] {
-        if (!receiveServer(server, rpc, reliableTransport))
+        if (!receiveServer(server, rpc))
             (reliableTransport ? originalReliable : originalUnreliable)(server, rpc);
     }, [](bool aborted) noexcept {
         if (aborted)
@@ -670,21 +649,24 @@ static void executeClientBody(void *unusedThis, int h, uint32_t brain, int j, in
             if (message.kind == network::Kind::Ack) {
                 ++seenAck;
                 const uint64_t now = GetTickCount64();
-                if (local.credits.acknowledge(message.ack, local.clientNonce, local.serverNonce,
-                                             !local.serverNonce || network::leaseLive(now, local.lastAck, local.lastSeen))) {
-                    if (!message.ack.intentEpoch[0] || !message.ack.intentEpoch[1]) {
-                        return; // Retired/exhausted metadata can retire credit, never grant a lease.
-                    }
-                    if (!message.ack.acceptedSequence && local.serverNonce != message.ack.serverNonce)
+                // Acks of this client's nonce only; zero epochs (a retired or
+                // exhausted capability) never grant a lease. A Hello reply
+                // (sequence 0) names the server nonce of a new capability; any
+                // other Ack refreshes the lease of the live one (an expired lease
+                // is renegotiated with a new nonce instead, in submitInput).
+                const auto &a = message.ack;
+                if (a.clientNonce == local.clientNonce && a.intentEpoch[0] && a.intentEpoch[1]) {
+                    if (!a.acceptedSequence && local.serverNonce != a.serverNonce) {
                         local.pending.requireNeutral();
-                    if (!message.ack.acceptedSequence) {
-                        if (local.serverNonce != message.ack.serverNonce)
-                            log("Multiplayer VR negotiated with the server (avatar=%08x)", local.avatar);
-                        local.serverNonce = message.ack.serverNonce;
-                    }
-                    if (local.serverNonce == message.ack.serverNonce)
+                        log("Multiplayer VR negotiated with the server (avatar=%08x)", local.avatar);
+                        local.serverNonce = a.serverNonce;
                         local.lastAck = now;
-                    installIntentEpochs(message.ack.intentEpoch, now);
+                    }
+                    if (local.serverNonce == a.serverNonce &&
+                        (local.lastAck == now || network::leaseLive(now, local.lastAck, local.lastSeen))) {
+                        local.lastAck = now;
+                        installIntentEpochs(a.intentEpoch, now);
+                    }
                 }
             }
             if (message.kind == network::Kind::VoiceRelay) ++seenVoiceRelay;
@@ -770,14 +752,6 @@ static void executeClientBody(void *unusedThis, int h, uint32_t brain, int j, in
                                 remote.sample = {
                                     true,      true, mapped[1], relay.subjectIncarnation, GetTickCount64(),
                                     relay.pose, {}, revision};
-                            } else if (same && remote.sample.valid && relay.pose.sequence == remote.sample.pose.sequence &&
-                                       relay.pose.trackingGeneration == remote.sample.pose.trackingGeneration) {
-                                // The same Pose refined by its owner's tracking stream:
-                                // newer coordinates only, every intent field kept.
-                                remote.sample.pose.head = relay.pose.head;
-                                remote.sample.pose.grip[0] = relay.pose.grip[0];
-                                remote.sample.pose.grip[1] = relay.pose.grip[1];
-                                remote.sample.receivedMs = GetTickCount64();
                             }
                             if (remote.avatar == mapped[1] && remote.incarnation == relay.subjectIncarnation)
                                 remote.gestures.receive(remote.sample.pose, relay.pose, GetTickCount64());
@@ -840,7 +814,7 @@ bool negotiatedLocal() {
 }
 void setVoiceSink(VoiceSink sink) { voiceSink = sink; }
 void setPoseStreamHz(unsigned hz) {
-    poseStreamHz = hz > network::PoseStreamMaxHz ? network::PoseStreamMaxHz : hz;
+    poseStreamHz = hz; // Clamped and fitted to the upload limit by inputStreamHz.
 }
 bool voiceSession() {
     if (!hooksReady.load(std::memory_order_acquire) || !nativeInputHealthy() || !isServer || !isClient)
@@ -908,13 +882,23 @@ bool knownVrAvatar(uint32_t avatar) noexcept {
     ReleaseSRWLockShared(&lock);
     return known; // Local nonce/presentation replicas do not establish XR ownership.
 }
-struct ClientHandoff {
-    network::ConsumptionToken token{};
-    network::TransportPhase phase = network::TransportPhase::BeforeCall;
-    bool granted = false;
-};
-static bool submitInput(void *player, network::PosePacket &admitted, bool reliableEdge,
-            const network::LocalPoseCapture &capture, ClientHandoff &handoff) {
+// Counts the admitted presses (rising edges of the filtered fire and gesture
+// levels) into the capability's cumulative serials and stamps them on the packet.
+static uint8_t countPresses(network::PosePacket &packet) {
+    const uint8_t pressed = packet.fireMask & ~local.lastFireMask;
+    const uint8_t gesturePressed = packet.gestureDownMask & ~local.lastGestureDownMask;
+    local.lastFireMask = packet.fireMask;
+    local.lastGestureDownMask = packet.gestureDownMask;
+    for (unsigned hand = 0; hand < 2; ++hand) {
+        if (pressed & (1u << hand)) { ++local.pressSerial[hand]; ++countedPresses; }
+        if (gesturePressed & (1u << hand)) ++local.gesturePressSerial[hand];
+        packet.pressSerial[hand] = local.pressSerial[hand];
+        packet.gesturePressSerial[hand] = local.gesturePressSerial[hand];
+    }
+    return uint8_t(pressed | gesturePressed);
+}
+static bool submitInput(void *player, network::PosePacket &admitted, bool edge,
+                        const network::LocalPoseCapture &capture) {
     auto incoming = admitted;
     const auto inputSequence = capture.frame.sequence, inputTickMs = capture.frame.tickMs;
     network::invalidateWeaponIntents(admitted, network::HandMask);
@@ -938,14 +922,7 @@ static bool submitInput(void *player, network::PosePacket &admitted, bool reliab
     uint32_t brain = brainFor(slot), avatar = handleOf(player);
     uint64_t now = GetTickCount64();
     network::Message outgoing;
-    bool ready = false, retained = false;
-    auto &token = handoff.token;
-    uint8_t sentPulseMask = 0;
-    network::PendingIntents::HandoffReceipt pulseReceipt;
-    void *submittedNet = nullptr;
-    bool accepted = false;
-    network::Message streamMessage{}; // Client: unreliable tracking stream Pose.
-    bool streamReady = false;
+    bool ready = false, reliable = false, retained = false, accepted = false;
     network::Message identity{}; // Client: its Steam identity, once per capability and every 10 s.
     bool sendIdentity = false;
     if (!withPeerLock([&] {
@@ -967,6 +944,7 @@ static bool submitInput(void *player, network::PosePacket &admitted, bool reliab
         if (inputSequence > local.inputSequence)
             local.inputSequence = inputSequence;
         if (isServer()) {
+            // Listen host: its own player's packet goes straight into its peer.
             if (bound(currentNet(), slot, brain)) {
                 activeServer = currentNet();
                 auto &peer = peers[slot];
@@ -987,26 +965,27 @@ static bool submitInput(void *player, network::PosePacket &admitted, bool reliab
                 if (coordinatesReady)
                     local.pending.observeCapture(packet, capture, now);
                 local.pending.filterPrimaryIntents(packet);
+                countPresses(packet);
                 local.latest = packet;
                 local.hasLatest = true;
-                network::Ack discarded{};
-                accepted = receivePeer(peer, packet, now, discarded);
+                accepted = receivePeer(peer, packet, now);
                 peer.validation.filterWeaponIntents(packet);
                 admitted = packet;
             }
         } else if (isClient()) {
             local.lastAck = network::settleClientStall(now, local.lastAck, local.lastSeen);
             local.lastSeen = now;
-            if ((local.serverNonce && !network::leaseLive(now, local.lastAck, local.lastSeen)) ||
-                (!local.serverNonce && local.lastHello && now - local.lastHello > 500 &&
-                 local.credits.hasOutstandingCapability(local.clientNonce, 0))) {
-                local.credits.revokeHellos(); // Unanswered: a new Hello may go out.
+            if (local.serverNonce && !network::leaseLive(now, local.lastAck, local.lastSeen)) {
+                // The server went quiet: renegotiate under a new nonce.
+                log("Multiplayer VR lease expired (avatar=%08x); negotiating again", local.avatar);
                 local.serverNonce = 0;
                 local.lastHello = 0;
                 local.lastAck = 0;
                 local.sequence = 0;
                 local.lastFireMask = 0;
                 local.lastGestureDownMask = 0;
+                local.pressSerial[0] = local.pressSerial[1] = 0;
+                local.gesturePressSerial[0] = local.gesturePressSerial[1] = 0;
                 local.pending = {};
                 local.pending.requireNeutral();
                 local.intentBoundary[0] = local.intentBoundary[1] = {};
@@ -1021,43 +1000,33 @@ static bool submitInput(void *player, network::PosePacket &admitted, bool reliab
             if (coordinatesReady)
                 local.pending.observeCapture(packet, capture, now);
             local.pending.filterPrimaryIntents(packet);
+            const bool pressed = countPresses(packet) != 0;
             local.latest = packet;
             local.hasLatest = true;
             admitted = packet;
-            const uint8_t pressed = packet.fireMask & ~local.lastFireMask;
-            const uint8_t gesturePressed = packet.gestureDownMask & ~local.lastGestureDownMask;
-            local.lastFireMask = packet.fireMask;
-            local.lastGestureDownMask = packet.gestureDownMask;
-            retained = coordinatesReady && reliableEdge &&
-                local.pending.retain(packet, pressed, now, capture, gesturePressed);
-            retained = local.hasLatest || retained;
-            if (!local.serverNonce && local.clientNonce && !local.credits.full() &&
-                !local.credits.hasOutstandingCapability(local.clientNonce, 0)) {
-                if (!local.lastHello || now - local.lastHello >= 500) {
+            retained = true;
+            if (!local.serverNonce) {
+                // Unanswered Hellos repeat under the same nonce (the server
+                // answers a repeat with the same capability).
+                if (local.clientNonce && (!local.lastHello || now - local.lastHello >= 500)) {
                     outgoing.kind = network::Kind::Hello;
                     ++sentHello;
                     outgoing.hello.nonce = local.clientNonce;
-                    token = {local.clientNonce, 0, 0};
-                    ready = handoff.granted = local.credits.grant(token);
+                    ready = reliable = true;
                     local.lastHello = now;
                     static unsigned traced = 0;
                     if (traced++ < 32)
-                        log("Multiplayer client hello brain=%08x avatar=%08x granted=%d", unsigned(brain),
-                            unsigned(avatar), int(ready));
+                        log("Multiplayer client hello brain=%08x avatar=%08x", unsigned(brain), unsigned(avatar));
                 }
-            } else if (local.serverNonce && local.hasLatest && !local.credits.full() &&
-                       !local.credits.hasOutstandingCapability(local.clientNonce, local.serverNonce) &&
-                       local.sequence < UINT32_MAX && now - local.lastSent >= 50) {
+            } else if (const unsigned hz = network::inputStreamHz(poseStreamHz.load(std::memory_order_relaxed),
+                                                                  clientUploadLimit ? *clientUploadLimit : 0);
+                       local.sequence < UINT32_MAX &&
+                       (now - local.lastSent >= 1000 / hz || ((edge || pressed) && now - local.lastSent >= 4))) {
+                // The input stream: the newest Pose at the stream rate, and at
+                // once on a button edge. Unreliable: the next one supersedes it.
                 outgoing.kind = network::Kind::Pose;
-                ++sentPose;
                 outgoing.pose = local.latest;
-                outgoing.pose.serverNonce = local.serverNonce;
                 outgoing.pose.sequence = ++local.sequence;
-                if (coordinatesReady)
-                    sentPulseMask = local.pending.apply(outgoing.pose, now, local.capture);
-                sentPulseMask |= outgoing.pose.gesturePulseMask;
-                pulseReceipt = local.pending.handoffReceipt(sentPulseMask);
-                submittedNet = local.net;
                 if (!network::validatePose(outgoing.pose)) {
                     rejectLocalCapture();
                     network::invalidateWeaponIntents(admitted, network::HandMask);
@@ -1065,31 +1034,9 @@ static bool submitInput(void *player, network::PosePacket &admitted, bool reliab
                     retained = false;
                     return;
                 }
-                token = {local.clientNonce, local.serverNonce, outgoing.pose.sequence};
-                ready = handoff.granted = local.credits.grant(token);
-                if (ready) {
-                    local.lastSent = now;
-                    local.lastReliable = outgoing.pose;
-                    local.hasLastReliable = true;
-                }
-            } else if (const unsigned streamHz = network::affordablePoseStreamHz(
-                           poseStreamHz.load(std::memory_order_relaxed), clientUploadLimit ? *clientUploadLimit : 0);
-                       streamHz && coordinatesReady && local.serverNonce && local.hasLatest &&
-                       local.hasLastReliable && local.lastReliable.clientNonce == local.clientNonce &&
-                       local.lastReliable.serverNonce == local.serverNonce &&
-                       now - local.lastStream >= 1000 / streamHz && now - local.lastSent >= 1000 / streamHz) {
-                // Waiting for the reliable Pose's ACK: refine it with the newest
-                // coordinates, unreliably, while every intent field is unchanged
-                // (any change waits for the next reliable Pose instead).
-                auto stream = local.latest;
-                stream.serverNonce = local.serverNonce;
-                stream.sequence = local.lastReliable.sequence;
-                if (network::validatePose(stream) && network::sameStreamIntent(stream, local.lastReliable)) {
-                    streamMessage.kind = network::Kind::Pose;
-                    streamMessage.pose = stream;
-                    streamReady = true;
-                    local.lastStream = now;
-                }
+                ++sentPose;
+                ready = true;
+                local.lastSent = now;
             }
             if (local.serverNonce && local.clientNonce &&
                 (local.identityServerNonce != local.serverNonce || now - local.lastIdentity >= 10000)) {
@@ -1103,47 +1050,23 @@ static bool submitInput(void *player, network::PosePacket &admitted, bool reliab
         }
     }))
         return false;
-    if (ready) {
-        accepted = send(brain, outgoing, true, -1, &handoff.phase);
-        if (!accepted) {
-            AcquireSRWLockExclusive(&lock);
-            network::revokeUnsubmitted(local.credits, token, handoff.phase);
-            handoff.granted = false;
-            ReleaseSRWLockExclusive(&lock);
-        }
-    }
-    if (streamReady && send(brain, streamMessage, false))
-        ++sentStream;
+    if (ready)
+        accepted = send(brain, outgoing, reliable);
     if (sendIdentity && localSteamIdentity(identity.identity)) {
         static unsigned traced = 0;
         if (traced++ < 4)
             log("Multiplayer client identity sent (SteamID %s, name %u bytes)",
                 identity.identity.steamId ? "known" : "unknown", unsigned(identity.identity.nameBytes));
-        send(brain, identity, true); // Older servers drop it (unknown kind).
-    }
-    if (accepted && sentPulseMask) {
-        AcquireSRWLockExclusive(&lock);
-        if (local.net == submittedNet && local.avatar == avatar &&
-            local.clientNonce == token.clientNonce && local.serverNonce == token.serverNonce)
-            local.pending.consume(sentPulseMask, pulseReceipt);
-        ReleaseSRWLockExclusive(&lock);
+        send(brain, identity, true);
     }
     return accepted || retained;
 }
-bool submit(void *player, network::PosePacket &admitted, bool reliableEdge,
-            const network::LocalPoseCapture &capture) {
+bool submit(void *player, network::PosePacket &admitted, bool edge, const network::LocalPoseCapture &capture) {
     bool result = false;
-    ClientHandoff handoff; // Explicit token/phase ownership ABOVE finally.
     withNativeFinally([&] {
         if (nativeInputHealthy())
-            result = submitInput(player, admitted, reliableEdge, capture, handoff);
+            result = submitInput(player, admitted, edge, capture);
     }, [&](bool aborted) noexcept {
-        if (handoff.granted && handoff.phase == network::TransportPhase::BeforeCall) {
-            AcquireSRWLockExclusive(&lock);
-            network::revokeUnsubmitted(local.credits, handoff.token, handoff.phase);
-            ReleaseSRWLockExclusive(&lock);
-            handoff.granted = false;
-        }
         if (aborted) {
             result = false;
             nativeInputFailed();
@@ -1227,7 +1150,10 @@ static Sample freezeInput(void *player) {
             result.negotiated = peer.gameplayOwned();
             result.avatar = avatar;
             result.incarnation = peer.incarnation;
+            const uint8_t before = peer.frozen.valid ? peer.frozen.pose.fireMask : 0;
             result.valid = peer.freeze(now, result.pose, &relayPose);
+            for (unsigned hand = 0; hand < 2; ++hand)
+                if (result.pose.fireMask & ~before & (1u << hand)) ++servedPresses;
             result.receivedMs = peer.activeReceivedMs;
             result.presentationRevision = peer.presentationRevision;
             peer.frozen = result;
@@ -1329,14 +1255,14 @@ void reportDiagnostics() noexcept {
         seenVoiceRelay.load(), sentHello.load(), sentPose.load(), sentVoice.load(), negotiated, int(local.serverNonce != 0),
         lastRelayAvatar, double(r.head.p.x), double(r.head.p.y), double(r.head.p.z), double(r.grip[0].p.x),
         double(r.grip[0].p.y), double(r.grip[0].p.z), double(r.grip[1].p.x), double(r.grip[1].p.y), double(r.grip[1].p.z));
-    if (const uint64_t worst = worstPoseGap.exchange(0); isSrv && worst)
-        log("Multiplayer server pose gaps: over200ms=%u overLease=%u worst=%llums (lease %llums)", poseGapsOver200.load(),
-            poseGapsOverLease.load(), (unsigned long long)worst, (unsigned long long)network::AuthorityPoseAgeMs);
-    if (seenStream.load() || sentStream.load())
-        log("Multiplayer %s pose stream: in=%u applied=%u out=%u rate=%uHz", isSrv ? "server" : "client",
-            seenStream.load(), appliedStream.load(), sentStream.load(),
-            isSrv ? poseStreamHz.load() : network::affordablePoseStreamHz(poseStreamHz.load(),
-                                                                          clientUploadLimit ? *clientUploadLimit : 0));
+    if (const uint64_t worst = worstPoseGap.exchange(0); isSrv && (worst || refusedPose.load()))
+        log("Multiplayer server input: gaps over100ms=%u overAuthority=%u worst=%llums (authority %llums) refused=%u "
+            "presses served=%u acks=%u", poseGapsOver100.load(), poseGapsOverAuthority.load(), (unsigned long long)worst,
+            (unsigned long long)network::AuthorityPoseAgeMs, refusedPose.load(), servedPresses.load(), sentAcks.load());
+    if (isCli && sentPose.load())
+        log("Multiplayer client input: stream rate=%uHz (upload limit %d) presses counted=%u", network::inputStreamHz(
+            poseStreamHz.load(), clientUploadLimit ? *clientUploadLimit : 0), clientUploadLimit ? int(*clientUploadLimit) : -1,
+            countedPresses.load());
     reportVoice(isSrv);
 }
 bool beginTick() {
@@ -1354,17 +1280,12 @@ bool beginTick() {
     } else {
         ++tickSerial;
     }
-    // An interrupted active slot still owns its exact discard token. Stage it
-    // in this normal interval even if its avatar is no longer enumerated.
-    for (auto &peer : peers)
-        if (peer.awaitingConsumption && !peer.hasActive)
-            peer.frozenTick = tickSerial;
     tickPrepared = true;
     ReleaseSRWLockExclusive(&lock);
     return true;
 }
 namespace {
-struct PeerAckOwner { int slot; uint32_t brain, incarnation; network::Ack ack; };
+struct PeerAckOwner { int slot; uint32_t brain, incarnation; network::Ack ack; bool reliable; };
 static void abortPeerInterval(Peer &peer) noexcept {
     if (peer.hasActive)
         peer.abortInterval();
@@ -1376,22 +1297,6 @@ static void abortPeerInterval(Peer &peer) noexcept {
     peer.presentationRevision = advancePresentationRevision();
     if (local.avatar == peer.avatar && local.net == activeServer)
         installIntentEpochs(peer.validation.intentEpoch, GetTickCount64());
-}
-// Called only with captures from an actual slot. Exact token/incarnation checks
-// prevent a native send's reentry/replacement from retiring another interval.
-static void settlePeerAck(const PeerAckOwner &entry, bool submitted) noexcept {
-    AcquireSRWLockExclusive(&lock);
-    auto &peer = peers[entry.slot];
-    network::Ack live{};
-    if (peer.brain == entry.brain && peer.incarnation == entry.incarnation &&
-        peer.peekInterval(live) && live.clientNonce == entry.ack.clientNonce &&
-        live.serverNonce == entry.ack.serverNonce && live.acceptedSequence == entry.ack.acceptedSequence) {
-        if (submitted)
-            peer.confirmInterval(entry.ack);
-        else
-            abortPeerInterval(peer);
-    }
-    ReleaseSRWLockExclusive(&lock);
 }
 } // namespace
 // Server: forwards each peer's Identity to every other negotiated peer, under
@@ -1435,40 +1340,61 @@ static void relayIdentities() {
         send(pending[i].brain, message, true, pending[i].slot);
     }
 }
+// After each server interval: the lease heartbeat (every LeaseHeartbeatMs to a
+// client whose stream is live, unreliable) and, at once and reliably, the new
+// intent epochs after a weapon change. The listen host's own player installs
+// its epochs directly.
 void completeTick() {
-    std::array<PeerAckOwner, 18> completed{};
+    std::array<PeerAckOwner, 18> due{};
     size_t count = 0, next = 0;
     void *server = nullptr;
     withNativeFinally([&] {
+        const uint64_t now = GetTickCount64();
         if (!withPeerLock([&] {
             if (!tickPrepared)
                 return;
             for (int index = 0; index < int(peers.size()); ++index) {
                 auto &peer = peers[index];
-                if (!peer.awaitingConsumption || peer.frozenTick != tickSerial)
+                const auto &v = peer.validation;
+                if (!peer.brain || !v.clientNonce || !v.serverNonce || !v.intentEpoch[0] || !v.intentEpoch[1] ||
+                    (local.avatar == peer.avatar && local.net == activeServer))
                     continue;
-                network::Ack ack{};
-                if (peer.peekInterval(ack))
-                    completed[count++] = {index, peer.brain, peer.incarnation, ack};
+                const bool epochs = peer.ackedEpoch[0] != v.intentEpoch[0] || peer.ackedEpoch[1] != v.intentEpoch[1];
+                if (!epochs && !(v.fresh(now) && now - peer.lastAckMs >= network::LeaseHeartbeatMs))
+                    continue;
+                peer.lastAckMs = now;
+                peer.ackedEpoch[0] = v.intentEpoch[0];
+                peer.ackedEpoch[1] = v.intentEpoch[1];
+                due[count++] = {index, peer.brain, peer.incarnation, {v.clientNonce, v.serverNonce, v.lastSequence}, epochs};
             }
             server = activeServer;
             tickPrepared = false;
         }))
             return;
         for (; next < count; ++next) {
-            const auto &entry = completed[next];
-            const bool submitted = sendPeerAck(server, entry.slot, entry.brain, entry.incarnation, entry.ack);
-            settlePeerAck(entry, submitted);
+            const auto &entry = due[next];
+            if (sendPeerAck(server, entry.slot, entry.brain, entry.incarnation, entry.ack, entry.reliable)) {
+                ++sentAcks;
+                continue;
+            }
+            // Not sent: the epochs go again at the next interval.
+            AcquireSRWLockExclusive(&lock);
+            auto &peer = peers[entry.slot];
+            if (peer.brain == entry.brain && peer.incarnation == entry.incarnation)
+                peer.ackedEpoch[0] = peer.ackedEpoch[1] = 0;
+            ReleaseSRWLockExclusive(&lock);
         }
         if (server) relayIdentities();
     }, [&](bool aborted) noexcept {
         if (aborted)
             nativeInputFailed();
-        // Slots retain every token until confirmed handoff. Ambiguous/unsent
-        // ACKs are safe to retry through that same inactive slot; duplicates
-        // cannot refresh a client lease or return another token's credit.
-        for (; next < count; ++next)
-            settlePeerAck(completed[next], false);
+        for (; next < count; ++next) {
+            AcquireSRWLockExclusive(&lock);
+            auto &peer = peers[due[next].slot];
+            if (peer.brain == due[next].brain && peer.incarnation == due[next].incarnation)
+                peer.ackedEpoch[0] = peer.ackedEpoch[1] = 0;
+            ReleaseSRWLockExclusive(&lock);
+        }
     });
 }
 void abortTick() noexcept {
@@ -1615,50 +1541,17 @@ Sample PresentationReadGuard::sample(uint32_t avatar) const {
     return {};
 }
 void invalidatePlayer(void *player) {
-    std::array<PeerAckOwner, 18> discarded{};
-    size_t count = 0, next = 0;
-    void *server = nullptr;
-    withNativeFinally([&] {
-        const uint32_t avatar = handleOf(player);
-        if (!withPeerLock([&] {
-            for (int slot = 0; slot < int(peers.size()); ++slot) {
-                auto &peer = peers[slot];
-                if (peer.avatar != avatar)
-                    continue;
-                // An outstanding active token and a pending token are mutually
-                // exclusive in OrderedPosePolicy. Move pending into that SAME
-                // slot for explicit discard, without executing native gameplay.
-                if (peer.hasPending && !peer.awaitingConsumption) {
-                    network::PosePacket unused;
-                    peer.freeze(GetTickCount64(), unused);
-                }
-                abortPeerInterval(peer);
-                network::Ack ack{};
-                if (peer.peekInterval(ack) && peer.brain) {
-                    discarded[count++] = {slot, peer.brain, peer.incarnation, ack};
-                    if (tickPrepared)
-                        peer.frozenTick = tickSerial;
-                }
-            }
-            for (auto &remote : remotes)
-                if (remote.avatar == avatar)
-                    remote = {};
-            if (local.avatar == avatar)
-                resetLocal();
-            server = activeServer;
-        }))
-            return;
-        for (; next < count; ++next) {
-            const auto &entry = discarded[next];
-            const bool submitted = sendPeerAck(server, entry.slot, entry.brain, entry.incarnation, entry.ack);
-            settlePeerAck(entry, submitted);
-        }
-    }, [&](bool aborted) noexcept {
-        if (aborted)
-            nativeInputFailed();
-        for (; next < count; ++next)
-            settlePeerAck(discarded[next], false);
-    });
+    const uint32_t avatar = handleOf(player);
+    AcquireSRWLockExclusive(&lock);
+    for (auto &peer : peers)
+        if (peer.avatar == avatar)
+            abortPeerInterval(peer);
+    for (auto &remote : remotes)
+        if (remote.avatar == avatar)
+            remote = {};
+    if (local.avatar == avatar)
+        resetLocal();
+    ReleaseSRWLockExclusive(&lock);
 }
 void invalidateWeapons(void *player, uint32_t generation, uint8_t handMask) {
     uint32_t avatar = handleOf(player);
@@ -1676,10 +1569,10 @@ void invalidateWeapons(void *player, uint32_t generation, uint8_t handMask) {
                 installIntentEpochs(peer.validation.intentEpoch, GetTickCount64());
             peer.presentationRevision = advancePresentationRevision();
             network::invalidateWeaponIntents(peer.frozen.pose, handMask);
-            network::invalidateWeaponIntents(peer.pending, handMask);
+            network::invalidateWeaponIntents(peer.latest, handMask);
             network::invalidateWeaponIntents(peer.active, handMask);
             network::cancelWeaponRequests(peer.frozen.pose, handMask);
-            network::cancelWeaponRequests(peer.pending, handMask);
+            network::cancelWeaponRequests(peer.latest, handMask);
             network::cancelWeaponRequests(peer.active, handMask);
         }
     ReleaseSRWLockExclusive(&lock);

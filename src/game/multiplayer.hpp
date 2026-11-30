@@ -16,7 +16,8 @@ void reportDiagnostics() noexcept;
 // capability incarnation; null (dedicated server) only relays.
 using VoiceSink = void (*)(uint32_t avatar, uint32_t incarnation, const network::VoicePacket &packet);
 void setVoiceSink(VoiceSink sink);
-// Client tracking stream rate in Hz ([Multiplayer] PoseStreamHz; 0 = off).
+// Client input stream rate in Hz ([Multiplayer] PoseStreamHz), fitted to the
+// upload limit and never below network::InputStreamMinHz.
 void setPoseStreamHz(unsigned hz);
 // Someone to talk to: a client negotiated with its server, or a listen host
 // with at least one negotiated peer.
@@ -32,16 +33,17 @@ bool sendVoice(void *localPlayer, network::VoicePacket packet);
 // Local XR ownership comes from Snapshot.initialized, never a local nonce.
 // No native getter, transport operation, freeze or admission grant.
 bool knownVrAvatar(uint32_t avatar) noexcept;
-// True when the latest pose or a bounded physical pulse was retained locally,
-// or a reliable Pose entered native transport. The in/out pose also returns
-// current admission independently of transport credit or send success. Capture
-// is mandatory, local-only, and owns the exact raw calibrated poses plus CURRENT
-// origin/turn. frame.avatar is the native local player handle; trackingEpoch is
-// the rig epoch and trackingGeneration matches pose.trackingGeneration. Producer,
-// session/reference and sequence/tickMs come from that same admitted input.
-// Missing/inactive coordinates require neutral and carry only an inactive Pose;
-// they do not block the Hello/capability lifecycle that enables initial tracking.
-bool submit(void *player, network::PosePacket &pose, bool reliableEdge,
+// Game thread, every frame: the local player's input (head, hands, buttons).
+// A client streams it to the server at the input rate (and at once on a button
+// edge); a listen host applies it to its own peer. Returns true when the pose
+// is current locally or was sent. The in/out pose also returns current
+// admission (intent epochs, neutral requirement) independently of transport.
+// Capture is mandatory, local-only, and owns the exact raw calibrated poses plus
+// CURRENT origin/turn. frame.avatar is the native local player handle;
+// trackingEpoch is the rig epoch and trackingGeneration matches
+// pose.trackingGeneration. Missing/inactive coordinates require neutral and
+// carry only an inactive Pose; they do not block the Hello/capability lifecycle.
+bool submit(void *player, network::PosePacket &pose, bool edge,
             const network::LocalPoseCapture &capture);
 // Recheck a captured native-client firing intent against current ACK/input
 // admission. This borrows existing Local/Pending state, not another scheduler.
@@ -70,10 +72,9 @@ std::array<void *, 18> activePlayers();
 // complete native entity/script/physics interval.
 bool beginTick();
 // Pair with a successful beginTick after the scheduler completes the full
-// entity/script/physics interval; this retires only packets staged in it.
+// entity/script/physics interval: sends the lease heartbeat and epoch Acks.
 void completeTick();
-// No native callbacks or sends on abort. Existing tokens are discarded by a
-// later normal interval or the existing peer invalidation path.
+// No native callbacks or sends on abort: the interval's frozen intent is dropped.
 void abortTick() noexcept;
 Sample authority(void *player);
 Sample presentation(void *player);

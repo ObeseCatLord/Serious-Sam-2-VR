@@ -16,45 +16,51 @@ namespace ss2vr::network {
 
 constexpr std::string_view CarrierTag = "~SS2VR1~";
 constexpr size_t MaxCarrierAscii = 512;
-constexpr uint8_t WireVersion = 7;
+constexpr uint8_t WireVersion = 8;
 constexpr uint8_t HandMask = 0x03;
 constexpr uint8_t PoseValidMask = 0x07; // bit 0: head, bits 1/2: left/right grip.
+// Presentation and gesture freshness: a remote body or a gesture observation
+// older than this is stale.
 constexpr uint64_t MaxPoseAgeMs = 200;
-// A client may send its next Pose only after the server's ACK of the previous one
-// (one consumption credit per capability), so on an internet link a pose reaches
-// the server once per round trip plus a server tick: 120-250 ms measured on the
-// public co-op server (2026-11-28), with longer reliable-channel stalls. The
-// client keeps its capability (and predicts its own fire) for this long after the
-// last ACK; the server keeps an accepted pose as current authority (fire, hand
-// aim, tracking continuity) for the same time since it arrived. A server window
-// shorter than the send cycle retired the held trigger at every late pose, so
-// server shots went missing or left from the native view while the client still
-// showed them.
+// Input transport (wire 8). A client streams its newest Pose (head, hands and
+// every button level) unreliably at a fixed rate; the server applies the newest
+// by sequence. Presses and releases need no acknowledgement: each Pose carries
+// cumulative per-hand press counters (pressSerial, gesturePressSerial) that the
+// server diffs once per simulation interval (PeerInput::freeze), so a lost or
+// coalesced Pose can neither drop nor repeat a press. Acks only carry the
+// capability (Hello reply), the intent epochs and a lease heartbeat.
+//
+// The client keeps its capability (and predicts its own fire) while the server's
+// Acks keep coming (heartbeat LeaseHeartbeatMs); the server keeps a client's
+// newest Pose as authority (fire, hand aim) for AuthorityPoseAgeMs after it
+// arrived: several stream periods, so a burst of lost packets does not drop a
+// held trigger, but short enough that a stalled client stops firing.
 constexpr uint64_t CapabilityLeaseMs = 1000;
-constexpr uint64_t AuthorityPoseAgeMs = CapabilityLeaseMs;
+constexpr uint64_t AuthorityPoseAgeMs = 500;
+constexpr uint64_t LeaseHeartbeatMs = 250;
 // A client frame gap longer than this is the client's own stall (level load,
 // hitch): it does not count against the lease, which times the server's silence.
 constexpr uint64_t ClientStallMs = 250;
 // At most this much of a stall is forgiven: a level load or a long cutscene still
 // expires the lease, as before (the next level hands the client a new player).
 constexpr uint64_t MaxForgivenStallMs = 2000;
-// Upload reserved beside the stream (controls, reliable Poses, voice) and the
-// size of one stream Pose on the wire (carrier ASCII, length, RPC framing).
-constexpr unsigned StreamReserveBytesPerSecond = 9000, StreamPoseWireBytes = 400;
-// The stream rate the client's upload limit leaves room for (0: none).
-inline unsigned affordablePoseStreamHz(unsigned requested, int32_t uploadBytesPerSecond) {
-    if (!requested || uploadBytesPerSecond <= int32_t(StreamReserveBytesPerSecond)) return 0;
-    const unsigned room = (unsigned(uploadBytesPerSecond) - StreamReserveBytesPerSecond) / StreamPoseWireBytes;
-    const unsigned hz = requested < room ? requested : room;
-    return hz < 10 ? 0 : hz; // A trickle is not worth its bandwidth.
+// Stream rate ([Multiplayer] PoseStreamHz), fitted to the client's upload limit
+// (cli_iMaxOutBPS) beside controls and voice, never below the minimum: the
+// stream is the only input path, so it is never off.
+constexpr unsigned InputStreamDefaultHz = 60, InputStreamMinHz = 20, InputStreamMaxHz = 90;
+// Upload reserved beside the stream (controls, voice) and one Pose on the wire
+// (carrier ASCII, length prefix, RPC framing).
+constexpr unsigned StreamReserveBytesPerSecond = 9000, InputPoseWireBytes = 240;
+// The server accepts at most this many Poses per second from one client (the
+// stream plus Poses sent at once on a button edge).
+constexpr unsigned MaxPosesPerSecond = 2 * InputStreamMaxHz;
+inline unsigned inputStreamHz(unsigned requested, int32_t uploadBytesPerSecond) {
+    unsigned hz = requested < InputStreamMinHz ? InputStreamMinHz : requested > InputStreamMaxHz ? InputStreamMaxHz : requested;
+    const unsigned room = uploadBytesPerSecond > int32_t(StreamReserveBytesPerSecond) ?
+        (unsigned(uploadBytesPerSecond) - StreamReserveBytesPerSecond) / InputPoseWireBytes : 0;
+    if (room < hz) hz = room;
+    return hz < InputStreamMinHz ? InputStreamMinHz : hz;
 }
-// Tracking stream: between the reliable (acknowledged) Poses, which carry every
-// intent change, the client sends its newest head and hand coordinates
-// unreliably at this rate (Hz; [Multiplayer] PoseStreamHz, 0 = off). Each names
-// the reliable Pose it refines (same sequence and identical intent), so the
-// server only moves the hands and refreshes that Pose's freshness. Servers
-// older than the stream ignore unreliable Poses: no wire change.
-constexpr unsigned PoseStreamDefaultHz = 45, PoseStreamMaxHz = 90;
 // The client's capability lease: the time since the server's last ACK, minus
 // the client's own stall still in progress (no frame since lastSeen for longer
 // than ClientStallMs). Without that, a 0.6 s local hitch expired the lease on
@@ -76,6 +82,10 @@ inline uint64_t settleClientStall(uint64_t now, uint64_t lastAck, uint64_t lastS
     const uint64_t moved = lastAck + stall;
     return moved < now ? moved : now;
 }
+// Cumulative counters compare modulo 2^16 (a backlog never comes near 2^15).
+inline int serialAdvance(uint16_t value, uint16_t previous) {
+    return int(int16_t(uint16_t(value - previous)));
+}
 
 enum class Kind : uint8_t { Hello = 1, Ack = 2, Pose = 3, Relay = 4, Voice = 5, VoiceRelay = 6, Identity = 7,
                             IdentityRelay = 8 };
@@ -84,12 +94,14 @@ enum class ParseResult : uint8_t { NotMod, Malformed, Valid };
 struct Hello {
     uint64_t nonce = 0;
 };
+// Server to client: sequence 0 answers a Hello (it names the server nonce of the
+// new capability); otherwise the newest Pose sequence the server accepted. Every
+// Ack refreshes the client's lease and carries the current per-hand intent
+// epochs (zero on a retired capability: no lease, no intent).
 struct Ack {
     uint64_t clientNonce = 0;
     uint64_t serverNonce = 0;
     uint32_t acceptedSequence = 0;
-    // Metadata only; nonce/sequence remain the exact consumption-credit token.
-    // Zero epochs on a retired capability return credit without granting intent.
     uint32_t intentEpoch[2]{};
 };
 // All positions are metres relative to the player's body.  Grip orientations are
@@ -104,8 +116,11 @@ struct PosePacket {
     uint8_t validMask = 0;
     uint8_t physicalDownMask = 0;
     uint8_t fireMask = 0;
-    // A completed press/release can be represented for one native simulation
-    // interval without turning the released level into a held fire state.
+    // Interval pulses: a press the server rebuilt from the press counters for
+    // one native simulation interval (a tap, or a press coalesced with its
+    // release) without turning the released level into a held fire state. Set
+    // only by the server (PeerInput::freeze) and in its relays; a client's are
+    // ignored.
     uint8_t pulseMask = 0;
     uint8_t wheelOrEquipBlockedMask = 0;
     // Current held zoom intent, separate from historical primary-fire pulses.
@@ -129,6 +144,9 @@ struct PosePacket {
     uint32_t gestureGeneration[2]{};
     uint64_t gestureSequence[2]{}, gestureTickMs[2]{};
     uint64_t gestureQuietSequence[2]{}, gestureQuietTickMs[2]{};
+    // Cumulative admitted presses per slot since the capability began: fire
+    // (fireMask rising edges) and gesture (gestureDownMask rising edges).
+    uint16_t pressSerial[2]{}, gesturePressSerial[2]{};
 };
 inline uint8_t intervalZoomMask(const PosePacket &pose) {
     // An UNZOOMED historical shot must override a newer zoomed held level too.
@@ -447,7 +465,7 @@ struct GestureAdmission {
     // binding replacement. A new generation may restart its source sequence.
     uint32_t generation = 0;
     uint64_t sequence = 0, tickMs = 0, quietSequence = 0, quietTickMs = 0, receivedMs = 0;
-    uint64_t afterSequence = 0, afterTickMs = 0, lastPulseSequence = 0;
+    uint64_t afterSequence = 0, afterTickMs = 0;
     bool armed = false, down = false;
     void requireQuiet() {
         armed = false; afterSequence = sequence; afterTickMs = tickMs;
@@ -487,34 +505,17 @@ struct GestureAdmission {
     }
 };
 
-// A physical press survives a full reliable-send window only as a per-hand
-// pulse. The next granted Pose carries it once, then normal level state takes
-// over; a released tap cannot become held while waiting for transport.
-class PendingIntents {
+// Client-side input admission. A hand whose intent context changed (tracking
+// generation, intent epoch, input stream, lost coordinates, wheel/equip block)
+// fires again only after an eligible neutral sample; gestures need a fresh quiet
+// witness. Presses themselves are counted by the caller (pressSerial) and
+// reach the server through the stream, so nothing here retains or expires them.
+class LocalIntents {
   public:
-    static constexpr uint64_t ExpiryMs = MaxPoseAgeMs;
-    // Local value receipt for an ordinary native transport handoff, not an ACK
-    // or native weapon completion. The caller also rechecks its Local/send token.
-    struct HandoffReceipt {
-        struct Hand {
-            LocalCaptureFrame frame;
-            Pose head{}, grip{};
-            uint64_t expiresAt = 0;
-            uint32_t trackingGeneration = 0, intentEpoch = 0, primaryGeneration = 0, zoomGeneration = 0;
-            uint32_t gestureGeneration = 0;
-            uint64_t gestureSequence = 0, gestureTickMs = 0, quietSequence = 0, quietTickMs = 0;
-            int16_t nativeWeaponId = -1;
-            uint8_t kinds = 0;
-            bool zoomed = false;
-        } hand[2];
-        const PendingIntents *owner = nullptr;
-    };
-
     void requireNeutral(uint8_t handMask = HandMask) {
         requirePrimaryNeutral(handMask);
         for (unsigned hand = 0; hand < 2; ++hand)
             if (handMask & (1u << hand)) gesture_[hand].requireQuiet();
-        cancel(handMask);
     }
     bool primaryAllowed(unsigned hand) const {
         return hand < 2 && !(neutralRequired_ & (1u << hand));
@@ -530,9 +531,15 @@ class PendingIntents {
                (!requireFire || (latest.fireMask & (1u << hand)));
     }
     void filterPrimaryIntents(PosePacket &pose) const {
-        filterManualIntents(pose);
-        for (unsigned hand = 0; hand < 2; ++hand)
+        for (unsigned hand = 0; hand < 2; ++hand) {
+            if (!primaryAllowed(hand)) {
+                const auto keep = uint8_t(~(1u << hand));
+                pose.fireMask &= keep;
+                pose.pulseMask &= keep;
+                pose.pulseZoomMask &= keep;
+            }
             if (!gesture_[hand].current(pose, hand)) invalidateGestureIntents(pose, uint8_t(1u << hand));
+        }
     }
     bool currentGestureIntent(const PosePacket &pose, unsigned hand, uint32_t epoch,
                               uint32_t generation, uint64_t sequence, bool requireDown = true) const {
@@ -540,26 +547,6 @@ class PendingIntents {
             gesture_[hand].current(pose, hand) && pose.gestureGeneration[hand] == generation &&
             pose.gestureSequence[hand] == sequence && (!requireDown || (pose.gestureDownMask & (1u << hand)));
     }
-  private:
-    void filterManualIntents(PosePacket &pose) const {
-        for (unsigned hand = 0; hand < 2; ++hand)
-            if (!primaryAllowed(hand)) {
-                const auto keep = uint8_t(~(1u << hand));
-                pose.fireMask &= keep;
-                pose.pulseMask &= keep;
-                pose.pulseZoomMask &= keep;
-            }
-    }
-    void removeKind(unsigned hand, uint8_t kind) {
-        kinds_[hand] &= uint8_t(~kind);
-        if (!kinds_[hand]) expiresAt_[hand] = 0;
-    }
-    void requirePrimaryNeutral(uint8_t hands) {
-        neutralRequired_ |= hands & HandMask;
-        for (unsigned hand = 0; hand < 2; ++hand)
-            if (hands & (1u << hand)) removeKind(hand, Manual);
-    }
-  public:
     void observeSnapshot(const PosePacket &pose, uint64_t now = 0) {
         if (trackingGeneration_ && pose.trackingGeneration != trackingGeneration_)
             requireNeutral();
@@ -575,47 +562,25 @@ class PendingIntents {
             lastPrimaryInputGeneration_[hand] = pose.primaryInputGeneration[hand];
             if (!pose.intentEpoch[hand]) gesture_[hand].requireQuiet();
             else gesture_[hand].observe(pose, hand, now);
-            if ((kinds_[hand] & Gesture) && expiresAt_[hand] &&
-                (!gesture_[hand].current(pose, hand) || nativeWeaponId_[hand] != pose.nativeWeaponId[hand] ||
-                 intentEpoch_[hand] != pose.intentEpoch[hand] ||
-                 gestureGeneration_[hand] != pose.gestureGeneration[hand])) removeKind(hand, Gesture);
-            if (expiresAt_[hand] &&
-                (kinds_[hand] & Manual) &&
-                (nativeWeaponId_[hand] != pose.nativeWeaponId[hand] || pose.requestedWeapon[hand] >= 0 ||
-                 intentEpoch_[hand] != pose.intentEpoch[hand] || !pose.intentEpoch[hand] ||
-                 primaryInputGeneration_[hand] != pose.primaryInputGeneration[hand] ||
-                 !(pose.primarySampleEligibleMask & bit)))
-                requirePrimaryNeutral(bit);
-            if (expiresAt_[hand] && zoomed_[hand] &&
-                (zoomInputGeneration_[hand] != pose.zoomInputGeneration[hand] ||
-                 !(pose.zoomSampleEligibleMask & bit)))
-                removeKind(hand, Manual);
             if (!(pose.validMask & 1) || !(pose.validMask & (bit << 1)) ||
                 (pose.wheelOrEquipBlockedMask & bit) || !(pose.primarySampleEligibleMask & bit) ||
                 !pose.primaryInputGeneration[hand] || !pose.intentEpoch[hand]) {
                 requirePrimaryNeutral(bit);
                 continue;
             }
-            if ((neutralRequired_ & bit) && (pose.validMask & 1) && (pose.validMask & (bit << 1)) &&
-                (pose.primaryNeutralSampleMask & bit) && !(pose.physicalDownMask & bit) && !(pose.fireMask & bit) &&
-                !(pose.wheelOrEquipBlockedMask & bit))
+            if ((neutralRequired_ & bit) && (pose.primaryNeutralSampleMask & bit) &&
+                !(pose.physicalDownMask & bit) && !(pose.fireMask & bit))
                 neutralRequired_ &= uint8_t(~bit);
         }
     }
+    // A capture that is invalid for this pose (other owner, stale, nonfinite)
+    // requires neutral; gesture observations newer than the capture or older
+    // than MaxPoseAgeMs are not admitted.
     bool observeCapture(const PosePacket &pose, const LocalPoseCapture &capture, uint64_t now) {
         if (!validLocalCapture(capture, pose.trackingGeneration, now, uint8_t(pose.validMask >> 1))) {
             requireNeutral();
             return false;
         }
-        for (unsigned hand = 0; hand != 2; ++hand)
-            if (expiresAt_[hand]) {
-                if (!sameCaptureOwner(capture.frame, capture_[hand].frame))
-                    requireNeutral(uint8_t(1u << hand));
-                else if (!captureNotOlder(capture.frame, capture_[hand].frame)) {
-                    requireNeutral();
-                    return false;
-                }
-            }
         auto admitted = pose;
         for (unsigned hand = 0; hand < 2; ++hand)
             if ((pose.gestureEligibleMask & (1u << hand)) &&
@@ -625,286 +590,14 @@ class PendingIntents {
         observeSnapshot(admitted, now);
         return true;
     }
-    bool retain(const PosePacket &pose, uint8_t pressedHands, uint64_t now,
-                const LocalPoseCapture &capture, uint8_t gesturePressed = 0) {
-        expire(now);
-        if (!observeCapture(pose, capture, now)) return false;
-        bool retained = false;
-        for (unsigned hand = 0; hand != 2; ++hand) {
-            const uint8_t bit = uint8_t(1u << hand);
-            const bool manual = (pressedHands & bit) && !(neutralRequired_ & bit) &&
-                (pose.validMask & 1) && (pose.validMask & (bit << 1)) && (pose.physicalDownMask & bit) &&
-                (pose.fireMask & bit) && !(pose.wheelOrEquipBlockedMask & bit) &&
-                pose.requestedWeapon[hand] < 0 && (pose.primarySampleEligibleMask & bit) &&
-                pose.primaryInputGeneration[hand] && pose.intentEpoch[hand] &&
-                (!(pose.zoomMask & bit) || ((pose.zoomSampleEligibleMask & bit) && pose.zoomInputGeneration[hand]));
-            const bool gesture = (gesturePressed & bit) && pose.intentEpoch[hand] &&
-                gesture_[hand].current(pose, hand) && (pose.gestureDownMask & bit) &&
-                pose.gestureSequence[hand] == capture.frame.sequence && pose.gestureTickMs[hand] == capture.frame.tickMs &&
-                (lastGestureGeneration_[hand] != pose.gestureGeneration[hand] ||
-                 pose.gestureSequence[hand] > lastGestureSequence_[hand]);
-            if (gesture) { // Capacity loss discards this edge; it cannot turn into later debt.
-                lastGestureGeneration_[hand] = pose.gestureGeneration[hand];
-                lastGestureSequence_[hand] = pose.gestureSequence[hand];
-            }
-            if (!manual && !gesture) continue;
-            const bool same = expiresAt_[hand] && sameCaptureOwner(capture.frame, capture_[hand].frame) &&
-                capture.frame.sequence == capture_[hand].frame.sequence &&
-                capture.frame.tickMs == capture_[hand].frame.tickMs &&
-                !std::memcmp(&capture.head, &capture_[hand].head, sizeof(Pose)) &&
-                !std::memcmp(&capture.grip[hand], &capture_[hand].grip, sizeof(Pose)) &&
-                nativeWeaponId_[hand] == pose.nativeWeaponId[hand] && intentEpoch_[hand] == pose.intentEpoch[hand];
-            if (expiresAt_[hand] && !same && ((kinds_[hand] & Manual) || !manual)) continue;
-            if (same && (!manual || (kinds_[hand] & Manual)) && (!gesture || (kinds_[hand] & Gesture))) continue;
-            if (!same) { expiresAt_[hand] = now + ExpiryMs; kinds_[hand] = 0; }
-            kinds_[hand] |= uint8_t((manual ? Manual : 0) | (gesture ? Gesture : 0));
-            if (gesture) {
-                gestureGeneration_[hand] = pose.gestureGeneration[hand];
-                gestureSequence_[hand] = pose.gestureSequence[hand]; gestureTickMs_[hand] = pose.gestureTickMs[hand];
-                gestureQuietSequence_[hand] = pose.gestureQuietSequence[hand];
-                gestureQuietTickMs_[hand] = pose.gestureQuietTickMs[hand];
-            }
-            capture_[hand] = {capture.frame, capture.head, capture.grip[hand]};
-            nativeWeaponId_[hand] = pose.nativeWeaponId[hand];
-            zoomed_[hand] = (pose.zoomMask & bit) != 0;
-            generation_[hand] = pose.trackingGeneration;
-            intentEpoch_[hand] = pose.intentEpoch[hand];
-            primaryInputGeneration_[hand] = pose.primaryInputGeneration[hand];
-            zoomInputGeneration_[hand] = zoomed_[hand] ? pose.zoomInputGeneration[hand] : 0;
-            retained = true;
-        }
-        return retained;
-    }
-    // Compose without consuming: a failed native send must retain the same tap.
-    // Return manual pulses for existing callers; gesturePulseMask is separate.
-    // Before unlocking for a send, receipt the union of BOTH transmitted masks;
-    // on successful handoff consume that union with the captured receipt.
-    uint8_t apply(PosePacket &pose, uint64_t now, const LocalPoseCapture &current) {
-        if (!observeCapture(pose, current, now)) {
-            invalidateWeaponIntents(pose, HandMask);
-            return 0;
-        }
-        filterPrimaryIntents(pose);
-        const uint8_t pulses = uint8_t(mask(now) | gestureMask(now));
-        pose.pulseMask = mask(now);
-        pose.gesturePulseMask = gestureMask(now);
-        pose.pulseZoomMask = 0;
-        for (unsigned hand = 0; hand != 2; ++hand)
-            if (pulses & (1u << hand)) {
-                Pose grip;
-                const auto &captured = capture_[hand];
-                if (!composeCapturedHand(current.frame, captured.head, captured.grip, grip) ||
-                    !normalizeWirePose(grip, MaximumHandTranslation + TrackingBoundsSlack) ||
-                    !handTranslationInVolume(grip.p)) {
-                    requireNeutral(uint8_t(1u << hand));
-                    invalidateWeaponIntents(pose, uint8_t(1u << hand));
-                    continue;
-                }
-                pose.grip[hand] = grip;
-                pose.nativeWeaponId[hand] = nativeWeaponId_[hand];
-                if ((kinds_[hand] & Manual) && zoomed_[hand])
-                    pose.pulseZoomMask |= uint8_t(1u << hand);
-                if (kinds_[hand] & Gesture) {
-                    pose.gestureEligibleMask |= uint8_t(1u << hand);
-                    pose.gestureGeneration[hand] = gestureGeneration_[hand];
-                    pose.gestureSequence[hand] = gestureSequence_[hand]; pose.gestureTickMs[hand] = gestureTickMs_[hand];
-                    pose.gestureQuietSequence[hand] = gestureQuietSequence_[hand];
-                    pose.gestureQuietTickMs[hand] = gestureQuietTickMs_[hand];
-                    if (gestureQuietSequence_[hand]) pose.gestureQuietMask |= uint8_t(1u << hand);
-                    else pose.gestureQuietMask &= uint8_t(~(1u << hand));
-                }
-                // observeSnapshot canceled any generation mismatch above.
-                pose.trackingGeneration = generation_[hand];
-            }
-        filterManualIntents(pose);
-        return pose.pulseMask;
-    }
-    uint8_t mask(uint64_t now) {
-        return kindMask(now, Manual);
-    }
-    uint8_t gestureMask(uint64_t now) {
-        return kindMask(now, Gesture);
-    }
-  private:
-    uint8_t kindMask(uint64_t now, uint8_t kind) {
-        expire(now);
-        uint8_t result = 0;
-        for (unsigned hand = 0; hand != 2; ++hand)
-            if (expiresAt_[hand] && (kinds_[hand] & kind))
-                result |= uint8_t(1u << hand);
-        return result;
-    }
-  public:
-    HandoffReceipt handoffReceipt(uint8_t handMask) const {
-        HandoffReceipt receipt;
-        receipt.owner = this;
-        for (unsigned hand = 0; hand < 2; ++hand)
-            if ((handMask & (1u << hand)) && expiresAt_[hand]) {
-                auto &out = receipt.hand[hand];
-                out.frame = capture_[hand].frame; out.head = capture_[hand].head; out.grip = capture_[hand].grip;
-                out.expiresAt = expiresAt_[hand]; out.kinds = kinds_[hand];
-                out.nativeWeaponId = nativeWeaponId_[hand]; out.trackingGeneration = generation_[hand];
-                out.intentEpoch = intentEpoch_[hand]; out.primaryGeneration = primaryInputGeneration_[hand];
-                out.zoomGeneration = zoomInputGeneration_[hand]; out.zoomed = zoomed_[hand];
-                out.gestureGeneration = gestureGeneration_[hand]; out.gestureSequence = gestureSequence_[hand];
-                out.gestureTickMs = gestureTickMs_[hand]; out.quietSequence = gestureQuietSequence_[hand];
-                out.quietTickMs = gestureQuietTickMs_[hand];
-            }
-        return receipt;
-    }
-    void consume(uint8_t handMask, const HandoffReceipt &receipt) {
-        if (receipt.owner != this) return;
-        static_assert(sizeof(Pose) == 28);
-        for (unsigned hand = 0; hand < 2; ++hand) {
-            const auto &sent = receipt.hand[hand];
-            const auto &capture = capture_[hand];
-            if (!(handMask & (1u << hand)) || !sent.kinds || !expiresAt_[hand] ||
-                expiresAt_[hand] != sent.expiresAt || !sameCaptureOwner(capture.frame, sent.frame) ||
-                capture.frame.sequence != sent.frame.sequence || capture.frame.tickMs != sent.frame.tickMs ||
-                std::memcmp(&capture.head, &sent.head, sizeof(Pose)) ||
-                std::memcmp(&capture.grip, &sent.grip, sizeof(Pose)) ||
-                nativeWeaponId_[hand] != sent.nativeWeaponId || generation_[hand] != sent.trackingGeneration ||
-                intentEpoch_[hand] != sent.intentEpoch) continue;
-            // Origin/turn are deliberately not identity: the same raw input may
-            // be recomposed after rig settlement. Match each submitted kind only.
-            uint8_t consumed = 0;
-            const uint8_t matchingKinds = uint8_t(sent.kinds & kinds_[hand]);
-            if ((matchingKinds & Manual) && primaryInputGeneration_[hand] == sent.primaryGeneration &&
-                zoomed_[hand] == sent.zoomed && zoomInputGeneration_[hand] == sent.zoomGeneration)
-                consumed |= Manual;
-            if ((matchingKinds & Gesture) && gestureGeneration_[hand] == sent.gestureGeneration &&
-                gestureSequence_[hand] == sent.gestureSequence && gestureTickMs_[hand] == sent.gestureTickMs &&
-                gestureQuietSequence_[hand] == sent.quietSequence && gestureQuietTickMs_[hand] == sent.quietTickMs)
-                consumed |= Gesture;
-            removeKind(hand, consumed);
-        }
-    }
-    // Unconditional retirement for existing explicit-discard/test callers only.
-    void consume(uint8_t handMask) {
-        for (unsigned hand = 0; hand != 2; ++hand)
-            if (handMask & (1u << hand))
-                expiresAt_[hand] = kinds_[hand] = 0;
-    }
-    void cancel(uint8_t handMask) {
-        for (unsigned hand = 0; hand != 2; ++hand)
-            if (handMask & (1u << hand))
-                expiresAt_[hand] = kinds_[hand] = 0;
-    }
-    bool active(unsigned hand, uint64_t now) {
-        expire(now);
-        return hand < 2 && expiresAt_[hand] != 0;
-    }
 
   private:
-    static constexpr uint8_t Manual = 1, Gesture = 2;
-    void expire(uint64_t now) {
-        for (auto &expires : expiresAt_)
-            if (expires && now >= expires)
-                expires = 0;
-    }
-    uint64_t expiresAt_[2]{};
-    uint8_t kinds_[2]{};
+    void requirePrimaryNeutral(uint8_t hands) { neutralRequired_ |= hands & HandMask; }
     GestureAdmission gesture_[2];
-    uint32_t gestureGeneration_[2]{}, lastGestureGeneration_[2]{};
-    uint64_t gestureSequence_[2]{}, gestureTickMs_[2]{}, gestureQuietSequence_[2]{}, gestureQuietTickMs_[2]{};
-    uint64_t lastGestureSequence_[2]{};
-    struct HandCapture { LocalCaptureFrame frame; Pose head{}, grip{}; };
-    HandCapture capture_[2]{};
-    int16_t nativeWeaponId_[2]{-1, -1};
-    uint32_t generation_[2]{};
-    uint32_t intentEpoch_[2]{};
-    uint32_t primaryInputGeneration_[2]{};
-    uint32_t zoomInputGeneration_[2]{};
-    bool zoomed_[2]{};
     uint8_t neutralRequired_ = 0;
     uint32_t trackingGeneration_ = 0;
     uint32_t lastIntentEpoch_[2]{}, lastPrimaryInputGeneration_[2]{};
 };
-
-struct ConsumptionToken {
-    uint64_t clientNonce = 0, serverNonce = 0;
-    uint32_t sequence = 0; // Hello grants use sequence zero.
-};
-
-// Every native reliable submission takes one bounded credit. Only a matching
-// completed/discarded server ACK returns it; a pose sequence can never retire
-// another capability's token.
-class ConsumptionCredits {
-  public:
-    static constexpr unsigned Capacity = 4;
-    bool hasOutstandingCapability(uint64_t clientNonce, uint64_t serverNonce) const {
-        for (const auto &entry : entries_)
-            if (entry.clientNonce == clientNonce && entry.serverNonce == serverNonce)
-                return true;
-        return false;
-    }
-    bool grant(ConsumptionToken token) {
-        if (!token.clientNonce || (token.sequence && !token.serverNonce) ||
-            hasOutstandingCapability(token.clientNonce, token.serverNonce))
-            return false;
-        for (auto &entry : entries_)
-            if (!entry.clientNonce) {
-                entry = token;
-                return true;
-            }
-        return false;
-    }
-    bool retire(const Ack &ack) {
-        for (auto &entry : entries_)
-            if (entry.clientNonce == ack.clientNonce && entry.sequence == ack.acceptedSequence &&
-                (!entry.sequence || entry.serverNonce == ack.serverNonce)) {
-                entry = {};
-                return true;
-            }
-        return false;
-    }
-    // Old-capability ACKs still return their aggregate credit, but cannot
-    // establish or refresh the current capability lease.
-    bool acknowledge(const Ack &ack, uint64_t clientNonce, uint64_t serverNonce, bool leaseLive = true) {
-        return retire(ack) && ack.clientNonce == clientNonce &&
-               (!serverNonce || ack.serverNonce == serverNonce) && leaseLive;
-    }
-    bool full() const {
-        for (const auto &entry : entries_)
-            if (!entry.clientNonce)
-                return false;
-        return true;
-    }
-    unsigned count() const {
-        unsigned result = 0;
-        for (const auto &entry : entries_)
-            result += entry.clientNonce != 0;
-        return result;
-    }
-    // An unanswered Hello (no server nonce, sequence zero) holds nothing on the
-    // server: a client giving up on it takes its credit back. A refused Hello is
-    // never acknowledged, so four of them otherwise silenced the client for good.
-    void revokeHellos() {
-        for (auto &entry : entries_)
-            if (!entry.serverNonce && !entry.sequence)
-                entry = {};
-    }
-    void revoke(ConsumptionToken token) {
-        for (auto &entry : entries_)
-            if (entry.clientNonce == token.clientNonce && entry.serverNonce == token.serverNonce &&
-                entry.sequence == token.sequence) {
-                entry = {};
-                return;
-            }
-    }
-
-  private:
-    ConsumptionToken entries_[Capacity]{};
-};
-
-enum class TransportPhase { BeforeCall, EnteredCall, ReturnedCall };
-// An interruption before entry proves no submission. Entry without return is
-// ambiguous; only the original matching server ACK may return that credit.
-inline void revokeUnsubmitted(ConsumptionCredits &credits, ConsumptionToken token,
-                              TransportPhase phase) noexcept {
-    if (phase == TransportPhase::BeforeCall)
-        credits.revoke(token);
-}
 
 namespace detail {
 inline void put8(std::vector<uint8_t> &out, uint8_t value) {
@@ -927,15 +620,6 @@ inline void putFloat(std::vector<uint8_t> &out, float value) {
     static_assert(sizeof bits == sizeof value);
     std::memcpy(&bits, &value, sizeof bits);
     put32(out, bits);
-}
-inline void putPose(std::vector<uint8_t> &out, const Pose &p) {
-    putFloat(out, p.p.x);
-    putFloat(out, p.p.y);
-    putFloat(out, p.p.z);
-    putFloat(out, p.q.x);
-    putFloat(out, p.q.y);
-    putFloat(out, p.q.z);
-    putFloat(out, p.q.w);
 }
 class Reader {
   public:
@@ -997,23 +681,69 @@ class Reader {
     const std::vector<uint8_t> &bytes_;
     size_t position_ = 0;
 };
+// Wire 8 Pose layout (little endian): nonces, sequence, tracking generation;
+// head and grips as float positions and int16 quaternions (normalized again by
+// validatePose); every 2-bit mask packed into one word; epochs, serials and
+// generations; int8 weapon ids; the 16-bit press counters; then, only for a
+// hand whose gesture is eligible, its gesture stamps (all zero otherwise, as
+// validGestureHand requires). About 150 bytes before base64 (wire 7: 247).
+constexpr uint16_t WireNonfiniteQuat = 0x8000;
+inline void putQuatComponent(std::vector<uint8_t> &out, float v) {
+    if (!std::isfinite(v)) { put16(out, WireNonfiniteQuat); return; }
+    const float c = v < -1.f ? -1.f : v > 1.f ? 1.f : v;
+    put16(out, uint16_t(int16_t(std::lround(c * 32767.f))));
+}
+inline void putWirePose(std::vector<uint8_t> &out, const Pose &p) {
+    putFloat(out, p.p.x); putFloat(out, p.p.y); putFloat(out, p.p.z);
+    putQuatComponent(out, p.q.x); putQuatComponent(out, p.q.y);
+    putQuatComponent(out, p.q.z); putQuatComponent(out, p.q.w);
+}
+inline bool readQuatComponent(Reader &r, float &v) {
+    uint16_t bits = 0;
+    if (!r.u16(bits)) return false;
+    v = bits == WireNonfiniteQuat ? std::numeric_limits<float>::quiet_NaN() : float(int16_t(bits)) / 32767.f;
+    return true;
+}
+inline bool readWirePose(Reader &r, Pose &p) {
+    return r.number(p.p.x) && r.number(p.p.y) && r.number(p.p.z) && readQuatComponent(r, p.q.x) &&
+           readQuatComponent(r, p.q.y) && readQuatComponent(r, p.q.z) && readQuatComponent(r, p.q.w);
+}
+// Bit positions of the packed masks: validMask (3 bits) at 0, then 2 bits each.
+enum : unsigned { MaskPhysicalDown = 3, MaskFire = 5, MaskPulse = 7, MaskPulseZoom = 9, MaskBlocked = 11,
+                  MaskZoom = 13, MaskZoomPhysical = 15, MaskZoomEligible = 17, MaskPrimaryEligible = 19,
+                  MaskPrimaryNeutral = 21, MaskGestureEligible = 23, MaskGestureDown = 25, MaskGestureQuiet = 27,
+                  MaskGesturePulse = 29, MaskUnused = 31 };
 inline bool readPosePacket(Reader &r, PosePacket &p) {
+    uint32_t bits = 0;
     if (!(r.u64(p.clientNonce) && r.u64(p.serverNonce) && r.u32(p.sequence) && r.u32(p.trackingGeneration) &&
-           r.pose(p.head) && r.pose(p.grip[0]) && r.pose(p.grip[1]) && r.u8(p.validMask) &&
-           r.u8(p.physicalDownMask) && r.u8(p.fireMask) && r.u8(p.pulseMask) &&
-           r.u8(p.wheelOrEquipBlockedMask) && r.u8(p.zoomMask) && r.u8(p.pulseZoomMask) &&
-           r.u8(p.zoomPhysicalDownMask) && r.u8(p.zoomSampleEligibleMask) && r.u8(p.primarySampleEligibleMask) &&
-           r.u8(p.primaryNeutralSampleMask) &&
-           r.u32(p.intentEpoch[0]) && r.u32(p.intentEpoch[1]) && r.u32(p.releasedSerial[0]) &&
-           r.u32(p.releasedSerial[1]) && r.u32(p.primaryInputGeneration[0]) &&
-           r.u32(p.primaryInputGeneration[1]) && r.u32(p.zoomReleasedSerial[0]) &&
-           r.u32(p.zoomReleasedSerial[1]) && r.u32(p.zoomInputGeneration[0]) && r.u32(p.zoomInputGeneration[1]) &&
-           r.i16(p.requestedWeapon[0]) && r.i16(p.requestedWeapon[1]) && r.i16(p.nativeWeaponId[0]) &&
-           r.i16(p.nativeWeaponId[1]) && r.u8(p.gestureEligibleMask) && r.u8(p.gestureDownMask) &&
-           r.u8(p.gestureQuietMask) && r.u8(p.gesturePulseMask))) return false;
+          readWirePose(r, p.head) && readWirePose(r, p.grip[0]) && readWirePose(r, p.grip[1]) && r.u32(bits)) ||
+        (bits >> MaskUnused))
+        return false;
+    const auto mask = [&](unsigned at) { return uint8_t((bits >> at) & HandMask); };
+    p.validMask = uint8_t(bits & PoseValidMask);
+    p.physicalDownMask = mask(MaskPhysicalDown); p.fireMask = mask(MaskFire);
+    p.pulseMask = mask(MaskPulse); p.pulseZoomMask = mask(MaskPulseZoom);
+    p.wheelOrEquipBlockedMask = mask(MaskBlocked); p.zoomMask = mask(MaskZoom);
+    p.zoomPhysicalDownMask = mask(MaskZoomPhysical); p.zoomSampleEligibleMask = mask(MaskZoomEligible);
+    p.primarySampleEligibleMask = mask(MaskPrimaryEligible); p.primaryNeutralSampleMask = mask(MaskPrimaryNeutral);
+    p.gestureEligibleMask = mask(MaskGestureEligible); p.gestureDownMask = mask(MaskGestureDown);
+    p.gestureQuietMask = mask(MaskGestureQuiet); p.gesturePulseMask = mask(MaskGesturePulse);
+    uint8_t weapon[4]{};
+    if (!(r.u32(p.intentEpoch[0]) && r.u32(p.intentEpoch[1]) && r.u32(p.releasedSerial[0]) &&
+          r.u32(p.releasedSerial[1]) && r.u32(p.primaryInputGeneration[0]) &&
+          r.u32(p.primaryInputGeneration[1]) && r.u32(p.zoomReleasedSerial[0]) &&
+          r.u32(p.zoomReleasedSerial[1]) && r.u32(p.zoomInputGeneration[0]) && r.u32(p.zoomInputGeneration[1]) &&
+          r.u8(weapon[0]) && r.u8(weapon[1]) && r.u8(weapon[2]) && r.u8(weapon[3]) &&
+          r.u16(p.pressSerial[0]) && r.u16(p.pressSerial[1]) && r.u16(p.gesturePressSerial[0]) &&
+          r.u16(p.gesturePressSerial[1])))
+        return false;
+    p.requestedWeapon[0] = int8_t(weapon[0]); p.requestedWeapon[1] = int8_t(weapon[1]);
+    p.nativeWeaponId[0] = int8_t(weapon[2]); p.nativeWeaponId[1] = int8_t(weapon[3]);
     for (unsigned hand = 0; hand < 2; ++hand)
-        if (!(r.u32(p.gestureGeneration[hand]) && r.u64(p.gestureSequence[hand]) && r.u64(p.gestureTickMs[hand]) &&
-              r.u64(p.gestureQuietSequence[hand]) && r.u64(p.gestureQuietTickMs[hand]))) return false;
+        if ((p.gestureEligibleMask & (1u << hand)) &&
+            !(r.u32(p.gestureGeneration[hand]) && r.u64(p.gestureSequence[hand]) && r.u64(p.gestureTickMs[hand]) &&
+              r.u64(p.gestureQuietSequence[hand]) && r.u64(p.gestureQuietTickMs[hand])))
+            return false;
     return true;
 }
 inline void writePosePacket(std::vector<uint8_t> &out, const PosePacket &p) {
@@ -1021,20 +751,18 @@ inline void writePosePacket(std::vector<uint8_t> &out, const PosePacket &p) {
     put64(out, p.serverNonce);
     put32(out, p.sequence);
     put32(out, p.trackingGeneration);
-    putPose(out, p.head);
-    putPose(out, p.grip[0]);
-    putPose(out, p.grip[1]);
-    put8(out, p.validMask);
-    put8(out, p.physicalDownMask);
-    put8(out, p.fireMask);
-    put8(out, p.pulseMask);
-    put8(out, p.wheelOrEquipBlockedMask);
-    put8(out, p.zoomMask);
-    put8(out, p.pulseZoomMask);
-    put8(out, p.zoomPhysicalDownMask);
-    put8(out, p.zoomSampleEligibleMask);
-    put8(out, p.primarySampleEligibleMask);
-    put8(out, p.primaryNeutralSampleMask);
+    putWirePose(out, p.head);
+    putWirePose(out, p.grip[0]);
+    putWirePose(out, p.grip[1]);
+    const auto mask = [](uint8_t value, unsigned at) { return uint32_t(value & HandMask) << at; };
+    put32(out, uint32_t(p.validMask & PoseValidMask) | mask(p.physicalDownMask, MaskPhysicalDown) |
+                   mask(p.fireMask, MaskFire) | mask(p.pulseMask, MaskPulse) | mask(p.pulseZoomMask, MaskPulseZoom) |
+                   mask(p.wheelOrEquipBlockedMask, MaskBlocked) | mask(p.zoomMask, MaskZoom) |
+                   mask(p.zoomPhysicalDownMask, MaskZoomPhysical) | mask(p.zoomSampleEligibleMask, MaskZoomEligible) |
+                   mask(p.primarySampleEligibleMask, MaskPrimaryEligible) |
+                   mask(p.primaryNeutralSampleMask, MaskPrimaryNeutral) |
+                   mask(p.gestureEligibleMask, MaskGestureEligible) | mask(p.gestureDownMask, MaskGestureDown) |
+                   mask(p.gestureQuietMask, MaskGestureQuiet) | mask(p.gesturePulseMask, MaskGesturePulse));
     put32(out, p.intentEpoch[0]);
     put32(out, p.intentEpoch[1]);
     put32(out, p.releasedSerial[0]);
@@ -1045,17 +773,20 @@ inline void writePosePacket(std::vector<uint8_t> &out, const PosePacket &p) {
     put32(out, p.zoomReleasedSerial[1]);
     put32(out, p.zoomInputGeneration[0]);
     put32(out, p.zoomInputGeneration[1]);
-    put16(out, static_cast<uint16_t>(p.requestedWeapon[0]));
-    put16(out, static_cast<uint16_t>(p.requestedWeapon[1]));
-    put16(out, static_cast<uint16_t>(p.nativeWeaponId[0]));
-    put16(out, static_cast<uint16_t>(p.nativeWeaponId[1]));
-    put8(out, p.gestureEligibleMask); put8(out, p.gestureDownMask);
-    put8(out, p.gestureQuietMask); put8(out, p.gesturePulseMask);
-    for (unsigned hand = 0; hand < 2; ++hand) {
-        put32(out, p.gestureGeneration[hand]);
-        put64(out, p.gestureSequence[hand]); put64(out, p.gestureTickMs[hand]);
-        put64(out, p.gestureQuietSequence[hand]); put64(out, p.gestureQuietTickMs[hand]);
-    }
+    put8(out, uint8_t(int8_t(p.requestedWeapon[0])));
+    put8(out, uint8_t(int8_t(p.requestedWeapon[1])));
+    put8(out, uint8_t(int8_t(p.nativeWeaponId[0])));
+    put8(out, uint8_t(int8_t(p.nativeWeaponId[1])));
+    put16(out, p.pressSerial[0]);
+    put16(out, p.pressSerial[1]);
+    put16(out, p.gesturePressSerial[0]);
+    put16(out, p.gesturePressSerial[1]);
+    for (unsigned hand = 0; hand < 2; ++hand)
+        if (p.gestureEligibleMask & (1u << hand)) {
+            put32(out, p.gestureGeneration[hand]);
+            put64(out, p.gestureSequence[hand]); put64(out, p.gestureTickMs[hand]);
+            put64(out, p.gestureQuietSequence[hand]); put64(out, p.gestureQuietTickMs[hand]);
+        }
 }
 inline const char Base64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 inline int base64Value(char c) {
@@ -1163,7 +894,7 @@ inline bool readIdentity(Reader &r, Identity &v) {
 inline bool encode(const Message &message, std::string &carrier) {
     Message copy = message;
     std::vector<uint8_t> bytes;
-    bytes.reserve(144);
+    bytes.reserve(224);
     detail::put8(bytes, WireVersion);
     detail::put8(bytes, static_cast<uint8_t>(copy.kind));
     detail::put16(bytes, 0);
@@ -1425,11 +1156,6 @@ struct PeerState {
             updateZoomAdmission(pose, hand);
             if (!gesture[hand].observe(pose, hand, localTick))
                 invalidateGestureIntents(pose, uint8_t(1u << hand));
-            if (pose.gesturePulseMask & (1u << hand)) {
-                if (pose.gestureSequence[hand] <= gesture[hand].lastPulseSequence)
-                    pose.gesturePulseMask &= uint8_t(~(1u << hand));
-                else gesture[hand].lastPulseSequence = pose.gestureSequence[hand];
-            }
         }
         filterWeaponIntents(pose);
         return true;
@@ -1489,51 +1215,69 @@ struct PeerState {
     }
 };
 
-// A stream Pose refines a reliable one only when every intent field matches:
-// the coordinates, the sequence and the per-sample release witnesses (serials
-// that advance on every released input sample, the neutral-sample mask) may
-// differ; anything else (fire, zoom, gestures, weapons, epochs, validity) is an
-// edge that only the reliable path may carry. A base with a one-interval pulse
-// is never refined: its pulse was consumed with it.
-inline bool sameStreamIntent(const PosePacket &stream, const PosePacket &base) {
-    if (base.pulseMask || base.pulseZoomMask || base.gesturePulseMask || stream.pulseMask ||
-        stream.pulseZoomMask || stream.gesturePulseMask)
-        return false;
-    PosePacket a = stream;
-    a.head = base.head;
-    a.grip[0] = base.grip[0];
-    a.grip[1] = base.grip[1];
-    a.sequence = base.sequence;
-    a.primaryNeutralSampleMask = base.primaryNeutralSampleMask;
-    for (unsigned hand = 0; hand < 2; ++hand) {
-        a.releasedSerial[hand] = base.releasedSerial[hand];
-        a.zoomReleasedSerial[hand] = base.zoomReleasedSerial[hand];
+// Server: rebuilds one hand's presses for each native simulation interval from
+// a cumulative press counter and the held level. A press the interval has not
+// seen yet is served high for one interval; a further press (a quick second tap)
+// waits for one low interval first, so a semi-automatic weapon sees a new edge.
+// At most MaxQueued presses wait: a long stall does not replay old shots. Any
+// loss of admission (no fresh pose, hand not tracked or blocked, no release
+// witness, a new intent epoch) drops the backlog and takes the counter as the
+// new baseline: presses from before it never fire.
+struct PressEdges {
+    static constexpr uint8_t MaxQueued = 2;
+    uint16_t seen = 0;
+    uint8_t queued = 0;
+    bool baseline = false, high = false;
+    uint32_t epoch = 0;
+    // Returns this interval's level; queuedHigh: high only because of a press
+    // the held level no longer shows (a tap).
+    bool step(uint16_t serial, bool admitted, uint32_t intentEpoch, bool held, bool &queuedHigh) {
+        queuedHigh = false;
+        if (!admitted) {
+            *this = {};
+            return false;
+        }
+        if (!baseline || epoch != intentEpoch) {
+            baseline = true;
+            epoch = intentEpoch;
+            seen = serial;
+            queued = 0;
+        }
+        const int advance = serialAdvance(serial, seen);
+        seen = serial;
+        if (advance < 0) queued = 0;
+        else if (advance > 0) queued = uint8_t(queued + advance > MaxQueued ? MaxQueued : queued + advance);
+        bool level = held;
+        if (queued) {
+            if (high) level = false; // The gap before the next press.
+            else {
+                level = true;
+                --queued;
+                queuedHigh = !held;
+            }
+        }
+        high = level;
+        return level;
     }
-    Message x{}, y{};
-    x.kind = y.kind = Kind::Pose;
-    x.pose = a;
-    y.pose = base;
-    std::string ax, ay;
-    try {
-        return encode(x, ax) && encode(y, ay) && ax == ay;
-    } catch (...) {
-        return false;
-    }
-}
+};
 
-// The native adapter owns the scheduler boundary. This policy owns only the
-// single immutable receive slot and its exact consumption/discard token.
-struct OrderedPosePolicy {
+// Server: one client's input stream. Every Pose arrives on its own (unreliable,
+// newest wins); receive() validates it against the capability and keeps the
+// newest. freeze() runs once per native simulation interval: it takes the newest
+// Pose as that interval's sample (everything that reads authority during the
+// interval sees the same one) and rebuilds fire and gesture presses from the
+// counters (PressEdges). Nothing is acknowledged per Pose.
+struct PeerInput {
     PeerState validation;
-    PosePacket pending, active;
-    bool hasPending = false, hasActive = false, awaitingConsumption = false;
+    PosePacket latest, active;
+    bool hasLatest = false, hasActive = false;
     // Transport negotiation is also used by headset-free mod clients. Only a
     // validated, accepted tracked head can transfer native gameplay ownership.
     // Tracking loss retires intent, not ownership; the native avatar lifecycle
     // must reset this fact before a different pawn can claim it.
     bool xrGameplayOwned = false;
-    uint64_t pendingReceivedMs = 0, activeReceivedMs = 0;
-    PosePacket streamBase; // The last accepted reliable Pose, unfiltered (stream identity).
+    uint64_t latestReceivedMs = 0, activeReceivedMs = 0;
+    PressEdges press[2], gesturePress[2];
 
     bool gameplayOwned() const noexcept {
         return xrGameplayOwned && validation.serverNonce != 0;
@@ -1547,111 +1291,68 @@ struct OrderedPosePolicy {
         return xrGameplayOwned && oldBrain && oldAvatar &&
                oldBrain == newBrain && oldAvatar == newAvatar;
     }
-
-    static Ack token(const PosePacket &pose) {
-        return {pose.clientNonce, pose.serverNonce, pose.sequence};
-    }
-    // False means explicit discard; the caller must send discard reliably.
-    bool receive(const PosePacket &incoming, uint64_t now, Ack &discard, bool permitted = true) {
+    // False: refused (other capability, malformed, not newer, rate limit).
+    bool receive(const PosePacket &incoming, uint64_t now, bool permitted = true) {
         PosePacket pose = incoming;
-        discard = token(pose);
-        if (!permitted || hasPending || awaitingConsumption || !validation.acceptPose(pose, now))
+        pose.pulseMask = pose.pulseZoomMask = pose.gesturePulseMask = 0; // Server-built only.
+        if (!permitted || !validation.acceptPose(pose, now))
             return false;
         if (pose.validMask & 1u)
             xrGameplayOwned = true;
-        pending = pose;
-        pendingReceivedMs = now;
-        hasPending = true;
-        streamBase = incoming; // Unfiltered, as the client sent it.
-        return true;
-    }
-    // Unreliable tracking stream: newer head/hand coordinates for the reliable
-    // Pose it names (pending, else active). Never intent, never a token or ACK.
-    bool refreshTracking(PosePacket stream, uint64_t now) {
-        PosePacket *target = hasPending ? &pending : hasActive ? &active : nullptr;
-        uint64_t *received = hasPending ? &pendingReceivedMs : &activeReceivedMs;
-        if (!target || !validation.serverNonce || stream.clientNonce != validation.clientNonce ||
-            stream.serverNonce != validation.serverNonce || stream.sequence != target->sequence ||
-            streamBase.sequence != stream.sequence || !validation.fresh(now) || !validatePose(stream) ||
-            !sameStreamIntent(stream, streamBase))
-            return false;
-        target->head = stream.head;
-        target->grip[0] = stream.grip[0];
-        target->grip[1] = stream.grip[1];
-        *received = now;
-        validation.lastPoseLocalTick = now;
+        latest = pose;
+        latestReceivedMs = now;
+        hasLatest = true;
         return true;
     }
     bool freeze(uint64_t now, PosePacket &sample, PosePacket *relay = nullptr) {
-        if (hasPending) {
-            active = pending;
-            activeReceivedMs = pendingReceivedMs;
-            hasActive = awaitingConsumption = true;
-            hasPending = false;
+        if (hasLatest) {
+            active = latest;
+            activeReceivedMs = latestReceivedMs;
+            hasActive = true;
+            hasLatest = false;
         }
         validation.filterWeaponIntents(active, now);
-        const uint8_t ordinaryFire = active.fireMask;
-        sample = active;
-        sample.fireMask |= sample.pulseMask;
-        active.pulseMask = 0;
-        active.pulseZoomMask = 0;
-        active.gesturePulseMask = 0; // One interval; never expands manual fire or gesture held level.
-        for (unsigned hand = 0; hand != 2; ++hand)
-            if (!validation.physicalFireAllowed(hand)) {
-                sample.fireMask &= uint8_t(~(1u << hand));
-                // Rejected historical fire has no damage/zoom context to apply.
-                // Keep the latest held zoom intent for this hand unchanged.
-                sample.pulseMask &= uint8_t(~(1u << hand));
-                sample.pulseZoomMask &= uint8_t(~(1u << hand));
-            }
         const bool valid = hasActive && validation.fresh(now) && now >= activeReceivedMs &&
                            now - activeReceivedMs <= AuthorityPoseAgeMs;
+        sample = active;
+        sample.fireMask = sample.pulseMask = sample.pulseZoomMask = sample.gesturePulseMask = 0;
+        uint8_t held = 0;
+        for (unsigned hand = 0; hand != 2; ++hand) {
+            const uint8_t bit = uint8_t(1u << hand);
+            const bool tracked = valid && (active.validMask & 1) && (active.validMask & (bit << 1)) &&
+                !(active.wheelOrEquipBlockedMask & bit) &&
+                matchesIntentEpoch(active, hand, validation.intentEpoch[hand]);
+            bool tap = false;
+            const bool down = tracked && validation.physicalFireAllowed(hand) && (active.fireMask & bit);
+            if (press[hand].step(active.pressSerial[hand], tracked && validation.physicalFireAllowed(hand),
+                                 validation.intentEpoch[hand], down, tap))
+                sample.fireMask |= bit;
+            if (tap) sample.pulseMask |= bit;
+            if (down) held |= bit;
+            const bool gestureAdmitted = tracked && (active.gestureEligibleMask & bit);
+            tap = false;
+            gesturePress[hand].step(active.gesturePressSerial[hand], gestureAdmitted, validation.intentEpoch[hand],
+                                    gestureAdmitted && (active.gestureDownMask & bit), tap);
+            if (tap) sample.gesturePulseMask |= bit;
+        }
+        // A rebuilt shot keeps the zoom it is fired with.
+        sample.pulseZoomMask = uint8_t(sample.pulseMask & sample.zoomMask);
         if (relay) {
-            // The wire keeps an accepted historical pulse distinct from live
-            // physical-down fire. Capture this interval's filtered pulse before
-            // active's one-use pulse is lost; never serialize expanded fire.
+            // The wire keeps a rebuilt press distinct from live physical-down fire.
             *relay = valid ? sample : PosePacket{};
-            relay->fireMask &= ordinaryFire;
+            relay->fireMask &= held;
         }
         return valid;
     }
-    bool peekInterval(Ack &consumed) const noexcept {
-        if (!awaitingConsumption)
-            return false;
-        consumed = token(active);
-        consumed.intentEpoch[0] = validation.intentEpoch[0];
-        consumed.intentEpoch[1] = validation.intentEpoch[1];
-        return true;
-    }
-    bool finishInterval(Ack &consumed) {
-        if (!peekInterval(consumed))
-            return false;
-        awaitingConsumption = false;
-        return true;
-    }
-    bool confirmInterval(const Ack &submitted) noexcept {
-        if (!awaitingConsumption || active.clientNonce != submitted.clientNonce ||
-            active.serverNonce != submitted.serverNonce || active.sequence != submitted.acceptedSequence)
-            return false;
-        awaitingConsumption = false;
-        return true;
-    }
-    // Native simulation did not finish this interval. Keep its exact existing
-    // consumption/discard token until a normal native boundary can send it;
-    // neither this active intent nor a pre-interruption neutral may revive it.
+    // Native simulation did not finish this interval: neither its intent nor a
+    // pre-interruption release witness may survive it.
     void abortInterval() noexcept {
         validation.invalidateTracking();
         validation.invalidateWeaponGeneration(validation.weaponGeneration);
-        hasActive = false;
+        hasActive = hasLatest = false;
         invalidateWeaponIntents(active, HandMask);
         cancelWeaponRequests(active, HandMask);
-    }
-    bool discardPending(Ack &discard) {
-        if (!hasPending)
-            return false;
-        discard = token(pending);
-        hasPending = false;
-        return true;
+        press[0] = press[1] = gesturePress[0] = gesturePress[1] = {};
     }
 };
 

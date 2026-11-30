@@ -151,7 +151,7 @@ inline VrSettings loadSettings(const std::wstring &filename) {
     }
     settings.remoteHeadTracking = number(L"Multiplayer", L"RemoteHeadTracking", 1, 0, 1) >= .5f;
     settings.nametags = number(L"Multiplayer", L"Nametags", 1, 0, 1) >= .5f;
-    settings.poseStreamHz = unsigned(number(L"Multiplayer", L"PoseStreamHz", 45, 0, 90) + .5f);
+    settings.poseStreamHz = unsigned(number(L"Multiplayer", L"PoseStreamHz", 60, 20, 90) + .5f);
     settings.headFade = number(L"HeadComfort", L"Enabled", 0, 0, 1) >= .5f;
     settings.headRadius = number(L"HeadComfort", L"RadiusMeters", .12f, .05f, .2f);
     settings.headClearanceMargin = number(L"HeadComfort", L"ClearanceMarginMeters",

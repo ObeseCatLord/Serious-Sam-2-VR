@@ -381,7 +381,7 @@ static uint32_t *labSteamGameserver = nullptr, *labServerLobby = nullptr, *labSe
 static int32_t *labServerPort = nullptr;
 // cli_iMaxOutBPS (Sam2.ini, 7500 by default) caps a client's upload per second;
 // the session socket takes it when a connection opens. A VR client sends its
-// head/hand stream (network::PoseStreamDefaultHz Poses of ~380 bytes) besides
+// input stream (network::InputStreamDefaultHz Poses of ~240 wire bytes) besides
 // its controls and voice, which 7500 cannot carry.
 constexpr int32_t VrClientOutBps = 48000;
 static int32_t *clientMaxOutBps = nullptr;
