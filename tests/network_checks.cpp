@@ -664,6 +664,14 @@ static void streamChecks() {
           "the first frame after a stall moves the ACK time past it");
     check(settleClientStall(1200, 1000, 1100) == 1000, "an ordinary frame gap is not a stall");
     static_assert(LeaseHeartbeatMs * 3 <= CapabilityLeaseMs, "several heartbeats fit in one lease");
+    check(ackDue(true, false, 1000, 0) && !ackDue(false, false, 5000, 1000) && ackDue(false, true, 1250, 1000) &&
+              !ackDue(false, true, 1249, 1000),
+          "first epochs at once; heartbeat only while the stream is live");
+    unsigned epochAcks = 0;
+    uint64_t last = 0;
+    for (uint64_t t = 10000; t < 11000; t += 16) // Epochs change every tick (a dead player's aborted intervals).
+        if (ackDue(true, true, t, last)) { ++epochAcks; last = t; }
+    check(epochAcks <= 1000 / EpochAckMinMs + 1, "epoch churn sends at most 10 Acks per second");
     // Rate.
     check(inputStreamHz(60, 48000) == 60, "the raised upload limit carries 60 Hz");
     check(inputStreamHz(60, 7500) == InputStreamMinHz && inputStreamHz(0, 48000) == InputStreamMinHz,

@@ -897,8 +897,7 @@ static uint8_t countPresses(network::PosePacket &packet) {
     }
     return uint8_t(pressed | gesturePressed);
 }
-static bool submitInput(void *player, network::PosePacket &admitted, bool edge,
-                        const network::LocalPoseCapture &capture) {
+static bool submitInput(void *player, network::PosePacket &admitted, const network::LocalPoseCapture &capture) {
     auto incoming = admitted;
     const auto inputSequence = capture.frame.sequence, inputTickMs = capture.frame.tickMs;
     network::invalidateWeaponIntents(admitted, network::HandMask);
@@ -1000,7 +999,11 @@ static bool submitInput(void *player, network::PosePacket &admitted, bool edge,
             if (coordinatesReady)
                 local.pending.observeCapture(packet, capture, now);
             local.pending.filterPrimaryIntents(packet);
-            const bool pressed = countPresses(packet) != 0;
+            // A change of the admitted fire or gesture level (press or release)
+            // goes out at once; anything else waits for the stream period.
+            const uint8_t priorFire = local.lastFireMask, priorGesture = local.lastGestureDownMask;
+            countPresses(packet);
+            const bool levelChanged = packet.fireMask != priorFire || packet.gestureDownMask != priorGesture;
             local.latest = packet;
             local.hasLatest = true;
             admitted = packet;
@@ -1021,7 +1024,7 @@ static bool submitInput(void *player, network::PosePacket &admitted, bool edge,
             } else if (const unsigned hz = network::inputStreamHz(poseStreamHz.load(std::memory_order_relaxed),
                                                                   clientUploadLimit ? *clientUploadLimit : 0);
                        local.sequence < UINT32_MAX &&
-                       (now - local.lastSent >= 1000 / hz || ((edge || pressed) && now - local.lastSent >= 4))) {
+                       (now - local.lastSent >= 1000 / hz || (levelChanged && now - local.lastSent >= 4))) {
                 // The input stream: the newest Pose at the stream rate, and at
                 // once on a button edge. Unreliable: the next one supersedes it.
                 outgoing.kind = network::Kind::Pose;
@@ -1061,11 +1064,11 @@ static bool submitInput(void *player, network::PosePacket &admitted, bool edge,
     }
     return accepted || retained;
 }
-bool submit(void *player, network::PosePacket &admitted, bool edge, const network::LocalPoseCapture &capture) {
+bool submit(void *player, network::PosePacket &admitted, bool, const network::LocalPoseCapture &capture) {
     bool result = false;
     withNativeFinally([&] {
         if (nativeInputHealthy())
-            result = submitInput(player, admitted, edge, capture);
+            result = submitInput(player, admitted, capture);
     }, [&](bool aborted) noexcept {
         if (aborted) {
             result = false;
@@ -1360,7 +1363,7 @@ void completeTick() {
                     (local.avatar == peer.avatar && local.net == activeServer))
                     continue;
                 const bool epochs = peer.ackedEpoch[0] != v.intentEpoch[0] || peer.ackedEpoch[1] != v.intentEpoch[1];
-                if (!epochs && !(v.fresh(now) && now - peer.lastAckMs >= network::LeaseHeartbeatMs))
+                if (!network::ackDue(epochs, v.fresh(now), now, peer.lastAckMs))
                     continue;
                 peer.lastAckMs = now;
                 peer.ackedEpoch[0] = v.intentEpoch[0];

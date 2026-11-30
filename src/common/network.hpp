@@ -38,6 +38,15 @@ constexpr uint64_t MaxPoseAgeMs = 200;
 constexpr uint64_t CapabilityLeaseMs = 1000;
 constexpr uint64_t AuthorityPoseAgeMs = 500;
 constexpr uint64_t LeaseHeartbeatMs = 250;
+// New intent epochs go out at once, but at most this often per client: a dead
+// player's interval is aborted (new epochs) every server tick.
+constexpr uint64_t EpochAckMinMs = 100;
+// Server, after each interval: whether a client is due an Ack (new epochs, or
+// the heartbeat while its stream is live).
+inline bool ackDue(bool epochsChanged, bool streamLive, uint64_t now, uint64_t lastAckMs) {
+    const uint64_t since = now >= lastAckMs ? now - lastAckMs : 0;
+    return (epochsChanged && (!lastAckMs || since >= EpochAckMinMs)) || (streamLive && since >= LeaseHeartbeatMs);
+}
 // A client frame gap longer than this is the client's own stall (level load,
 // hitch): it does not count against the lease, which times the server's silence.
 constexpr uint64_t ClientStallMs = 250;

@@ -34,8 +34,8 @@ bool sendVoice(void *localPlayer, network::VoicePacket packet);
 // No native getter, transport operation, freeze or admission grant.
 bool knownVrAvatar(uint32_t avatar) noexcept;
 // Game thread, every frame: the local player's input (head, hands, buttons).
-// A client streams it to the server at the input rate (and at once on a button
-// edge); a listen host applies it to its own peer. Returns true when the pose
+// A client streams it to the server at the input rate (and at once when an
+// admitted fire or gesture level changes; edge is unused); a listen host applies it to its own peer. Returns true when the pose
 // is current locally or was sent. The in/out pose also returns current
 // admission (intent epochs, neutral requirement) independently of transport.
 // Capture is mandatory, local-only, and owns the exact raw calibrated poses plus
