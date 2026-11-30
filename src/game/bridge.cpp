@@ -2363,6 +2363,8 @@ void setLevelUiAspect(float aspect) noexcept {
 // front end's 16:9, where it is drawn exactly as on a desktop screen.
 static std::atomic<bool> widescreenFilms{true};
 void setWidescreenFilms(bool enabled) noexcept { widescreenFilms.store(enabled, std::memory_order_relaxed); }
+static std::atomic<bool> vrViewOnly{true};
+void setVrViewOnly(bool enabled) noexcept { vrViewOnly.store(enabled, std::memory_order_relaxed); }
 static int32_t *pixResWidth = nullptr, *pixResHeight = nullptr;
 static int32_t userPixRes[2]{};
 static bool pixResFollowing = false;
@@ -3106,7 +3108,6 @@ static void restartHost() {
     if (hostReport()) log("Headset host restart: created=%d attempt=%u", int(created), hostSupervisor.failures);
 }
 static uint64_t lastMenuCopy = 0, menuSequence = 0;
-static bool holdPanelLogged = false;
 // The flat screen is a ~2 m panel: a 1920-wide image is all a headset resolves on
 // it. Its band is scaled on the GPU before readback instead of copying the whole
 // eye-sized canvas (50 MB at 3561^2) through the CPU every copy.
@@ -3758,36 +3759,27 @@ static void presentBody(IDirect3DDevice9 *d) {
     // The world live behind a pause menu or Netricsa (GameplayMenuView) is not play:
     // the flat frame (Netricsa's panel) is still shown. Neither is the world behind a
     // film: a network game keeps rendering it while a level film plays in front.
-    // In a level the play state may be up to 2 s old: a co-op client's simulation
-    // stalls ~0.6 s at a time waiting for the server ("Native frame classification
-    // ... uiAge=600" before each "Play off reasons=0x8"), and the frames after a
-    // stall used to go to the flat window. The headset keeps the stereo world then
-    // (the host holds its last pair until the next one); only a stall longer than
-    // that (a load) shows the flat frame.
     const bool inLevel = levelActive();
     const bool movieOnTop = menus::movieOnTop();
-    bool gameplay = ui.gameplay && ui.gameplay != GameplayMenuView && now >= ui.tickMs &&
-                    now - ui.tickMs < (inLevel ? 2000u : 250u) && !movieOnTop;
+    bool gameplay = ui.gameplay && ui.gameplay != GameplayMenuView && now >= ui.tickMs && now - ui.tickMs < 250 &&
+                    !movieOnTop;
     const bool nativeMenu = menus::active();
-    // Play whose stereo resources are not ready (the canvas being resized back to
-    // the eye size after a film): the last image stays up for up to 2 s instead of
-    // a flat frame of the world. A film drawn on the square canvas before the 16:9
-    // one is in place is not shown either (its first frames were squeezed).
-    static uint64_t unreadySince = 0, filmCanvasSince = 0;
-    const bool unready = inLevel && gameplay && !nativeMenu && !stereoReady;
-    if (!unready) unreadySince = 0;
-    else if (!unreadySince) unreadySince = now;
-    const bool holdUnready = unready && now - unreadySince < 2000;
-    const bool filmCanvasPending = movieOnTop && widescreenFilms.load(std::memory_order_relaxed) &&
-                                   !(width == MenuCanvasWidth && height == MenuCanvasHeight);
-    if (!filmCanvasPending) filmCanvasSince = 0;
-    else if (!filmCanvasSince) filmCanvasSince = now;
-    const bool holdPanel = holdUnready || (filmCanvasPending && now - filmCanvasSince < 2000);
-    // Every frame the stereo world path cannot own is presented on the flat
-    // screen: menus, loading, pre-rendered movies, cinematic cameras, Netricsa,
-    // death views, and gameplay without stereo resources. Only native menus
-    // accept pointer interaction; Confirm/Back keys work for all of them.
-    const bool menuVisible = nativeMenu || !gameplay || (!stereoReady && !holdUnready);
+    // What the game shows instead of its world: native menus, films, Netricsa, a
+    // cinematic camera, and everything outside a level (front end, loading). Only
+    // these are shown on the flat panel (world-fixed in the headset; over a level,
+    // in front of the last world frame).
+    const bool cinematic = inLevel && cinematicCameraActive();
+    const bool flatContent = nativeMenu || movieOnTop || netricsaShown() || cinematic || !inLevel;
+    // A native VR game ([Render] VrViewOnly): inside a level every other frame is the
+    // world, and the headset never gets the flat game frame in its place - not in a
+    // co-op stall or VR-lease renegotiation, a ride's animation, a death view, or
+    // while stereo resources are being made. The engine renders it in stereo from the
+    // head without controls (GameplayView) where it can and otherwise has the host
+    // hold the last world frame (GameplayHold). The desktop mirror window still shows
+    // the game's own frame. Off: such frames are shown flat, as before.
+    // Only native menus accept pointer interaction; Confirm/Back keys work for all.
+    const bool menuVisible = vrViewOnly.load(std::memory_order_relaxed) ? flatContent :
+                             nativeMenu || !gameplay || !stereoReady;
     autoContinue(nativeMenu, nativeMenu || !gameplay, now);
     static unsigned diagnostics = 0, previousClassification = ~0u;
     const unsigned classification = unsigned(nativeMenu) | (unsigned(gameplay) << 1) | (unsigned(stereoReady) << 2);
@@ -3913,18 +3905,6 @@ static void presentBody(IDirect3DDevice9 *d) {
         keyEvent(pendingKey, true);
         pendingKey = 0;
     }
-    if (holdPanel) {
-        // Held: whatever the headset shows now stays (the panel or the last pair).
-        static unsigned holdLogs = 0;
-        if (!holdPanelLogged && holdLogs < 100) {
-            ++holdLogs;
-            log("Flat frame held (unready=%d film canvas=%d)", int(holdUnready), int(filmCanvasPending));
-        }
-        holdPanelLogged = true;
-        pendingMenu.active = false;
-        return;
-    }
-    holdPanelLogged = false;
     {
         Lock l(channel);
         if (l)
@@ -3944,52 +3924,46 @@ static void presentBody(IDirect3DDevice9 *d) {
     const auto generation = resourceGeneration.load(std::memory_order_acquire);
     const uint32_t copyWidth = width, copyHeight = height;
     IDirect3DSurface9 *backbuffer = nullptr;
-    // The game letterboxes its 2D view to gfx_fAspectRatio inside the (eye-
-    // sized) canvas; the flat screen shows only that band, at its own aspect.
-    // Its menus are drawn over the whole canvas (a 4:3 box filling the square
-    // eye canvas): the band cut off their top and bottom, so a native menu shows
-    // the whole canvas (the pointer maps image -> canvas either way).
-    // Native menus lay out a 640x480 (4:3) space stretched over the whole canvas
-    // (V481/V482: the cursor spans its full width and height), so on the square
-    // eye canvas they looked squeezed: their image is the canvas scaled to 4:3.
-    // Other flat frames (Netricsa, in-engine cutscenes, loading) are drawn over
-    // the whole canvas too (V780: the HUD, Netricsa and subtitles reach its
-    // edges; the 16:9 band cut them): all of it is copied, and cropped to that
-    // band below only when everything outside the band is black (letterbox bars).
+    // The game is a 16:9 game: everything it draws as its screen - its menus (a
+    // 640x480 layout space stretched over the whole drawport), the main menu and
+    // title (laid out for 16:9), Netricsa, films (a 640x480 quad over the whole
+    // drawport) and loading screens - fills the canvas and is meant for a 16:9
+    // screen, as on a desktop. On the square eye canvas that image is the screen
+    // squeezed, so it is published at the screen's 16:9 from the first frame on
+    // any canvas. (It used to be widened to 4:3 off the 16:9 front-end canvas, on
+    // the mistaken idea that the menus are a 4:3 design: every return to the front
+    // end showed a 4:3 panel for the second the canvas stayed square, and under the
+    // menu backdrop the whole time - host 1440x1080, then 1920x1080.)
+    // The world's own frames shown flat (a cinematic camera) are drawn letterboxed
+    // to gfx_fAspectRatio (16:9) inside the canvas: cropped to that band when the
+    // rest is black, else the canvas as drawn (the HUD and subtitles reach its edges,
+    // V780).
+    const bool netricsaPanel = !nativeMenu && netricsa && inLevel;
+    const bool screen = nativeMenu || netricsaPanel || movieOnTop || !inLevel;
     const UiBand source{0, 0, copyWidth, copyHeight};
-    const UiBand letterbox = nativeMenu ? source : uiBand(copyWidth, copyHeight);
+    const UiBand letterbox = screen ? source : uiBand(copyWidth, copyHeight);
     // Over a level (the pause menu, Netricsa) the headset shows the world behind
     // this panel. The pause menu was drawn without the world (menus::worldHidden):
     // its black around the menu is transparent (keyed in the host). Netricsa is drawn over the
     // world: its panel alone is shown (its layout spans 8-92% x 14-86% y of the canvas).
-    const bool netricsaPanel = !nativeMenu && netricsa && levelActive();
+    // Any other panel in a level (a film, a cinematic camera) is shown in front of the
+    // last world frame too, never in a black void.
     const bool keyed = nativeMenu && menus::worldHidden();
-    const uint32_t overlay = (keyed || netricsaPanel ? MenuOverLevel : 0u) | (keyed ? MenuKeyed : 0u) |
+    const bool overLevel = keyed || netricsaPanel || (inLevel && !backdrop::active());
+    const uint32_t overlay = (overLevel ? MenuOverLevel : 0u) | (keyed ? MenuKeyed : 0u) |
                              (netricsaPanel ? MenuAlpha : 0u);
+    // The image is at most 1920x1080 (all a ~2 m panel resolves) and must fit the
+    // canvas-sized pixel buffer.
     const auto scaled = [&](float sourceWidth, uint32_t &w, uint32_t &h) {
-        const float fit = std::min({1.f, 1920.f / std::max(1.f, sourceWidth), 1080.f / float(std::max(1u, source.height))});
+        float fit = std::min({1.f, 1920.f / std::max(1.f, sourceWidth), 1080.f / float(std::max(1u, source.height))});
+        const float area = sourceWidth * float(source.height) * fit * fit, room = float(copyWidth) * float(copyHeight);
+        if (area > room) fit *= std::sqrt(room / area) * .999f;
         w = std::max(2u, uint32_t(sourceWidth * fit)) & ~1u;
         h = std::max(2u, uint32_t(float(source.height) * fit)) & ~1u;
     };
     uint32_t outWidth = 0, outHeight = 0;
-    // The front end's 16:9 canvas is shown as it is, like a desktop screen.
-    const bool frontEndCanvas = copyWidth == MenuCanvasWidth && copyHeight == MenuCanvasHeight;
-    // Netricsa is laid out for 4:3 over the whole canvas too (its round logo came
-    // out 1.55 times taller than wide on the 1344x1512 eye canvas): widened alike.
-    // The front end's menus (the main menu, laid out for 16:9 at its creation, and
-    // the menus over the menu backdrop's level or in the second before the canvas
-    // follows the front end) are shown at the front end's 16:9 wherever they are
-    // drawn: on the square canvas they came out 4:3 and snapped to 16:9 a moment
-    // later (host: a 1440x1080 panel, then 1920x1080).
-    const bool frontEndMenu = nativeMenu && (!inLevel || backdrop::active());
-    const float panelWidth = frontEndCanvas ? float(source.width) :
-        frontEndMenu ? float(source.height) * float(MenuCanvasWidth) / float(MenuCanvasHeight) :
-        nativeMenu || netricsaPanel ? float(source.height) * 4.f / 3.f : float(source.width);
-    scaled(panelWidth, outWidth, outHeight);
-    // The scaled image must fit the canvas-sized pixel buffer. (Bounding the
-    // unscaled 4:3 width instead left every eye canvas, all narrower than 4:3,
-    // at the canvas aspect: 1344x1512 was still published as 960x1080.)
-    if (uint64_t(outWidth) * outHeight > uint64_t(copyWidth) * copyHeight) scaled(float(source.width), outWidth, outHeight);
+    scaled(screen ? float(source.height) * float(MenuCanvasWidth) / float(MenuCanvasHeight) : float(source.width),
+           outWidth, outHeight);
     withNativeFinally([&] {
         if (FAILED(sourceBackbuffer(&backbuffer))) return;
         if (menuScaledWidth != outWidth || menuScaledHeight != outHeight || !menuScaled || !menuScaledRead) {

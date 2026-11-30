@@ -35,7 +35,7 @@ bool lowSpecActive() noexcept; // [Render] LowSpec in effect (ARM64 / emulated m
 // Native eye canvas at the runtime's recommended size (installed before the
 // engine creates its window canvas; applied on the main thread's input poll).
 void installEyeCanvas() noexcept;
-// bridge.cpp: the front end's 4:3 aspect set as the main menu is created (once Sam2Game is loaded).
+// bridge.cpp: the front end's 16:9 aspect set as the main menu is created (once Sam2Game is loaded).
 void installMainMenuLayout() noexcept;
 // engine.cpp: the steering (-1..1, right positive) the hoverbike's/UFO's handles
 // show and whether the rider holds them, for the ride drawn now.
@@ -44,6 +44,10 @@ bool rideHandlePose(uint32_t ride, float &steer, bool &held) noexcept;
 void setLevelUiAspect(float aspect) noexcept;
 // bridge.cpp: films on the 16:9 canvas ([Render] WidescreenFilms).
 void setWidescreenFilms(bool enabled) noexcept;
+// bridge.cpp: the headset never shows a flat game frame in place of the world ([Render] VrViewOnly).
+void setVrViewOnly(bool enabled) noexcept;
+// engine.cpp: a cinematic camera (WorldInfo +0x6C) renders the view instead of the player.
+bool cinematicCameraActive() noexcept;
 void setDesktopWorld(bool render) noexcept;
 bool netricsaShown() noexcept; // engine.cpp: Netricsa is open (its controls are player commands).
 bool levelActive() noexcept;

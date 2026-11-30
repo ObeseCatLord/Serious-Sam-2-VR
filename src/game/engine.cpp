@@ -545,6 +545,10 @@ struct Snapshot {
     // Play off for a control reason only (worldViewEligible): the world goes on
     // rendering in stereo from the head, every control off (ui.gameplay 0), no panel.
     bool worldView = false;
+    // Any other moment in a level without the stereo view, except what the game shows
+    // instead of its world (menus, films, Netricsa, a cinematic camera): a death view, a
+    // stall. The host holds the last world frame (GameplayHold), never a flat frame.
+    bool holdWorld = false;
 };
 // Stationary input-consumption ownership lives beside the copied pose payload.
 // Snapshot publication/reset cannot copy or discard an accounted native level.
@@ -741,8 +745,10 @@ static void pollSettingsFile() {
     settings.scopeIdleMagnification = fresh.scopeIdleMagnification;
     settings.immersiveSwimming = fresh.immersiveSwimming;
     settings.instantRides = fresh.instantRides;
-    settings.stereoWithoutControls = fresh.stereoWithoutControls;
+    settings.vrViewOnly = fresh.vrViewOnly;
     settings.widescreenFilms = fresh.widescreenFilms;
+    setWidescreenFilms(fresh.widescreenFilms);
+    setVrViewOnly(fresh.vrViewOnly);
     settings.creatureHandAim = fresh.creatureHandAim;
     settings.rideHeadPitch = fresh.rideHeadPitch;
     settings.gripTurnRateDegrees = fresh.gripTurnRateDegrees;
@@ -961,10 +967,10 @@ static bool trackingEligible(void *p, bool pausedView = false) {
 // VR lease (a client's ack older than 500 ms after a hitch, or renegotiating), 9 a
 // ride's mount or dismount animation (a co-op client gets the game's animation, its
 // instant transitions are host-only), 10 the game's third-person flag. The headset
-// keeps the stereo world from the head then ([Render] StereoWithoutControls).
+// keeps the stereo world from the head then ([Render] VrViewOnly).
 constexpr unsigned ViewOnlyIneligibility = 1u << 3 | 1u << 9 | 1u << 10;
 static bool viewEligible(void *p) {
-    return settings.stereoWithoutControls && p && !(trackingIneligibility(p) & ~ViewOnlyIneligibility);
+    return settings.vrViewOnly && p && !(trackingIneligibility(p) & ~ViewOnlyIneligibility);
 }
 static bool trackingAnchor(void *p, Pose &out) {
     if (!trackingEligible(p))
@@ -1982,7 +1988,8 @@ static void publishSnapshot(const Snapshot &s) {
     Lock l(channel);
     if (l && trackingEpoch(*channel.shared) == s.generation) {
         channel.shared->ui = s.ui;
-        if (!s.ui.gameplay && rideTransitionHold) channel.shared->ui.gameplay = GameplayHold; // Host: hold the world.
+        if (!s.ui.gameplay && (rideTransitionHold || s.holdWorld))
+            channel.shared->ui.gameplay = GameplayHold; // Host: hold the world.
         if (s.menuView) channel.shared->ui.gameplay = GameplayMenuView; // Host: the world behind the menu.
         else if (s.worldView) channel.shared->ui.gameplay = GameplayView; // Host: the world, no controls.
         for (int h = 0; h < 2; ++h)
@@ -2819,8 +2826,28 @@ static void update(void *p) {
         wearCalibration.captureOrigin(input.head, input.tickMs);
         log("Backdrop player tracking origin taken");
     }
+    // A co-op client is in its level before the server grants its VR lease: the
+    // origin is taken then too, so the world is shown in stereo from the head (no
+    // controls) instead of the flat frame until the lease comes.
+    if (!enabled && !s.initialized && settings.vrViewOnly && riderValid && fresh(input) && viewEligible(p) &&
+        s.interruption.permits(input, GetTickCount64(), inputProducer) && nativeRiderCurrent(p, rider) &&
+        validTrackingEpoch(s.generation)) {
+        recoverRigForNewOrigin(s);
+        s.origin = {yaw(horizontalHeading(input.head.q)), input.head.p};
+        s.initialized = true;
+        wearCalibration.captureOrigin(input.head, input.tickMs);
+        log("Tracking origin taken for the view without controls");
+    }
     s.menuView = !enabled && menuViewEligible(p, s, input, rider, riderValid);
     s.worldView = !enabled && !s.menuView && worldViewEligible(p, s, input, rider, riderValid);
+    {
+        // What the game shows instead of its world (5 Netricsa, 6 a menu, 7 a cinematic
+        // camera, or a film) goes on the panel; any other moment off play in a level
+        // holds the last world frame.
+        const unsigned off = enabled ? 0u : trackingIneligibility(p);
+        s.holdWorld = settings.vrViewOnly && !enabled && !s.menuView && !s.worldView && s.initialized &&
+                      !(off & (1u << 5 | 1u << 6 | 1u << 7)) && !menus::movieOnTop();
+    }
     {
         static bool lastView = false;
         static unsigned viewLogs = 0;
@@ -3821,7 +3848,7 @@ bool menuViewFrame() noexcept {
         if (!validTrackingEpoch(s.generation)) return false;
     }
     s.menuView = view;
-    if (view) s.worldView = false;
+    if (view) s.worldView = s.holdWorld = false;
     if (view) {
         s.input = input;
         s.ui.tickMs = now;
@@ -4961,6 +4988,7 @@ static void invalidateInterruptedInput() noexcept {
     current.ui.gameplay = 0;
     current.menuView = false;
     current.worldView = false;
+    current.holdWorld = false;
     ReleaseSRWLockExclusive(&snapshotLock);
 }
 static void __fastcall simulationStep(void *simulation, void *) {
@@ -12629,7 +12657,7 @@ static void finishRoomscaleRevision(LocalRoomscaleAttempt& c,bool moved,bool set
             roomscaleFaulted.store(true);nativeInputFailed();
             current.generation=advanceEpochUnlocked();
             current.ui.trackingGeneration=current.generation;
-            current.ui.gameplay=0;current.menuView=false;current.worldView=false;
+            current.ui.gameplay=0;current.menuView=false;current.worldView=false;current.holdWorld=false;
         }
     }
     ReleaseSRWLockExclusive(&snapshotLock);
@@ -13547,6 +13575,7 @@ bool attach(bool headless) {
         // (bridge followCanvasResolution, set again as the main menu is created).
         setLevelUiAspect(settings.uiAspect);
         setWidescreenFilms(settings.widescreenFilms);
+        setVrViewOnly(settings.vrViewOnly);
         installMainMenuLayout();
         auto *aspect = reinterpret_cast<float *>(reinterpret_cast<uintptr_t>(g) + 0x3f9de0);
         if (levelActive()) {

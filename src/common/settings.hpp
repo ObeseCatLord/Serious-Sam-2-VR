@@ -32,10 +32,14 @@ struct VrSettings {
     bool shadowReuse = true; // Dynamic shadow images rendered once per frame and reused for the second eye.
     bool desktopWorld = false; // Also draw the world into the desktop window on VR frames (costs a third render).
     float uiAspect = 16.f / 9; // Aspect the game lays out its 2D view (menus, HUD, movies) at in VR.
-    // [Render] StereoWithoutControls: when play is off only for a control reason (a co-op
-    // client between VR leases, a ride's mount animation, a third-person flag) the
-    // headset keeps the stereo world from the head, controls off, instead of the flat window.
-    bool stereoWithoutControls = true;
+    // [Render] VrViewOnly: a native VR game - once VR runs, the headset never shows the
+    // game's flat frame in place of the world. Play off for a control reason only (a
+    // co-op client between VR leases, a ride's mount animation, a third-person flag)
+    // keeps the stereo world from the head with the controls off; any other moment in a
+    // level without a stereo view (a death view, a stall) holds the last world frame.
+    // Only what the game shows instead of its world (menus, films, Netricsa, cinematic
+    // cameras, the front end) is shown, on a world-fixed panel. 0: the old flat frames.
+    bool vrViewOnly = true;
     // [Render] WidescreenFilms: pre-rendered films are drawn on the 16:9 canvas (as on a
     // desktop screen) instead of stretched over the square eye canvas.
     bool widescreenFilms = true;
