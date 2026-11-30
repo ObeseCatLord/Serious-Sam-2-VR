@@ -67,6 +67,13 @@ struct VrSettings {
     // head-mounted. WristScale: metres the HUD's full width spans on a wrist.
     int hudMode = 1;
     float hudWristScale = .31f;
+    // [HUD] WristOffsetCm: the wrist watch faces (and the microphone's sending
+    // ring at the left hand) moved this far along the forearm, + toward the elbow.
+    float hudWristOffset = 0;
+    // [HUD] NativeWeaponList: the game's own weapon list (the row of weapon icons
+    // along the top of the view) while VR input is live; off by default (the VR
+    // weapon wheel replaces it, and in multiplayer it never timed out).
+    bool nativeWeaponList = false;
     bool rideHeadPitch = true; // [Rides] HeadPitchAim: a ride's guns pitch with the head.
     // [Vehicles] GripTurnRateDegrees: holding a ride's own controls turned turns
     // it at up to this rate (a control stick); 0 turns it with the hands 1:1.

@@ -7759,7 +7759,8 @@ static void drawVoiceIndicators() {
     if (sending && controllerTracked(eyeRequest.input, 0)) {
         const Pose hand = worldHandTracking(eyeAnchor, eyeSnapshot.origin, eyeSnapshot.turn, eyeRequest.input.head,
                                             eyeRequest.input.hand[0]);
-        if (finite(hand)) ring(hand.p + rotate(normalize(hand.q), Vec3{0, .03f, .04f}), .015f, 0xff3cdc5au);
+        if (finite(hand))
+            ring(hand.p + rotate(normalize(hand.q), Vec3{0, .03f, .04f + settings.hudWristOffset}), .015f, 0xff3cdc5au);
     }
     if (!wasDepth) (*disableDepth)();
     if (wasWrite) (*enableDepthWrite)();
@@ -11046,6 +11047,26 @@ static void __fastcall damageHudRender(void *element, void *, void *a, void *b) 
     if (vrInputLive()) return;
     originalDamageHudRender(element, a, b);
 }
+// The game's weapon list: the row of weapon icons along the top of the view
+// (CHorizontalWeaponsListHudElement::Render, Sam2Game 0x179b80, and its base
+// CWeaponsListHudElement::Render, 0x190a10; int Render(Vector2f *, float *)).
+// It shows while the puppet's choosing flag (+0x870) is set or until its
+// display time has passed since the last weapon change (+0x840, compared with
+// simNow). In single player that is a moment after a switch; in multiplayer the
+// client compares its own simNow with the replicated change time and the list
+// stayed up in every frame. While VR input is live it is not drawn at all (the
+// VR weapon wheel picks weapons; [HUD] NativeWeaponList=1 keeps it). Returning
+// 0 is the native "nothing drawn" result.
+using WeaponsListRender = int(__thiscall *)(void *, void *, void *);
+static WeaponsListRender originalHorizontalWeaponsListRender = nullptr, originalWeaponsListRender = nullptr;
+static int __fastcall horizontalWeaponsListRender(void *element, void *, void *a, void *b) {
+    if (!settings.nativeWeaponList && vrInputLive()) return 0;
+    return originalHorizontalWeaponsListRender(element, a, b);
+}
+static int __fastcall weaponsListRender(void *element, void *, void *a, void *b) {
+    if (!settings.nativeWeaponList && vrInputLive()) return 0;
+    return originalWeaponsListRender(element, a, b);
+}
 // Mounting and dismounting rides (turrets, vehicles, creatures) without the
 // enter/exit animation. The rider (the player puppet) plays a ride-and-rider
 // sequence (CLeggedPuppetEntity::PlayRideAndRiderSequenceState, Sam2Game
@@ -11192,7 +11213,7 @@ static void maintainSpatialAudio() {
     LARGE_INTEGER sectionStart{}; QueryPerformanceCounter(&sectionStart);
     struct Section { LARGE_INTEGER start; ~Section() { notePerfSection(6, start); } } section{sectionStart};
     spatial_audio::configure({settings.spatialAudio, settings.audioOcclusion});
-    hud_wrist::configure(settings.hudMode == 1, settings.hudWristScale);
+    hud_wrist::configure(settings.hudMode == 1, settings.hudWristScale, settings.hudWristOffset);
     spatial_audio::frame();
     const auto s = copySnapshot();
     spatial_audio::guardSawEngine(singlePlayer() && s.initialized && livePlayer(s),
@@ -13737,6 +13758,12 @@ bool attach(bool headless) {
     if (!headless)
         ok = internalHook(g, 0x176dc0, reinterpret_cast<void *>(damageHudRender),
                           reinterpret_cast<void **>(&originalDamageHudRender)) && ok;
+    if (!headless) {
+        ok = internalHook(g, 0x179b80, reinterpret_cast<void *>(horizontalWeaponsListRender),
+                          reinterpret_cast<void **>(&originalHorizontalWeaponsListRender)) && ok;
+        ok = internalHook(g, 0x190a10, reinterpret_cast<void *>(weaponsListRender),
+                          reinterpret_cast<void **>(&originalWeaponsListRender)) && ok;
+    }
     ok = internalHook(g, 0x8e5bb, reinterpret_cast<void *>(primaryDownPredicate), &primaryDownPredicate_original) && ok;
     ok = internalHook(g, 0x8e5e0, reinterpret_cast<void *>(primaryPressPredicate), &primaryPressPredicate_original) && ok;
     ok = internalHook(g, 0x8e610, reinterpret_cast<void *>(primaryReleasePredicate), &primaryReleasePredicate_original) && ok;

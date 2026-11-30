@@ -88,6 +88,8 @@ inline VrSettings loadSettings(const std::wstring &filename) {
     settings.audioOcclusion = number(L"Audio", L"Occlusion", 1, 0, 1) >= .5f;
     settings.hudMode = int(number(L"HUD", L"Mode", 1, 0, 1) + .5f);
     settings.hudWristScale = number(L"HUD", L"WristScale", .31f, .1f, 1.f);
+    settings.hudWristOffset = number(L"HUD", L"WristOffsetCm", 0, -10, 15) / 100;
+    settings.nativeWeaponList = number(L"HUD", L"NativeWeaponList", 0, 0, 1) >= .5f;
     {
         auto &v = settings.voice;
         v.receive = number(L"Voice", L"Receive", 1, 0, 1) >= .5f;

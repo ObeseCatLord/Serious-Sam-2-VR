@@ -17,10 +17,12 @@ int currentSide() noexcept;
 int currentIndex() noexcept;
 const char *currentElement() noexcept;
 constexpr unsigned MaxElements = 32;
-// [HUD] Mode (true: wrists) and WristScale (metres per HUD canvas width).
-void configure(bool wrists, float scale) noexcept;
+// [HUD] Mode (true: wrists), WristScale (metres per HUD canvas width) and
+// WristOffsetCm (metres along the forearm, + toward the elbow).
+void configure(bool wrists, float scale, float offset = 0) noexcept;
 bool wrists() noexcept;
 float scale() noexcept;
+float offset() noexcept;
 // The element's 2D vertex bounds bound since the last take (its positions in
 // the engine's 2D space, from _gfxBindVertexArray); false when none.
 bool takeBounds(float (&minimum)[3], float (&maximum)[3]) noexcept;

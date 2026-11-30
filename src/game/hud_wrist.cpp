@@ -52,7 +52,7 @@ int sideOf(int code) noexcept {
     const int resolved = ammoSide ? ammoSide(hand) : -2;
     return resolved == Left || resolved == Right ? resolved : (hand == 0 ? Left : Right);
 }
-float wristScale = .31f;
+float wristScale = .31f, wristOffset = 0;
 // The engine's 2D vertex binding (a function pointer variable in Engine).
 using Bind = void(__cdecl *)(int, const void *, int, int, int);
 Bind *bindVariable = nullptr;
@@ -152,12 +152,14 @@ void uninstall() noexcept {
 int currentSide() noexcept { return side; }
 int currentIndex() noexcept { return index; }
 void setAmmoSide(AmmoSide resolver) noexcept { ammoSide = resolver; }
-void configure(bool w, float sc) noexcept {
+void configure(bool w, float sc, float off) noexcept {
     wristMode = w;
     if (sc > .05f && sc < 2.f) wristScale = sc;
+    if (off >= -.1f && off <= .15f) wristOffset = off;
 }
 bool wrists() noexcept { return wristMode; }
 float scale() noexcept { return wristScale; }
+float offset() noexcept { return wristOffset; }
 bool takeBounds(float (&minimum)[3], float (&maximum)[3]) noexcept {
     if (!boundsValid) return false;
     for (unsigned k = 0; k < 3; ++k) { minimum[k] = boundsMin[k]; maximum[k] = boundsMax[k]; }

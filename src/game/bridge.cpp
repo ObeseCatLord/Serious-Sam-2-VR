@@ -1434,7 +1434,8 @@ static bool flushHudLayer(IDirect3DDevice9 *d) noexcept {
                 width = std::max(width,(std::min(r.x1,W)-std::max(r.x0,0.f))*scale);
             }
             // Placed as EDuke32 VR places its wrist HUD: on top of the wrist behind the
-            // controller (aim pose: 3.5 cm up, 11 cm back toward the forearm), read like a
+            // controller (aim pose: 3.5 cm up, 11 cm back toward the forearm, plus
+            // [HUD] WristOffsetCm), read like a
             // watch with the arm across the chest: text along the forearm, its top edge
             // away from you, the face tilted 35 degrees toward the eyes (mirrored per hand;
             // panel axes in the aim frame: left X=-Z Y=-X, right X=+Z Y=+X, normal +Y).
@@ -1443,7 +1444,7 @@ static bool flushHudLayer(IDirect3DDevice9 *d) noexcept {
             const Quat face = side==0 ? Quat{-.5f,.5f,.5f,.5f} : Quat{-.5f,-.5f,-.5f,.5f};
             const float half = Pi*35.f/360.f;
             const Pose watch{normalize(multiply(multiply(aim.q,face),Quat{std::sin(half),0,0,std::cos(half)})),
-                             aim.p + rotate(aim.q,Vec3{0,.035f,.11f})};
+                             aim.p + rotate(aim.q,Vec3{0,.035f,.11f + hud_wrist::offset()})};
             const auto project = [&](const float (&corner)[4][4],HudVertex (&out)[2][4]) {
                 for (unsigned i=0;i<2;++i) {
                     const Matrix34 panel = matrix(compose(inverse(uiFrame.request.eye[i]),watch));
