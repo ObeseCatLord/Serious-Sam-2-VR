@@ -358,10 +358,18 @@ void frame() noexcept {
         // 5 s); while it is not (an overlay has focus, headset off) it just waits.
         // A film in front (Extras, a movie the player started) shows instead: no loss.
         const bool view = (levelActive() && menuViewFrame()) || menus::movieOnTop();
-        if (view) viewLostSince = 0;
-        else if (!viewLostSince) {
-            viewLostSince = now;
-            log("Backdrop view lost: vrInput=%d level=%d misses=0x%x", int(vrInputLive()), int(levelActive()), menuViewMisses());
+        // Single-frame misses are normal (a rig update in flight): log a loss only
+        // once it has lasted 250 ms, once per episode, and count the brief ones.
+        static bool lossLogged = false;
+        static uint32_t briefLosses = 0;
+        if (view) {
+            if (viewLostSince && !lossLogged) ++briefLosses;
+            viewLostSince = 0;
+            lossLogged = false;
+        } else if (!viewLostSince) viewLostSince = now;
+        else if (!lossLogged && now - viewLostSince >= 250) {
+            lossLogged = true;
+            log("Backdrop view lost: vrInput=%d level=%d misses=0x%x (brief losses so far %u)", int(vrInputLive()), int(levelActive()), menuViewMisses(), briefLosses);
         }
         static uint64_t lastRecovery = 0;
         if (viewLostSince && vrInputLive() && now - viewLostSince >= ViewLostMs && now - lastRecovery >= 5000) {
