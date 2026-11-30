@@ -70,5 +70,14 @@ int main() {
         }
         assert(water::lensFlareQuality(3, -1) == 0 && water::lensFlareQuality(3, 7) == 3);
     }
+    {
+        // Lens flare strength scales the HSV value handed to colFromHSV.
+        assert(water::lensFlareValue(255, 1) == 255 && water::lensFlareValue(255, 2) == 255);
+        assert(water::lensFlareValue(255, .5f) == 128 && water::lensFlareValue(200, .5f) == 100);
+        assert(water::lensFlareValue(255, 0) == 0 && water::lensFlareValue(255, -1) == 0);
+        assert(water::lensFlareValue(255, std::nanf("")) == 255); // An unset value: the game's own.
+        assert(water::lensFlareValue(0, .5f) == 0 && water::lensFlareValue(-3, .5f) == 0);
+        for (int v = 0; v <= 255; ++v) assert(water::lensFlareValue(v, .3f) <= v);
+    }
     std::puts("Water reflection checks passed");
 }

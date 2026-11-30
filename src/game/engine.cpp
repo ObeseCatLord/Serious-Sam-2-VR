@@ -731,6 +731,7 @@ static void pollSettingsFile() {
     settings.waterMirror = fresh.waterMirror;
     settings.waterMirrorScale = fresh.waterMirrorScale;
     settings.lensFlares = fresh.lensFlares;
+    settings.lensFlareStrength = fresh.lensFlareStrength;
     settings.desktopWorld = fresh.desktopWorld;
     settings.scopeAlwaysLive = fresh.scopeAlwaysLive;
     settings.scopeIdleMagnification = fresh.scopeIdleMagnification;
@@ -11369,6 +11370,25 @@ static void frame() {
         log("Lens flares in VR (LensFlares=%d): efx_iLensFlareQuality %d -> %d", settings.lensFlares, int(own), int(want));
     }
 }
+// [Render] LensFlareStrength: CFlareRenderable::RenderObject (Engine) turns
+// each part's brightness into an HSV value and calls colFromHSV once per part
+// (RVA 1591D7) for the colour it draws additively; Engine has no intensity
+// cvar. While a flare renders in VR the value is scaled (water::lensFlareValue).
+// Nothing is written to the game, so the desktop needs no restore.
+using RenderObject = void(__thiscall *)(void *, void *);
+using FromHsv = uint32_t(__cdecl *)(int32_t, int32_t, int32_t);
+static RenderObject originalRender = nullptr;
+static FromHsv originalFromHsv = nullptr;
+static thread_local bool rendering = false;
+static uint32_t __cdecl fromHsv(int32_t hue, int32_t saturation, int32_t value) {
+    if (rendering) value = ss2vr::water::lensFlareValue(value, settings.lensFlareStrength);
+    return originalFromHsv(hue, saturation, value);
+}
+static void __fastcall render(void *flare, void *, void *command) {
+    if (!vrInputLive() || !(settings.lensFlareStrength < 1)) { originalRender(flare, command); return; }
+    rendering = true;
+    withNativeFinally([&] { originalRender(flare, command); }, [](bool) noexcept { rendering = false; });
+}
 } // namespace lens_flares
 void restoreDrawDistance() noexcept {
     lens_flares::restore();
@@ -13756,6 +13776,13 @@ bool attach(bool headless) {
             const char *bloom = "?RenderEffect@CBloomRenderable@SeriousEngine@@UAEXPAVCEffectRenCmd@2@@Z";
             if (procRender && GetProcAddress(procRender, bloom)) H(procRender, bloom, bloomRenderEffect, originalBloomRender);
             else log("Bloom renderable not hooked (ProcRender.dll %s)", procRender ? "lacks the export" : "not loaded");
+            // Optional: [Render] LensFlareStrength dims the lens flares in VR.
+            const char *flare = "?RenderObject@CFlareRenderable@SeriousEngine@@UAEXPAVCObjRenCmd@2@@Z";
+            const char *fromHsv = "?colFromHSV@SeriousEngine@@YAKJJJ@Z";
+            if (GetProcAddress(e, flare) && GetProcAddress(e, fromHsv)) {
+                H(e, flare, lens_flares::render, lens_flares::originalRender);
+                H(e, fromHsv, lens_flares::fromHsv, lens_flares::originalFromHsv);
+            } else log("Lens flare strength not hooked (Engine.dll lacks the exports)");
         }
         H(e, "?GetControlValue@CKbdMouseInputDevice@SeriousEngine@@UAEMJ@Z", mouseControlValue, originalMouseControl);
         H(e, "?SubstituteCommands@CInputBindings@SeriousEngine@@QAE?AVCString@2@PBD@Z", substituteCommands,

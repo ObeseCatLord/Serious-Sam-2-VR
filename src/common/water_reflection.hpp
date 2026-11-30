@@ -59,6 +59,17 @@ inline int lensFlareQuality(int configured, int setting) noexcept {
     const int own = configured < 0 ? 0 : configured > 3 ? 3 : configured;
     return setting <= 0 ? 0 : setting == 1 ? (own < 1 ? own : 1) : own;
 }
+// [Render] LensFlareStrength: CFlareRenderable::RenderObject fades each flare
+// part through the HSV value of its colour (colToHSV of the flare colour, value
+// times the part's intensity clamped to 255, times the visibility fade clamped
+// again, then colFromHSV, colMul by the part's colour and drawn additively with
+// alpha forced to 255). The value passed to colFromHSV is scaled by `strength`
+// (0..1), after the engine's clamps, so every part dims alike.
+inline int lensFlareValue(int value, float strength) noexcept {
+    if (!(strength < 1)) return value;
+    if (!(strength > 0) || value <= 0) return 0;
+    return static_cast<int>(float(value) * strength + .5f);
+}
 // The eye's offset from the centre camera in world space: `view` is the centre
 // camera's world -> view matrix (row-major 3x4), `change` the eye's EyeChange
 // (centre view -> eye view).
