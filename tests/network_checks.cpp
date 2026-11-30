@@ -676,7 +676,7 @@ static void streamChecks() {
     check(inputStreamHz(60, 48000) == 60, "the raised upload limit carries 60 Hz");
     check(inputStreamHz(60, 7500) == InputStreamMinHz && inputStreamHz(0, 48000) == InputStreamMinHz,
           "the stream is never off: the minimum rate at the stock limit or 0");
-    check(inputStreamHz(200, 1000000) == InputStreamMaxHz && inputStreamHz(60, 20000) == 39, "clamped and fitted");
+    check(inputStreamHz(200, 1000000) == InputStreamMaxHz && inputStreamHz(60, 20000) == 37, "clamped and fitted");
     // Size.
     auto full = validPose();
     full.nativeWeaponId[0] = 13;
@@ -743,11 +743,13 @@ int main() {
         const auto plain = encodePose(m);
         m.monkeMask = MonkeHold | MonkeFling;
         m.monkeVelocity = {1.5f, .5f, -2};
+        m.monkeBody = {263.25f, -1.5f, -241.75f};
         m.monkeFling = {0, 6.5f, -1};
         m.monkeFlingSerial = 3;
         const auto monke = encodePose(m);
         check(parse(monke, decoded) == ParseResult::Valid && decoded.pose.monkeMask == (MonkeHold | MonkeFling) &&
                   decoded.pose.monkeVelocity.z == -2 && decoded.pose.monkeFling.y == 6.5f &&
+                  decoded.pose.monkeBody.x == 263.25f && decoded.pose.monkeBody.z == -241.75f &&
                   decoded.pose.monkeFlingSerial == 3,
               "monke hold and fling round trip");
         check(monke.size() > plain.size() && monke.size() + 2 + 30 <= InputPoseWireBytes,
@@ -755,6 +757,10 @@ int main() {
         auto bad = m;
         bad.monkeVelocity = {30, 0, 0};
         check(!validatePose(bad), "a monke speed over the wire cap is refused");
+        bad = m;
+        bad.monkeMask = MonkeFling;
+        bad.monkeVelocity = {};
+        check(!validatePose(bad), "a hold body without its flag is refused");
         bad = m;
         bad.monkeMask = MonkeHold;
         check(!validatePose(bad), "a fling velocity without its flag is refused");

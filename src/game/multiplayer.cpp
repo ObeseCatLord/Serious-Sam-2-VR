@@ -820,6 +820,7 @@ bool negotiatedLocal() {
 }
 void setMonkeAllowedOnServer(bool allowed) { monkeServerAllows.store(allowed, std::memory_order_relaxed); }
 bool monkeAllowed() { return monkeAckAllows.load(std::memory_order_relaxed) && negotiatedLocal(); }
+bool monkePermitted() { return monkeAckAllows.load(std::memory_order_relaxed); }
 void setVoiceSink(VoiceSink sink) { voiceSink = sink; }
 void setPoseStreamHz(unsigned hz) {
     poseStreamHz = hz; // Clamped and fitted to the upload limit by inputStreamHz.

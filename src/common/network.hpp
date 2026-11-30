@@ -59,7 +59,7 @@ constexpr uint64_t MaxForgivenStallMs = 2000;
 constexpr unsigned InputStreamDefaultHz = 60, InputStreamMinHz = 20, InputStreamMaxHz = 90;
 // Upload reserved beside the stream (controls, voice) and one Pose on the wire
 // (carrier ASCII, length prefix, RPC framing).
-constexpr unsigned StreamReserveBytesPerSecond = 9000, InputPoseWireBytes = 280;
+constexpr unsigned StreamReserveBytesPerSecond = 9000, InputPoseWireBytes = 296;
 // The server accepts at most this many Poses per second from one client (the
 // stream plus Poses sent at once on a button edge).
 constexpr unsigned MaxPosesPerSecond = 2 * InputStreamMaxHz;
@@ -116,10 +116,13 @@ struct Ack {
 };
 enum AckFlags : uint8_t { AckAllowMonke = 1 };
 // Monke arm locomotion (wire 9). The client runs the hand solver against its
-// own world and predicted body; it sends the body velocity it set, which the
-// server sets on the authority body each tick while the client's newest Pose
-// is fresh, capped. A release fling is counted (monkeFlingSerial) and carried
-// for a while, so a lost Pose neither drops nor repeats it.
+// own world and predicted body. While a hand is planted it sends where its
+// predicted body is (monkeBody, world metres) and how fast the hands move it
+// (monkeVelocity, without gravity); the server steers the authority body to
+// that position each of its ticks while the Pose is fresh, capped. Steering to
+// a position, not replaying a rate, converges whatever the two tick rates are.
+// A release fling is counted (monkeFlingSerial) and carried for a while, so a
+// lost Pose neither drops nor repeats it.
 enum MonkeMask : uint8_t { MonkeHold = 1, MonkeFling = 2 };
 constexpr float MonkeWireMaxSpeed = 20;    // m/s: anything faster is malformed.
 constexpr uint64_t MonkeHoldAgeMs = 100;   // A hold older than this is not applied.
@@ -171,7 +174,7 @@ struct PosePacket {
     // newest release fling with its count.
     uint8_t monkeMask = 0;
     uint16_t monkeFlingSerial = 0;
-    Vec3 monkeVelocity{}, monkeFling{};
+    Vec3 monkeVelocity{}, monkeFling{}, monkeBody{};
 };
 inline bool monkeSpeedValid(Vec3 v) {
     return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z) &&
@@ -376,7 +379,11 @@ inline bool validatePose(PosePacket &p) {
     if (!validatePoseCoordinates(p))
         return false;
     if ((p.monkeMask & ~(MonkeHold | MonkeFling)) ||
-        ((p.monkeMask & MonkeHold) ? !monkeSpeedValid(p.monkeVelocity) : (p.monkeVelocity.x || p.monkeVelocity.y || p.monkeVelocity.z)) ||
+        ((p.monkeMask & MonkeHold) ? !monkeSpeedValid(p.monkeVelocity) || !std::isfinite(p.monkeBody.x) ||
+                                     !std::isfinite(p.monkeBody.y) || !std::isfinite(p.monkeBody.z) ||
+                                     std::abs(p.monkeBody.x) > 1e6f || std::abs(p.monkeBody.y) > 1e6f || std::abs(p.monkeBody.z) > 1e6f
+                                   : (p.monkeVelocity.x || p.monkeVelocity.y || p.monkeVelocity.z ||
+                                      p.monkeBody.x || p.monkeBody.y || p.monkeBody.z)) ||
         ((p.monkeMask & MonkeFling) ? !monkeSpeedValid(p.monkeFling) || !p.monkeFlingSerial
                                     : (p.monkeFling.x || p.monkeFling.y || p.monkeFling.z)))
         return false;
@@ -721,8 +728,8 @@ class Reader {
 // generations; int8 weapon ids; the 16-bit press counters; then, only for a
 // hand whose gesture is eligible, its gesture stamps (all zero otherwise, as
 // validGestureHand requires); wire 9 then adds the Monke mask and fling count,
-// and the hold and fling velocities only when present. About 150 bytes before
-// base64 (wire 7: 247), 27 more while Monke holds and flings.
+// and the hold (velocity, body) and fling velocity only when present. About
+// 150 bytes before base64 (wire 7: 247), 39 more while Monke holds and flings.
 constexpr uint16_t WireNonfiniteQuat = 0x8000;
 inline void putQuatComponent(std::vector<uint8_t> &out, float v) {
     if (!std::isfinite(v)) { put16(out, WireNonfiniteQuat); return; }
@@ -782,7 +789,7 @@ inline bool readPosePacket(Reader &r, PosePacket &p) {
             return false;
     if (!r.u8(p.monkeMask) || !r.u16(p.monkeFlingSerial)) return false;
     const auto vector = [&](Vec3 &v) { return r.number(v.x) && r.number(v.y) && r.number(v.z); };
-    if ((p.monkeMask & MonkeHold) && !vector(p.monkeVelocity)) return false;
+    if ((p.monkeMask & MonkeHold) && !(vector(p.monkeVelocity) && vector(p.monkeBody))) return false;
     if ((p.monkeMask & MonkeFling) && !vector(p.monkeFling)) return false;
     return true;
 }
@@ -829,7 +836,10 @@ inline void writePosePacket(std::vector<uint8_t> &out, const PosePacket &p) {
         }
     put8(out, p.monkeMask);
     put16(out, p.monkeFlingSerial);
-    if (p.monkeMask & MonkeHold) { putFloat(out, p.monkeVelocity.x); putFloat(out, p.monkeVelocity.y); putFloat(out, p.monkeVelocity.z); }
+    if (p.monkeMask & MonkeHold) {
+        putFloat(out, p.monkeVelocity.x); putFloat(out, p.monkeVelocity.y); putFloat(out, p.monkeVelocity.z);
+        putFloat(out, p.monkeBody.x); putFloat(out, p.monkeBody.y); putFloat(out, p.monkeBody.z);
+    }
     if (p.monkeMask & MonkeFling) { putFloat(out, p.monkeFling.x); putFloat(out, p.monkeFling.y); putFloat(out, p.monkeFling.z); }
 }
 inline const char Base64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

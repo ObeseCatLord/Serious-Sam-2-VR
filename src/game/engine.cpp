@@ -3033,7 +3033,10 @@ static void update(void *p) {
         // at your sides reach the floor: raising the origin lowers the view, the
         // hands and everything sent to the server alike. A change is a new
         // tracking generation, like a snap turn.
-        const float lower = s.initialized && rider.handheld() && monkeAllowedHere() ? settings.monkeRigLower : 0.f;
+        // Not lease-gated: a hitch or renegotiation must not pop the view up and down.
+        const bool permitted = settings.monke && singlePlayer &&
+            (singlePlayer() || multiplayer::server() || (multiplayer::remoteClient() && multiplayer::monkePermitted()));
+        const float lower = s.initialized && rider.handheld() && permitted ? settings.monkeRigLower : 0.f;
         if (lower != s.monkeLower && std::isfinite(lower)) {
             s.origin.p.y += lower - s.monkeLower;
             s.monkeLower = lower;
@@ -5751,7 +5754,7 @@ static MonkeLocal monkeLocal; // Game thread only.
 // MonkeMask): the velocity it holds while planted, and its newest fling.
 struct MonkeWire {
     bool hold = false;
-    Vec3 velocity{}, fling{};
+    Vec3 velocity{}, fling{}, body{};
     uint16_t flingSerial = 0;
     uint64_t flingMs = 0;
 };
@@ -5762,6 +5765,7 @@ static void fillMonkePose(network::PosePacket &packet) {
     if (w.hold && network::monkeSpeedValid(w.velocity)) {
         packet.monkeMask |= network::MonkeHold;
         packet.monkeVelocity = w.velocity;
+        packet.monkeBody = w.body;
     }
     if (w.flingSerial && GetTickCount64() - w.flingMs <= network::MonkeFlingCarryMs && network::monkeSpeedValid(w.fling)) {
         packet.monkeMask |= network::MonkeFling;
@@ -5881,7 +5885,7 @@ static void monkeLocalStep(void *p) {
         originalRayInit(); // Retire the last query's native state.
     });
     monkeActive.store(true, std::memory_order_relaxed);
-    Vec3 applied{};
+    Vec3 applied{}, planted{};
     bool set = false;
     if (out.anyTouching && !out.teleported && dt > 0) {
         const float step = float(std::clamp(dt, 1 / 120.0, .1));
@@ -5896,6 +5900,7 @@ static void monkeLocalStep(void *p) {
             monkeWorldGravity(world, &g);
             if (finite(Pose{{}, g}) && dot(g, g) < 1e4f) gravity = g;
         }
+        planted = applied; // Sent without gravity: the server adds its own tick's.
         applied = applied - gravity * step;
         const float speed = std::sqrt(dot(applied, applied));
         if (speed > MonkeMaxPushSpeed) applied = applied * (MonkeMaxPushSpeed / speed);
@@ -5909,7 +5914,9 @@ static void monkeLocalStep(void *p) {
     // A co-op client predicts its own body this way and sends the same move to
     // the server, which sets it on the authority body (monkeServerStep).
     monkeWire.hold = set && !out.fling;
-    monkeWire.velocity = monkeWire.hold ? applied : Vec3{};
+    monkeWire.velocity = monkeWire.hold ? planted : Vec3{};
+    // Where this tick's move takes the predicted body: the server steers there.
+    monkeWire.body = monkeWire.hold ? body.p + out.move : Vec3{};
     if (set && out.fling) {
         monkeWire.fling = applied;
         monkeWire.flingSerial = uint16_t(monkeWire.flingSerial + 1);
@@ -5934,6 +5941,7 @@ struct MonkeRemote {
     uint32_t avatar = 0, incarnation = 0;
     uint16_t flingSerial = 0;
     unsigned holds = 0, flings = 0;
+    int64_t lastSim = 0;
     uint64_t reportedMs = 0;
     Vec3 last{};
 };
@@ -5982,11 +5990,33 @@ static void monkeServerStep(void *p) {
         set = true;
         ++r->flings;
     } else if ((pose.monkeMask & network::MonkeHold) && age <= network::MonkeHoldAgeMs) {
-        velocity = capped(pose.monkeVelocity, MonkeMaxPushSpeed + 1);
+        // Steer to where the client's predicted body is, over one of this
+        // server's own steps (a dedicated server under emulation steps a
+        // remote player only every 45-130 ms; replaying the client's 60 Hz
+        // rate over that overshot by 13 cm, V1214), plus that step's gravity
+        // so a planted body hangs. Capped like the client's own push.
+        int64_t sim = 0;
+        if (nativeSimNow) nativeSimNow(&sim);
+        const double step = r->lastSim && sim > r->lastSim ? double(sim - r->lastSim) / 4294967296.0 : 1 / 60.0;
+        const float seconds = float(std::clamp(step, 1 / 120.0, .1));
+        Pose body{};
+        if (nativeBodyPlacement) nativeBodyPlacement(p, &body);
+        const Vec3 toward = pose.monkeBody - body.p;
+        velocity = finite(body) && dot(toward, toward) < 4 ? toward * (1 / seconds) : pose.monkeVelocity;
+        velocity = capped(velocity, MonkeMaxPushSpeed);
+        Vec3 gravity{0, -30, 0};
+        void *world = currentWorld ? currentWorld() : nullptr;
+        if (world && monkeWorldGravity) {
+            Vec3 g{};
+            monkeWorldGravity(world, &g);
+            if (finite(Pose{{}, g}) && dot(g, g) < 1e4f) gravity = g;
+        }
+        velocity = velocity - gravity * seconds;
         set = true;
         ++r->holds;
     }
     r->flingSerial = pose.monkeFlingSerial;
+    if (nativeSimNow) nativeSimNow(&r->lastSim);
     if (!set || !finite(Pose{{}, velocity})) return;
     monkeSetVelocity(mechanism, velocity);
     r->last = velocity;

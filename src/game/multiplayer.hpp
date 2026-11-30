@@ -12,6 +12,9 @@ bool negotiatedLocal();
 // Client: the server allows Monke arm locomotion ([Monke] AllowOnServer, on
 // every Ack) and the VR lease is live.
 bool monkeAllowed();
+// Client: the newest server permission alone (no lease check), for state that
+// must not flicker with the lease, such as the lowered rig.
+bool monkePermitted();
 // Server: whether its Acks allow Monke.
 void setMonkeAllowedOnServer(bool allowed);
 // A 5 s log summary of VR session traffic (client or server; otherwise nothing).
