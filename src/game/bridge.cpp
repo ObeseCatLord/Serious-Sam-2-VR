@@ -3745,6 +3745,24 @@ static void presentBody(IDirect3DDevice9 *d) {
     if (indexHands && nativeMenu)
         for (auto &b : navigation.buttons) b &= ~uint32_t(Menu);
     MenuAction action = menuNavigation.sample(navigation, menuVisible, valid, menus::pointerAvailable());
+    {
+        // Diagnostics: native menu commands and the pointer are applied in the
+        // game's own menu input poll (menus). A native menu up while that poll does
+        // not run takes no controller input at all; say so, with window focus.
+        static unsigned stalls = 0;
+        static uint64_t stalledSince = 0;
+        const uint64_t polled = menus::lastPollMs();
+        const bool stalled = nativeMenu && valid && !menus::movieOnTop() && (!polled || now - polled > 1000);
+        if (!stalled) stalledSince = 0;
+        else if (!stalledSince) {
+            stalledSince = now;
+            if (stalls < 16) {
+                ++stalls;
+                log("Menu input poll not running for %llu ms with a native menu up (foreground=%d)",
+                    static_cast<unsigned long long>(polled ? now - polled : 0), int(foregroundGame()));
+            }
+        }
+    }
     // The weapon wheel's menu bubble opens the pause menu exactly as Menu does.
     if (wheelMenuRequested(now) && action == MenuAction::None && valid && !menuVisible)
         action = MenuAction::Back;

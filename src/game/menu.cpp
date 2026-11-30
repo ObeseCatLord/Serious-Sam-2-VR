@@ -24,6 +24,7 @@ static uintptr_t capturedMenu = 0;
 static uint32_t generation = 0;
 static bool generationExhausted = false;
 static std::atomic<DWORD> pollThread{0};
+static std::atomic<uint64_t> lastPoll{0};
 static TriggerGate trigger;
 static bool down = false;
 static unsigned selectedHand = 2;
@@ -70,16 +71,17 @@ static void logCommand(int command, bool ready) {
     }
 }
 static void logPointer(bool same, bool source, bool ready, bool held, uintptr_t menu, uint32_t pointerGeneration,
-                       uint32_t publishedGeneration, uint64_t pointerSequence, uint64_t menuSequence) {
+                       uint32_t publishedGeneration, uint64_t pointerSequence, uint64_t menuSequence, uint32_t rejected) {
     static unsigned count = 0, previous = ~0u;
     const unsigned state = unsigned(same) | unsigned(source) << 1 | unsigned(ready) << 2 | unsigned(held) << 3;
     if (state == previous || count >= 64) return;
     previous = state;
     ++count;
     log("Menu pointer sameMenu=%d source=%d nativeReady=%d cursor=%u held=%d menu=%08x captured=%08x "
-        "generation=%u pointerGeneration=%u published=%u pointerFrame=%llu menuFrame=%llu", same, source, ready,
+        "generation=%u pointerGeneration=%u published=%u pointerFrame=%llu menuFrame=%llu rejected=%x", same, source, ready,
         read32(base + 0x3fe214), held, unsigned(menu), unsigned(capturedMenu), generation, pointerGeneration,
-        publishedGeneration, static_cast<unsigned long long>(pointerSequence), static_cast<unsigned long long>(menuSequence));
+        publishedGeneration, static_cast<unsigned long long>(pointerSequence), static_cast<unsigned long long>(menuSequence),
+        rejected);
 }
 // A withdrawn pointer (generation 0) or one for the current menu identity.
 static bool sameMenuGeneration(const MenuPointer &pointer) {
@@ -90,6 +92,7 @@ static void __cdecl poll() {
     if (!hooksReady.load(std::memory_order_acquire) || !channel.shared)
         return;
     pollThread = GetCurrentThreadId();
+    lastPoll.store(GetTickCount64(), std::memory_order_relaxed);
     applyEyeCanvas(); // Frame-start main-thread point, like the native window-resize event.
     // Sam2Game input mode (RVA 3FDFE8): 1 keyboard, 2 gamepad. It only selects
     // menu/loading prompts (A/B/X/Y icons and "press A" text), so a live VR
@@ -137,6 +140,8 @@ static void __cdecl poll() {
         imageHeight = channel.shared->menu.height;
         sourceEligible = menuPointerEligible(pointer, input, menuSequence, publishedGeneration, GetTickCount64());
     }
+    const uint32_t rejected = sourceEligible ? 0u :
+        menuPointerRejection(pointer, input, menuSequence, publishedGeneration, GetTickCount64());
     uintptr_t menu = current();
     AcquireSRWLockShared(&stateLock);
     bool sameMenu = menu && menu == capturedMenu && pointer.interactionGeneration == generation;
@@ -193,7 +198,7 @@ static void __cdecl poll() {
         return;
     bool held = trigger.update(pointer.trigger, allowed);
     if (menu) logPointer(sameMenu, sourceEligible, nativeReady, held, menu, pointer.interactionGeneration,
-                         publishedGeneration, pointer.menuSequence, menuSequence);
+                         publishedGeneration, pointer.menuSequence, menuSequence, rejected);
     if (down && !held) {
         // Native release clears its global mouse-held state and routes through
         // the current menu. Never retain a down state after focus/target loss.
@@ -264,6 +269,7 @@ bool pointerAvailable() {
     ReleaseSRWLockShared(&stateLock);
     return same && sourceEligible && nativePointerReady();
 }
+uint64_t lastPollMs() { return lastPoll.load(std::memory_order_relaxed); }
 bool movieOnTop() {
     if (!base) return false;
     const uintptr_t game = readable(base + 0x403350, 4) ? read32(base + 0x403350) : 0;
