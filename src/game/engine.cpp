@@ -1787,10 +1787,13 @@ static void __fastcall serverInitializeHud(void *, void *) {
     static bool logged = false;
     if (!logged) { logged = true; log("Dedicated server: player HUD initialization skipped"); }
 }
-// Co-op diagnostics: damage that props and destructible static models (crates)
-// take, on the server and on clients, with who dealt it and whether it broke
-// them. A crate a VR player shoots should show here on the server with that
-// player's handle and, after enough hits, destroyed=1.
+// Co-op diagnostics: damage that props, destructible static models (crates) and
+// puppets (enemies, players) take, on the server and on clients, with who dealt
+// it, how much (health before/after for puppets), whether it broke/killed them,
+// and the damager's last shot: its origin and direction, whether it was placed
+// from the VR hand (aim=hand) or left from the native view (aim=native), its
+// weapon and age. Single player with SS2VR_LAB_DAMAGE_LOG=1 too, to compare.
+// Every 5 s a summary per role: hits and damage by VR players and by others.
 using DamageReceiver = void(__thiscall *)(void *, uint32_t);
 using LastDamage = int32_t(__thiscall *)(void *);
 using LastDamager = uint32_t *(__thiscall *)(void *, uint32_t *); // sret Handle
@@ -1801,34 +1804,99 @@ struct DamageProbe {
     LastDamage amount = nullptr;
     LastDamager damager = nullptr;
     EntityTest destroyed = nullptr;
+    LastDamage health = nullptr; // Puppets only.
 };
-static DamageProbe propDamage{"prop"}, staticModelDamage{"static model"};
+static DamageProbe propDamage{"prop"}, staticModelDamage{"static model"}, puppetDamage{"puppet"};
+// The last actual shot (not a laser query) per shooter, simulation thread only.
+struct ShotNote {
+    uint32_t owner = 0;
+    int weapon = -1;
+    Pose origin{};
+    bool handAimed = false, authoritative = false;
+    uint64_t tickMs = 0;
+};
+static std::array<ShotNote, 32> shotNotes{};
+static void noteShot(void *weapon, const Pose &origin, bool handAimed, bool authoritative) {
+    if (!weapon || !finite(origin)) return;
+    const uint32_t owner = primaryField(weapon, 0x28);
+    if (!owner) return;
+    ShotNote *slot = nullptr;
+    for (auto &n : shotNotes)
+        if (n.owner == owner) { slot = &n; break; }
+    if (!slot) {
+        slot = &shotNotes[0];
+        for (auto &n : shotNotes)
+            if (n.tickMs < slot->tickMs) slot = &n;
+    }
+    *slot = {owner, int(primaryField(weapon, 0xb4)), origin, handAimed, authoritative, GetTickCount64()};
+}
+static const ShotNote *shotNoteOf(uint32_t owner) {
+    for (const auto &n : shotNotes)
+        if (owner && n.owner == owner) return &n;
+    return nullptr;
+}
 static void observeDamage(DamageProbe &probe, void *self, uint32_t damage) {
-    // Lab (SS2VR_LAB_DAMAGE_LOG=1): also in single player, to compare.
     static const bool everywhere = [] {
         wchar_t v[2]{};
         return GetEnvironmentVariableW(L"SS2VR_LAB_DAMAGE_LOG", v, 2) == 1 && v[0] == L'1';
     }();
     const uint32_t handle = pointerHandle && self ? pointerHandle(self) : 0; // Before the original can destroy it.
+    const bool enabled = singlePlayer && (!singlePlayer() || everywhere) && probe.amount && probe.damager &&
+                         probe.destroyed && handle && resolve;
+    const int32_t before = enabled && probe.health ? probe.health(self) : 0;
     probe.original(self, damage);
-    if (!singlePlayer || (singlePlayer() && !everywhere) || !probe.amount || !probe.damager || !probe.destroyed ||
-        !handle || !resolve || resolve(handle) != self)
+    if (!enabled || resolve(handle) != self)
         return;
-    static std::atomic<unsigned> seen{0};
-    const unsigned n = ++seen;
-    if (n > 300 && n % 200) return;
     uint32_t by = 0;
     probe.damager(self, &by);
-    void *byEntity = by && resolve ? resolve(by) : nullptr;
-    log("Co-op damage %s entity=%08x amount=%d damager=%08x vrDamager=%d destroyed=%d role=%s (#%u)", probe.kind,
-        unsigned(handle), int(probe.amount(self)), unsigned(by),
-        int(by && multiplayer::knownVrAvatar(by)) | int(byEntity && pointerHandle ? multiplayer::knownVrAvatar(
-            primaryField(byEntity, 0x28)) : 0) << 1,
-        probe.destroyed(self), singlePlayer() ? "single" : multiplayer::server() ? "server" : "client", n);
+    void *byEntity = by ? resolve(by) : nullptr;
+    // The damager is the shooter's puppet, or a projectile/weapon owned by it (+0x28).
+    const uint32_t shooter = byEntity && !shotNoteOf(by) ? primaryField(byEntity, 0x28) : by;
+    const bool vr = (by && multiplayer::knownVrAvatar(by)) || (shooter && multiplayer::knownVrAvatar(shooter));
+    const int32_t amount = probe.amount(self), after = probe.health ? probe.health(self) : 0;
+    const int destroyed = probe.destroyed(self);
+    const char *role = singlePlayer() ? "single" : multiplayer::server() ? "server" : "client";
+    // 5 s summary: hits and damage by VR players and by everyone else.
+    static uint64_t summaryAt = 0;
+    static unsigned hits[2]{}, kills[2]{};
+    static long long total[2]{};
+    const unsigned who = vr ? 1u : 0u;
+    ++hits[who];
+    total[who] += probe.health ? (before - after) : amount;
+    kills[who] += unsigned(destroyed != 0);
+    const uint64_t now = GetTickCount64();
+    if (!summaryAt) summaryAt = now + 5000;
+    if (now >= summaryAt) {
+        summaryAt = now + 5000;
+        log("Co-op damage summary role=%s vr: hits=%u damage=%lld broken/killed=%u; others: hits=%u damage=%lld "
+            "broken/killed=%u", role, hits[1], total[1], kills[1], hits[0], total[0], kills[0]);
+        hits[0] = hits[1] = kills[0] = kills[1] = 0;
+        total[0] = total[1] = 0;
+    }
+    static std::atomic<unsigned> seen{0};
+    const unsigned n = ++seen;
+    if (n > 1500 && n % 100) return;
+    const ShotNote *shotNote = shotNoteOf(shooter);
+    if (!shotNote) shotNote = shotNoteOf(by);
+    char shotText[200] = "shot=none";
+    if (shotNote) {
+        const Vec3 d = rotate(normalize(shotNote->origin.q), {0, 0, -1});
+        std::snprintf(shotText, sizeof shotText, "shot weapon=%d aim=%s%s from=%.2f,%.2f,%.2f dir=%.2f,%.2f,%.2f age=%llums",
+                      shotNote->weapon, shotNote->handAimed ? "hand" : "native",
+                      shotNote->authoritative ? "(authority)" : "", double(shotNote->origin.p.x),
+                      double(shotNote->origin.p.y), double(shotNote->origin.p.z), double(d.x), double(d.y), double(d.z),
+                      (unsigned long long)(now - shotNote->tickMs));
+    }
+    log("Co-op damage %s entity=%08x amount=%d health=%d->%d damager=%08x shooter=%08x vrDamager=%d destroyed=%d "
+        "role=%s %s (#%u)", probe.kind, unsigned(handle), int(amount), int(before), int(after), unsigned(by),
+        unsigned(shooter), int(vr), destroyed, role, shotText, n);
 }
 static void __fastcall propReceiveDamage(void *self, void *, uint32_t damage) { observeDamage(propDamage, self, damage); }
 static void __fastcall staticModelReceiveDamage(void *self, void *, uint32_t damage) {
     observeDamage(staticModelDamage, self, damage);
+}
+static void __fastcall puppetReceiveDamage(void *self, void *, uint32_t damage) {
+    observeDamage(puppetDamage, self, damage);
 }
 // CSteamOnlineInterface::ChallengeAuthenticate(client, CSteamID&, ticket, size):
 // a game server hands the ticket to SendUserConnectAndAuthenticate; the
@@ -7031,12 +7099,14 @@ static Pose *shooting(void *w, Pose *out, PoseGet original, const Snapshot *snap
     AttachmentObservation attachmentReceipt;
     AttachmentObservation *previousAttachment=nullptr;
     bool attachmentPublished=false;
+    bool retargeted = false, authoritativeShot = false; // For the damage diagnostics (noteShot).
     // Context acquisition and native retarget getters share this extent. A
     // foreign unwind must not strand TLS; reentry during adaptation stays native.
     withNativeFinally([&] {
         const auto s = nested ? Snapshot{} : (snapshot ? *snapshot : copySnapshot());
         const auto context = nested ? MuzzleContext{} : muzzleContext(w, s, snapshot != nullptr);
         if (context.authoritative) ++authorityShots;
+        authoritativeShot = context.authoritative;
         if(nested && activeAttachmentObservation)activeAttachmentObservation->nested=true;
         const bool observeAttachment=snapshot && context.accepted && !nested && context.hand==1 &&
             labSniperConfigured && labPreparation->sniperZoom && labOnlineIsolationInstalled() &&
@@ -7108,6 +7178,7 @@ static Pose *shooting(void *w, Pose *out, PoseGet original, const Snapshot *snap
                     if (finite(target)) {
                         *out = target;
                         ++authorityHandAimed;
+                        retargeted = true;
                     }
                     return;
                 }
@@ -7248,6 +7319,7 @@ static Pose *shooting(void *w, Pose *out, PoseGet original, const Snapshot *snap
                 if (calibrated)
                     *calibrated = calibrationAdmitted;
                 *out = target;
+                retargeted = true;
                 diagnosticRejection=0;
             }, calibrated);
         if(snapshot)
@@ -7264,6 +7336,7 @@ static Pose *shooting(void *w, Pose *out, PoseGet original, const Snapshot *snap
             nativeInputFailed();
         }
     });
+    if (!nested && !snapshot && out) noteShot(w, *out, retargeted, authoritativeShot);
     return out;
 }
 static Pose *__fastcall shot(void *w, void *, Pose *out) {
@@ -14156,6 +14229,14 @@ bool attach(bool headless) {
               "?GetLastDamager@CStaticModelEntity@SeriousEngine@@QAE?AV?$Handle@VCBaseEntity@SeriousEngine@@@2@XZ",
               "?IsDestroyed@CStaticModelEntity@SeriousEngine@@UAEHXZ",
               reinterpret_cast<void *>(staticModelReceiveDamage));
+        // Enemies (and players): health before/after shows the damage applied,
+        // after the native co-op strength scaling (GetReceiveDamageMultiplier).
+        puppetDamage.health = loadProc<LastDamage>(g, "?GetHealth@CPuppetEntity@SeriousEngine@@UAEJXZ");
+        if (puppetDamage.health)
+            probe(puppetDamage, "?OnReceiveDamage@CPuppetEntity@SeriousEngine@@UAEXV?$Handle@VCDamage@SeriousEngine@@@2@@Z",
+                  "?GetLastDamage@CPuppetEntity@SeriousEngine@@QAEJXZ",
+                  "?GetLastDamager@CPuppetEntity@SeriousEngine@@QAE?AV?$Handle@VCBaseEntity@SeriousEngine@@@2@XZ",
+                  "?IsDestroyed@CPuppetEntity@SeriousEngine@@UAEHXZ", reinterpret_cast<void *>(puppetReceiveDamage));
     }
     if (!headless) {
         H(c, "?sysIsAppForeground@SeriousEngine@@YAHXZ", appForeground, originalAppForeground);
