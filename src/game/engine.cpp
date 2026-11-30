@@ -28,6 +28,7 @@
 #include "common/wear_calibration.hpp"
 #include "steering_wheel_mesh.hpp"
 #include "common/swimming_input.hpp"
+#include "common/water_reflection.hpp"
 #include "common/native_zoom.hpp"
 #include "common/native_primary_projection.hpp"
 #include "common/native_primary_dispatch.hpp"
@@ -729,6 +730,7 @@ static void pollSettingsFile() {
     settings.shadowRefreshFrames = fresh.shadowRefreshFrames;
     settings.waterMirror = fresh.waterMirror;
     settings.waterMirrorScale = fresh.waterMirrorScale;
+    settings.lensFlares = fresh.lensFlares;
     settings.desktopWorld = fresh.desktopWorld;
     settings.scopeAlwaysLive = fresh.scopeAlwaysLive;
     settings.scopeIdleMagnification = fresh.scopeIdleMagnification;
@@ -11309,7 +11311,36 @@ static void frame() {
 }
 } // namespace low_spec
 bool lowSpecActive() noexcept { return settings.lowSpec; }
+// [Render] LensFlares: in VR the game's lens flare parts other than the glow at
+// the light itself (rings, discs, the rainbow halo) are placed by the screen's
+// centre and slide over the ground and water with the head; players took them
+// for a head-following water reflection. efx_iLensFlareQuality (Engine) is
+// lowered while VR input is live (water::lensFlareQuality); the player's value
+// is put back on the desktop and before the game saves its cvars.
+namespace lens_flares {
+static low_spec::Override<int32_t> quality;
+static void restore() { quality.restore(); }
+static void frame() {
+    static bool resolved = false;
+    if (!resolved) {
+        resolved = true;
+        low_spec::resolve(quality, L"Engine.dll", "?efx_iLensFlareQuality@SeriousEngine@@3JA");
+        log("Lens flare cvar=%d", quality.cvar != nullptr);
+    }
+    if (!quality.cvar || !vrInputLive() || settings.lensFlares >= 2) { restore(); return; }
+    const int32_t own = quality.active && *quality.cvar == quality.written ? quality.configured : *quality.cvar;
+    const int32_t want = ss2vr::water::lensFlareQuality(own, settings.lensFlares);
+    if (!quality.active && want == own) return;
+    quality.apply(want);
+    static int noted = -1;
+    if (noted != settings.lensFlares) {
+        noted = settings.lensFlares;
+        log("Lens flares in VR (LensFlares=%d): efx_iLensFlareQuality %d -> %d", settings.lensFlares, int(own), int(want));
+    }
+}
+} // namespace lens_flares
 void restoreDrawDistance() noexcept {
+    lens_flares::restore();
     low_spec::restore();
     draw_distance::lod.restore();
     draw_distance::clutter.restore();
@@ -11318,7 +11349,8 @@ static int __cdecl appForeground() {
     pollSettingsFile(); // Menus too: the options panel opens over the game's menus.
     draw_distance::frame();
     low_spec::frame();
-    applyEyeCanvas();   // In play too: the canvas changes between the front end (16:9) and a level (eye size).
+    lens_flares::frame();
+    applyEyeCanvas();  // In play too: the canvas changes between the front end (16:9) and a level (eye size).
     maintainSpatialAudio();
     voiceFrame();
     // Desktop play (no headset driving the game): VR options from under the game's menus.

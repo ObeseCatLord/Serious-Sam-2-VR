@@ -46,6 +46,19 @@ inline unsigned char neutralImageLevel(unsigned char sky, float gain) noexcept {
     const float v = float(sky) * gain + .5f;
     return static_cast<unsigned char>(!(v > 0) ? 0 : v > 255 ? 255 : v);
 }
+// The game's lens flares ([Render] LensFlares). A flare's parts lie along the
+// line from the screen's centre to the light's place on it (CFlareRenderable,
+// Engine RVA 158E33..158ECF: place = centre + t (light - centre), t per part).
+// Only the parts at the light itself (t = 1) stay with the world; the others
+// (rings, discs, the rainbow halo) slide over the ground and water as the head
+// turns and read as a reflection that follows the head. The game draws only
+// the t = 1 parts when efx_iLensFlareQuality is 1 and none at 0 (it clamps the
+// cvar to 0..3). `setting`: 0 no flares in VR, 1 only the glow at the light,
+// 2 the game's own. Never more than the player's own quality.
+inline int lensFlareQuality(int configured, int setting) noexcept {
+    const int own = configured < 0 ? 0 : configured > 3 ? 3 : configured;
+    return setting <= 0 ? 0 : setting == 1 ? (own < 1 ? own : 1) : own;
+}
 // The eye's offset from the centre camera in world space: `view` is the centre
 // camera's world -> view matrix (row-major 3x4), `change` the eye's EyeChange
 // (centre view -> eye view).
