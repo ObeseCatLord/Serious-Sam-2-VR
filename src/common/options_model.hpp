@@ -27,7 +27,7 @@ struct OptionsRow {
 
 enum OptionsItem : unsigned {
     // Movement
-    OptMoveDirection, OptTurning, OptTurnSpeed, OptSnapAngle, OptSwimming, OptGripTurn, OptQuickGrenade, OptScopeEye,
+    OptMoveDirection, OptTurning, OptTurnSpeed, OptSnapAngle, OptSwimming, OptMonke, OptGripTurn, OptQuickGrenade, OptScopeEye,
     // Graphics
     OptScale, OptFoveation, OptInset, OptPeriphery, OptWaterMirror, OptMirrorScale, OptScopeLive, OptScopeZoom,
     OptDesktopWorld, OptInstancing,
@@ -47,7 +47,7 @@ inline constexpr const wchar_t *OptionsPages[OptionsPageCount] = {L"Movement", L
 struct OptionKey { const wchar_t *section, *key; };
 inline constexpr OptionKey OptionKeys[OptCount] = {
     {L"Comfort", L"MoveDirection"}, {L"Comfort", L"SnapTurn"}, {L"Comfort", L"SmoothTurnDegreesPerSecond"},
-    {L"Comfort", L"SnapTurnDegrees"}, {L"Swimming", L"Immersive"}, {L"Vehicles", L"GripTurnRateDegrees"},
+    {L"Comfort", L"SnapTurnDegrees"}, {L"Swimming", L"Immersive"}, {L"Monke", L"Enabled"}, {L"Vehicles", L"GripTurnRateDegrees"},
     {L"Grenades", L"QuickThrow"}, {L"Scope", L"ZoomByEye"},
     {L"Render", L"Scale"}, {L"Render", L"Foveation"}, {L"Render", L"FoveationInset"}, {L"Render", L"FoveationPeriphery"},
     {L"Render", L"WaterMirror"}, {L"Render", L"WaterMirrorScale"}, {L"Scope", L"AlwaysLive"}, {L"Scope", L"IdleMagnification"},
@@ -96,6 +96,9 @@ inline OptionsRow vrOptionRow(unsigned item, const VrSettings &settings, const V
     case OptSwimming:
         return {L"Arm-stroke swimming", onOff(settings.immersiveSwimming),
                 L"Swim by pulling both arms through the water like a breaststroke (the stick still swims too)."};
+    case OptMonke:
+        return {L"Monke arm movement", onOff(settings.monke),
+                L"Move like a gorilla: a hand on the floor or a wall stays put and pushing it moves you; let go while moving to fling yourself. The stick still walks, slower. In co-op the server must allow it."};
     case OptQuickGrenade:
         return {L"Quick grenades", onOff(settings.quickGrenade),
                 L"Clicking the right stick throws a grenade straight from the right hand where it points, instead of taking one in hand to throw."};
@@ -266,6 +269,7 @@ inline bool changeOption(unsigned item, int direction, VrSettings &settings, con
     }
     case OptSnapAngle: number(settings.snapTurnDegrees, 15, 15, 90); break;
     case OptSwimming: toggle(settings.immersiveSwimming); break;
+    case OptMonke: toggle(settings.monke); break;
     case OptGripTurn: number(settings.gripTurnRateDegrees, 30, 0, 360); break;
     case OptScale: number(settings.renderScale, .1f, .5f, 2.f); break; // Applies at once: the eye size is republished every loop.
     case OptFoveation: cycle(f.mode, 3); break;

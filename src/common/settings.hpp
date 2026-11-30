@@ -2,6 +2,7 @@
 #include "ui.hpp"
 #include "steering_wheel.hpp"
 #include "foveation.hpp"
+#include "monke.hpp"
 namespace ss2vr {
 struct VrSettings {
     ComfortConfig comfort;
@@ -69,6 +70,14 @@ struct VrSettings {
     bool scopeZoomByEye = true;
     float scopeIdleMagnification = 4;
     bool immersiveSwimming = false;
+    // [Monke] Gorilla Tag style arm locomotion (monke.hpp): push the world with
+    // your hands. Off by default. A server allows it for its clients with
+    // AllowOnServer (sent to each client at join).
+    bool monke = false;
+    bool monkeAllowOnServer = true;
+    float monkeStickSpeed = .2f; // Stick walking speed while Monke is on (1: normal).
+    float monkeRigLower = 1.15f; // The rig is shown this much lower on foot (hands at your sides reach the floor).
+    monke::Config monkeConfig;
     bool immersiveVehicleGrips = true;
     bool instantRides = true; // [Rides] InstantTransitions: mount and dismount without the animation.
     bool creatureHandAim = true; // [Rides] HandAimCreatures: dinosaurs aim where the right hand points.

@@ -137,6 +137,19 @@ inline VrSettings loadSettings(const std::wstring &filename) {
     settings.roomscale = number(L"Roomscale", L"Enabled", 0, 0, 1) >= .5f;
     settings.physicalMelee = number(L"Melee", L"Enabled", 0, 0, 1) >= .5f;
     settings.immersiveSwimming = number(L"Swimming", L"Immersive", 0, 0, 1) >= .5f;
+    {
+        settings.monke = number(L"Monke", L"Enabled", 0, 0, 1) >= .5f;
+        settings.monkeAllowOnServer = number(L"Monke", L"AllowOnServer", 1, 0, 1) >= .5f;
+        settings.monkeStickSpeed = number(L"Monke", L"StickSpeed", .2f, 0, 1);
+        settings.monkeRigLower = number(L"Monke", L"RigLower", 1.15f, 0, 1.6f);
+        auto &m = settings.monkeConfig;
+        m.maxArmLength = number(L"Monke", L"MaxArmLength", 1.75f, .5f, 2.5f);
+        m.unStickDistance = number(L"Monke", L"UnstickDistance", 1, .2f, 3);
+        m.velocityLimit = number(L"Monke", L"VelocityLimit", .05f, 0, 2);
+        m.maxJumpSpeed = number(L"Monke", L"MaxJumpSpeed", 7, 0, 12);
+        m.jumpMultiplier = number(L"Monke", L"JumpMultiplier", 1.25f, 0, 3);
+        m.handRadius = number(L"Monke", L"HandRadius", .05f, .02f, .15f);
+    }
     settings.immersiveVehicleGrips = number(L"Vehicles", L"ImmersiveGrips", 1, 0, 1) >= .5f;
     settings.gripTurnRateDegrees = number(L"Vehicles", L"GripTurnRateDegrees", 120, 0, 360);
     {

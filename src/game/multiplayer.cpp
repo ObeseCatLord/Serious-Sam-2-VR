@@ -812,6 +812,7 @@ bool negotiatedLocal() {
     });
     return result;
 }
+bool monkeAllowed() { return false; }
 void setVoiceSink(VoiceSink sink) { voiceSink = sink; }
 void setPoseStreamHz(unsigned hz) {
     poseStreamHz = hz; // Clamped and fitted to the upload limit by inputStreamHz.

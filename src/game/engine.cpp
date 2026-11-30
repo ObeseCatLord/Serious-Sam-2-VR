@@ -535,6 +535,9 @@ struct Snapshot {
     Pose origin;
     uint64_t rigRevision = 0;
     float turn = 0;
+    // Monke's lowered rig ([Monke] RigLower): metres the origin is raised by (the
+    // whole tracked rig, view and hands, shown that much lower), 0 otherwise.
+    float monkeLower = 0;
     bool initialized = false, fire[2]{}, use = false, jump = false, sprint = false, grenade = false;
     bool selecting[2]{}, zoom[2]{};
     uint32_t generation = 0, networkGeneration = 0;
@@ -2801,6 +2804,7 @@ static bool worldViewEligible(void *p, const Snapshot &s, const Input &input, co
 }
 static uint64_t lastUpdateTick = 0; // Main thread: the simulation's last snapshot update.
 static bool scopeEyeAligned(unsigned hand, uint32_t weapon, uint64_t now); // Scope by eye (below).
+static bool monkeAllowedHere();
 static void update(void *p) {
     validateLabOnlineIsolation(false);
     if (rigMutationActive || !hooksReady.load(std::memory_order_acquire) || !channel.shared || !local(p))
@@ -2949,7 +2953,7 @@ static void update(void *p) {
     if (!enabled && !s.initialized && backdrop::active() && riderValid && fresh(input) && trackingEligible(p, true) &&
         nativeRiderCurrent(p, rider) && validTrackingEpoch(s.generation)) {
         recoverRigForNewOrigin(s);
-        s.origin = {yaw(horizontalHeading(input.head.q)), input.head.p};
+        s.origin = {yaw(horizontalHeading(input.head.q)), input.head.p}; s.monkeLower = 0;
         s.initialized = true;
         wearCalibration.captureOrigin(input.head, input.tickMs);
         log("Backdrop player tracking origin taken");
@@ -2961,7 +2965,7 @@ static void update(void *p) {
         s.interruption.permits(input, GetTickCount64(), inputProducer) && nativeRiderCurrent(p, rider) &&
         validTrackingEpoch(s.generation)) {
         recoverRigForNewOrigin(s);
-        s.origin = {yaw(horizontalHeading(input.head.q)), input.head.p};
+        s.origin = {yaw(horizontalHeading(input.head.q)), input.head.p}; s.monkeLower = 0;
         s.initialized = true;
         wearCalibration.captureOrigin(input.head, input.tickMs);
         log("Tracking origin taken for the view without controls");
@@ -2992,7 +2996,7 @@ static void update(void *p) {
         damageFeedback.fetch_add(1, std::memory_order_relaxed);
     if (enabled && !s.initialized) {
         recoverRigForNewOrigin(s);
-        s.origin = {yaw(horizontalHeading(input.head.q)), input.head.p};
+        s.origin = {yaw(horizontalHeading(input.head.q)), input.head.p}; s.monkeLower = 0;
         s.initialized = true;
         wearCalibration.captureOrigin(input.head, input.tickMs);
     }
@@ -3001,12 +3005,13 @@ static void update(void *p) {
     // An origin captured from a motionless (unworn) headset is replaced once the
     // headset has been put on; a manual recentre always wins.
     const bool wornRecenter = enabled && !recenter && s.initialized && input.headValid &&
-        wearCalibration.sample(input.head, input.tickMs, s.origin.p);
+        wearCalibration.sample(input.head, input.tickMs, s.origin.p - Vec3{0, s.monkeLower, 0});
     if (recenter) wearCalibration.reset();
     if (wornRecenter) log("Tracking origin recentred after the headset was put on");
     if (recenter || wornRecenter) {
         recoverRigForNewOrigin(s);
         s.origin = {yaw(horizontalHeading(input.head.q, horizontalHeading(s.origin.q))), input.head.p};
+        s.monkeLower = 0;
         s.turn = 0;
         s.networkGeneration = networkGenerations.advance();
         pendingSelection[0] = pendingSelection[1] = -1;
@@ -3015,6 +3020,20 @@ static void update(void *p) {
             gate = TriggerGate{};
         for (auto &w : wheels)
             w.cancel();
+    }
+    {
+        // Monke lowers the whole rig on foot (as Ancient Dungeon VR does) so hands
+        // at your sides reach the floor: raising the origin lowers the view, the
+        // hands and everything sent to the server alike. A change is a new
+        // tracking generation, like a snap turn.
+        const float lower = s.initialized && rider.handheld() && monkeAllowedHere() ? settings.monkeRigLower : 0.f;
+        if (lower != s.monkeLower && std::isfinite(lower)) {
+            s.origin.p.y += lower - s.monkeLower;
+            s.monkeLower = lower;
+            s.networkGeneration = networkGenerations.advance();
+            advanceGeneration(s);
+            log("Monke rig lowered by %.2f m", double(lower));
+        }
     }
     float ax = input.axis[1][0];
     // Seated, the ride turns you (its heading is the anchor's); the right stick
@@ -5689,6 +5708,183 @@ static void __fastcall sniperPutDown(void *weapon,void *,int immediate) {
         if(aborted) { zoomChange(context.claim.serial,false,false,true);nativeInputFailed(); }
     });
 }
+// Monke arm locomotion ([Monke], common/monke.hpp). Once per player tick, after
+// the native OnStep: the local VR player's hands are sphere-cast against the
+// world (native thick rays, the player's own collision category, the player
+// skipped), the solver turns planted hands into a body move, and the move is
+// handed to native physics as the body's velocity for the next step
+// (CMechanism::SetVelocity, as grip carry already does for props). Native
+// physics keeps collision, gravity and ground contact; nothing is teleported.
+// While a hand is planted the velocity is set every tick (also cancelling the
+// fall, as the original resets gravity); releasing while moving sets the fling
+// velocity once and native gravity and friction take over.
+// This is a deliberate, setting-gated exception (default off) to "do not alter
+// the authority's physics state": it writes only the body's linear velocity.
+static Vec3 *(__thiscall *monkeGetVelocity)(void *, Vec3 *) = nullptr; // CMechanism::GetVelocity
+static void(__thiscall *monkeSetVelocity)(void *, const Vec3 &) = nullptr; // CMechanism::SetVelocity
+static Vec3 *(__cdecl *monkeHitNormal)(Vec3 *) = nullptr;               // cldGetHitNormal
+static Vec3 *(__thiscall *monkeWorldGravity)(void *, Vec3 *) = nullptr; // CWorld::GetGravity
+static uint32_t monkeCategory = 0;                                      // "player"
+// A velocity the body is never given (m/s): a planted push faster than this is clipped.
+constexpr float MonkeMaxPushSpeed = 12;
+static std::atomic<bool> monkeActive{false}; // The local player moves by Monke (the stick is slowed).
+struct MonkeLocal {
+    monke::Solver solver;
+    uint32_t playerHandle = 0, generation = 0, session = 0, reference = 0;
+    int64_t lastSim = 0;
+    float lastYaw = 0;
+    bool configured = false;
+    unsigned casts = 0;
+};
+static MonkeLocal monkeLocal; // Game thread only.
+static bool labEnvironment(const wchar_t *name) {
+    wchar_t v[2]{};
+    return GetEnvironmentVariableW(name, v, 2) == 1 && v[0] == L'1';
+}
+// Monke may move this machine's player: single player, a listen host, or a
+// co-op client whose server allows it.
+static bool monkeAllowedHere() {
+    return settings.monke && singlePlayer && (singlePlayer() || multiplayer::server() ||
+                                              (multiplayer::remoteClient() && multiplayer::monkeAllowed()));
+}
+static bool monkeNativeReady() {
+    return monkeSetVelocity && monkeGetVelocity && monkeHitNormal && monkeCategory && getMechanism && originalRayInit &&
+           setRay && rayMaximum && rayMinimum && rayRadius && rayCategory && thickCategory && rayAvatar && rayMechanism &&
+           rayFluids && checkRay && rayHit && hitDistance && nativeBodyPlacement;
+}
+// One native thick-ray query (the caller retires the ray state with originalRayInit).
+// Lab (V1202): the hit distance is how far the sphere's centre travels to the
+// contact (radius 0 / 0.05 / 0.2 down onto a floor 1.755 m below: 1.755 /
+// 1.705 / 1.555), and a sphere starting inside geometry hits at 0.
+static bool monkeCast(void *player, void *mechanism, Vec3 start, float radius, Vec3 direction, float maxDistance,
+                      monke::Hit &hit) {
+    if (!(maxDistance > 0) || !std::isfinite(maxDistance)) return false;
+    originalRayInit();
+    const NativeRay ray{start, direction};
+    setRay(ray);
+    rayMaximum(maxDistance);
+    rayMinimum(0);
+    rayRadius(radius);
+    rayCategory(monkeCategory);
+    thickCategory(monkeCategory);
+    rayAvatar(player);
+    rayMechanism(mechanism);
+    rayFluids(0);
+    checkRay();
+    ++monkeLocal.casts;
+    if (!rayHit()) return false;
+    const float distance = hitDistance();
+    Vec3 normal{};
+    monkeHitNormal(&normal);
+    if (!std::isfinite(distance) || distance < 0 || distance > maxDistance + .01f) return false;
+    const float n = std::sqrt(dot(normal, normal));
+    hit.distance = distance;
+    hit.normal = n > .5f && std::isfinite(n) ? normal * (1 / n) : Vec3{0, 1, 0};
+    return true;
+}
+static void monkeLocalStep(void *p) {
+    auto &m = monkeLocal;
+    const auto s = copySnapshot();
+    if (p != s.player || !local(p)) return;
+    static const bool trace = labEnvironment(L"SS2VR_LAB_MONKE_TRACE");
+    const bool wanted = monkeAllowedHere() && monkeNativeReady() && nativeSimNow;
+    const bool eligible = wanted && livePlayer(s) && vrSession(s) && fresh(s.input) && s.ui.gameplay &&
+        s.rider.handheld() && !s.ui.wheel[0].open && !s.ui.wheel[1].open && !recenterHeld(s.input) &&
+        trackingEligible(p) && !activeNativeRay && !laserQuerying;
+    const auto reset = [&] {
+        m.solver.reset();
+        m.lastSim = 0;
+        monkeActive.store(false, std::memory_order_relaxed);
+    };
+    if (!eligible) { reset(); return; }
+    void *mechanism = getMechanism(p);
+    Pose anchor{}, body{};
+    if (!mechanism || !nativeTrackingAnchor(p, anchor, &s.rider)) { reset(); return; }
+    nativeBodyPlacement(p, &body);
+    if (!finite(anchor) || !finite(body)) { reset(); return; }
+    if (!m.configured || m.playerHandle != s.playerHandle || m.generation != s.generation ||
+        m.session != s.input.session || m.reference != s.input.reference) {
+        m.solver.reset();
+        m.lastSim = 0;
+        m.playerHandle = s.playerHandle; m.generation = s.generation;
+        m.session = s.input.session; m.reference = s.input.reference;
+        m.configured = true;
+    }
+    m.solver.config = settings.monkeConfig;
+    // The simulation's own clock: OnStep runs once per fixed tick, several back
+    // to back when a frame catches up, so wall-clock time does not measure it.
+    int64_t sim = 0;
+    nativeSimNow(&sim);
+    if (m.lastSim && sim == m.lastSim) return; // Same tick (reentry): already stepped.
+    // Time is 32.32 fixed-point seconds (a 60 Hz tick is 2^32/60; timTicksToFloat
+    // is for CPU counter ticks and reads it 2^32/frequency times too long).
+    constexpr double TimeUnit = 1.0 / 4294967296.0;
+    const double dt = m.lastSim ? double(sim - m.lastSim) * TimeUnit : 0;
+    m.lastSim = sim;
+    const Vec3 head = worldHeadTracking(anchor, s.origin, s.turn, s.input.head).p;
+    Vec3 before{};
+    monkeGetVelocity(mechanism, &before);
+    // The rig's world yaw: a turn (snap or smooth) turns the planted points with it.
+    const float rigYaw = yawAngle(multiply(anchor.q, yaw(s.turn)));
+    if (m.solver.seeded() && std::isfinite(rigYaw)) m.solver.turn(anchor.p, std::remainder(rigYaw - m.lastYaw, 2 * Pi));
+    m.lastYaw = rigYaw;
+    monke::Frame frame;
+    frame.head = head;
+    frame.body = body.p;
+    frame.dt = float(dt);
+    for (unsigned h = 0; h < 2; ++h) {
+        const auto &in = s.input;
+        frame.handValid[h] = in.handValid[h] != 0;
+        const Pose tracked = in.gripValid[h] && finite(in.grip[h]) ? in.grip[h] : in.hand[h];
+        frame.hand[h] = worldHandTracking(anchor, s.origin, s.turn, in.head, tracked).p;
+        frame.handValid[h] = frame.handValid[h] && finite(tracked);
+    }
+    monke::Output out;
+    m.casts = 0;
+    observeNativeRay([&] {
+        out = m.solver.step(frame, [&](Vec3 start, float radius, Vec3 direction, float maxDistance, monke::Hit &hit) {
+            return monkeCast(p, mechanism, start, radius, direction, maxDistance, hit);
+        });
+        originalRayInit(); // Retire the last query's native state.
+    });
+    monkeActive.store(true, std::memory_order_relaxed);
+    Vec3 applied{};
+    bool set = false;
+    if (out.anyTouching && !out.teleported && dt > 0) {
+        const float step = float(std::clamp(dt, 1 / 120.0, .1));
+        applied = out.move * (1 / step);
+        // Physics adds one step of gravity before it moves the body (lab V1204:
+        // a set 0.5 m/s up held a planted body still), so a planted body is
+        // given that back: it hangs where the hands hold it.
+        Vec3 gravity{0, -30, 0};
+        void *world = currentWorld ? currentWorld() : nullptr;
+        if (world && monkeWorldGravity) {
+            Vec3 g{};
+            monkeWorldGravity(world, &g);
+            if (finite(Pose{{}, g}) && dot(g, g) < 1e4f) gravity = g;
+        }
+        applied = applied - gravity * step;
+        const float speed = std::sqrt(dot(applied, applied));
+        if (speed > MonkeMaxPushSpeed) applied = applied * (MonkeMaxPushSpeed / speed);
+        set = true;
+    } else if (out.fling) {
+        applied = out.flingVelocity;
+        set = true;
+    }
+    if (set && finite(Pose{{}, applied})) monkeSetVelocity(mechanism, applied);
+    if (trace)
+        log("Lab monke dt=%.4f body=%.3f,%.3f,%.3f head=%.3f,%.3f,%.3f hand=%.3f,%.3f,%.3f|%.3f,%.3f,%.3f touch=%d,%d "
+            "contact=%.3f,%.3f,%.3f|%.3f,%.3f,%.3f move=%.3f,%.3f,%.3f velocity=%.3f,%.3f,%.3f set=%d applied=%.3f,%.3f,%.3f "
+            "fling=%d tele=%d casts=%u",
+            dt, body.p.x, body.p.y, body.p.z, head.x, head.y, head.z, frame.hand[0].x, frame.hand[0].y, frame.hand[0].z,
+            frame.hand[1].x, frame.hand[1].y, frame.hand[1].z, int(out.touching[0]), int(out.touching[1]),
+            out.contact[0].x, out.contact[0].y, out.contact[0].z, out.contact[1].x, out.contact[1].y, out.contact[1].z,
+            out.move.x, out.move.y, out.move.z, before.x, before.y, before.z, int(set), applied.x, applied.y, applied.z,
+            int(out.fling), int(out.teleported), m.casts);
+}
+static void monkeAfterStep(void *p) {
+    monkeLocalStep(p);
+}
 static void __fastcall step(void *p, void *) {
     if (!hooksReady.load(std::memory_order_acquire)) {
         originalStep(p);
@@ -5747,6 +5943,7 @@ static void __fastcall step(void *p, void *) {
     sprintStepForward = outerSprintForward;
     withNativeFinally([&] {
         authorityAfterStep(p);
+        monkeAfterStep(p);
         remote_render::observePlayer(p);
         // Native equip/holster transitions can finish during OnStep, after the request.
         // Refresh ownership without resampling input or advancing wheel/trigger state twice.
@@ -12667,6 +12864,8 @@ static void __fastcall poll(void *b, void *) {
         values[1] = std::max(0.f, -direction.x);
         values[2] = std::max(0.f, direction.z);
         values[3] = std::max(0.f, -direction.z);
+        if (monkeActive.load(std::memory_order_relaxed) && s.rider.handheld())
+            for (unsigned i = 0; i < 4; ++i) values[i] *= settings.monkeStickSpeed; // Monke: the stick walks slower.
         values[4] = s.jump ? 1 : 0;
         const bool coupled = coupledNativeFire.load(std::memory_order_relaxed) && s.handle[0] && s.handle[1] &&
             s.rider.handheld();
@@ -14284,6 +14483,11 @@ bool attach(bool headless) {
     symbol(g, "?CanBeUsedForFiring@CPlayerInventory@SeriousEngine@@QAEHW4WeaponIndex@2@@Z", canFire);
     symbol(g, "?GetAmmoRatioForWeapon@CPlayerInventory@SeriousEngine@@QAEMW4WeaponIndex@2@@Z", ammoFraction);
     patchSprintForward(g); // Servers too: a VR avatar sprints in its own forward.
+    // Monke (optional: without them it stays off). Servers too: they apply clients' moves.
+    symbol(e, "?SetVelocity@CMechanism@SeriousEngine@@QAEXABVVector3f@2@@Z", monkeSetVelocity);
+    symbol(e, "?GetVelocity@CMechanism@SeriousEngine@@QAE?AVVector3f@2@XZ", monkeGetVelocity);
+    symbol(e, "?cldGetHitNormal@SeriousEngine@@YA?AVVector3f@1@XZ", monkeHitNormal);
+    symbol(e, "?GetGravity@CWorld@SeriousEngine@@QAE?AVVector3f@2@XZ", monkeWorldGravity);
     if (!headless) {
         S(e, "?GetModelInstance@CModelRenderable@SeriousEngine@@QAEPAVCModelInstance@2@XZ", laserModelInstance);
         S(e, "?mdlGetAttachmentAbsolutePlacement@SeriousEngine@@YAHPAVCModelInstance@1@VIDENT@1@AAVMatrix34f@1@@Z", laserAttachment);
@@ -14465,6 +14669,7 @@ bool attach(bool headless) {
     if (!headless) {
         toId(&bulletCategory, "bullet");
         toId(&headQueryCategory, "player");
+        toId(&monkeCategory, "player");
         toId(&laserIdleAttachment, "Barrel01");
         toId(&boneHandIdent, "Hand");
         toId(&bonePalmIdent, "Palm");
