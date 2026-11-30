@@ -33,11 +33,16 @@ void setScreenLocked(bool locked) noexcept;
 void setMainView(const float *view) noexcept;
 // Releases the pass's default-pool resources (before a device Reset).
 void releaseDeviceResources() noexcept;
-// The right eye's copy of an engine whole-screen grab: in the single pass the
-// grab gets the left eye's half, and this texture (created on first use, same
-// size and format) the right eye's; the right eye's draws sample it instead.
-// Null when `target` is not a single-level texture. Not AddRef'd.
+// The right eye's copy of an engine screen grab (common/screen_grab.hpp): in
+// the single pass the grab gets the left eye's pixels, and this texture
+// (created on first use, same size and format) the right eye's; the right
+// eye's draws sample it instead. Null when `target` cannot have one (not a
+// single-level render-target texture): its draws then get a neutral image.
+// Not AddRef'd.
 IDirect3DSurface9 *grabTwin(IDirect3DDevice9 *device, IDirect3DSurface9 *target) noexcept;
+// After any copy or fill into `target`: whether its twin got the right eye's
+// image of the same copy (width x height source pixels, for the log).
+void grabCopied(IDirect3DSurface9 *target, bool twinFilled, long width, long height) noexcept;
 // Engine globals: adjusted projection, projection, view (read at draw time).
 void setEngineMatrices(const float *adjusted, const float *projection, const float *view) noexcept;
 // Where the eyes go in the pass's target. Each region is a pixel rectangle of
