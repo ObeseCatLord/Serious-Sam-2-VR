@@ -27,6 +27,7 @@ struct VrSettings {
     bool waterMirror = false; // Water reflects a mirrored render of the world (else the surroundings cube, the default).
     float waterMirrorScale = .5f; // That render's size, as a fraction of an eye's.
     int lensFlares = 1; // In VR: 0 none, 1 only the glow at the light, 2 the game's own (its rings follow the head).
+    float lensFlareStrength = .5f; // In VR: the flares' brightness, 0 to 1 (1 = the game's own).
     int shadowRefreshFrames = 1; // A caster with an unchanged light projection is rendered anew every this many frames.
     bool shadowReuse = true; // Dynamic shadow images rendered once per frame and reused for the second eye.
     bool desktopWorld = false; // Also draw the world into the desktop window on VR frames (costs a third render).

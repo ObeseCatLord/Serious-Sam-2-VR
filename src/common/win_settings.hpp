@@ -80,6 +80,7 @@ inline VrSettings loadSettings(const std::wstring &filename) {
     settings.waterMirror = number(L"Render", L"WaterMirror", 0, 0, 1) >= .5f;
     settings.waterMirrorScale = number(L"Render", L"WaterMirrorScale", .5f, .25f, 1);
     settings.lensFlares = int(number(L"Render", L"LensFlares", 1, 0, 2) + .5f);
+    settings.lensFlareStrength = number(L"Render", L"LensFlareStrength", .5f, 0, 1);
     settings.eyeReplay = number(L"Render", L"EyeReplay", 0, 0, 1) >= .5f;
     settings.singlePass = number(L"Render", L"SinglePass", 1, 0, 1) >= .5f;
     settings.instantRides = number(L"Rides", L"InstantTransitions", 1, 0, 1) >= .5f;
