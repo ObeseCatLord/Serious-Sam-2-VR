@@ -3768,8 +3768,12 @@ static void presentBody(IDirect3DDevice9 *d) {
     // cinematic camera, and everything outside a level (front end, loading). Only
     // these are shown on the flat panel (world-fixed in the headset; over a level,
     // in front of the last world frame).
+    // The loading screen's "press A to continue" after a load is the game's screen too
+    // (the level is already there, paused behind it): its text is translated as drawn.
     const bool cinematic = inLevel && cinematicCameraActive();
-    const bool flatContent = nativeMenu || movieOnTop || netricsaShown() || cinematic || !inLevel;
+    const uint64_t promptSeen = loadingPromptTick.load(std::memory_order_relaxed);
+    const bool loadingPrompt = promptSeen && now >= promptSeen && now - promptSeen < 1000;
+    const bool flatContent = nativeMenu || movieOnTop || netricsaShown() || cinematic || loadingPrompt || !inLevel;
     // A native VR game ([Render] VrViewOnly): inside a level every other frame is the
     // world, and the headset never gets the flat game frame in its place - not in a
     // co-op stall or VR-lease renegotiation, a ride's animation, a death view, or
@@ -3939,7 +3943,7 @@ static void presentBody(IDirect3DDevice9 *d) {
     // rest is black, else the canvas as drawn (the HUD and subtitles reach its edges,
     // V780).
     const bool netricsaPanel = !nativeMenu && netricsa && inLevel;
-    const bool screen = nativeMenu || netricsaPanel || movieOnTop || !inLevel;
+    const bool screen = nativeMenu || netricsaPanel || movieOnTop || loadingPrompt || !inLevel;
     const UiBand source{0, 0, copyWidth, copyHeight};
     const UiBand letterbox = screen ? source : uiBand(copyWidth, copyHeight);
     // Over a level (the pause menu, Netricsa) the headset shows the world behind

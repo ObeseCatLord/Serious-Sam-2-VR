@@ -353,6 +353,7 @@ struct Swapchain {
         handle = XR_NULL_HANDLE;
         ownership = {};
         images.clear();
+        lastWritten = SIZE_MAX; // A new chain's images hold nothing yet (the world hold reads it).
         width = height = 0;
     }
     void abandon() noexcept {
