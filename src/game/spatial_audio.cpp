@@ -226,15 +226,29 @@ bool noteSoundFile(void *sound, unsigned long flags, const char *via) {
 // The circular saw's engine loop left playing with no saw in hand (a constant
 // motor-like hum at the player, restored by saves too): channels that start it
 // are noted and stopped when the local player holds no saw (guardSawEngine).
+// A noted channel lives inside an entity (the saw's sound source), which a level
+// change or a co-op respawn frees: its slot is cleared by the channel's own
+// destructor (~CSoundChannel), since freed heap memory stays readable and
+// IsPlaying on it follows garbage (Engine+0x1a0ae6, the 1_1 -> 1_2 co-op crash).
+// Without that hook no channel is noted at all.
 using ChannelPlaying = int(__fastcall *)(void *, void *);
 using ChannelSound = void *(__fastcall *)(void *, void *);
 using ChannelStop = void(__fastcall *)(void *, void *);
+using ChannelDestroy = void(__fastcall *)(void *, void *);
 ChannelPlaying channelPlaying = nullptr;
 ChannelSound channelSound = nullptr;
 ChannelStop channelStop = nullptr;
+ChannelDestroy originalChannelDestroy = nullptr;
 struct SawChannel { void *channel = nullptr, *sound = nullptr; uint64_t unheldSince = 0; };
 SawChannel sawChannels[8];
+void __fastcall channelDestroy(void *self, void *edx) {
+    AcquireSRWLockExclusive(&namesLock);
+    for (auto &c : sawChannels) if (c.channel == self) c = {};
+    ReleaseSRWLockExclusive(&namesLock);
+    originalChannelDestroy(self, edx);
+}
 void noteSawChannel(void *channel, void *sound) {
+    if (!originalChannelDestroy) return; // Its lifetime could not be followed.
     AcquireSRWLockExclusive(&namesLock);
     SawChannel *slot = nullptr;
     for (auto &c : sawChannels) if (c.channel == channel) slot = &c;
@@ -267,6 +281,12 @@ void hookSoundNames(HMODULE engine) {
         createHook(channel, reinterpret_cast<void *>(channelSoundPlay), reinterpret_cast<void **>(&originalChannelSoundPlay)) == MH_OK &&
         MH_EnableHook(source) == MH_OK && MH_EnableHook(channel) == MH_OK;
     log("Sound file names %s", ok ? "logged" : "unavailable");
+    void *destroy = reinterpret_cast<void *>(GetProcAddress(engine, "??1CSoundChannel@SeriousEngine@@QAE@XZ"));
+    const bool followed = ok && destroy && channelPlaying && channelSound && channelStop &&
+        createHook(destroy, reinterpret_cast<void *>(channelDestroy), reinterpret_cast<void **>(&originalChannelDestroy)) == MH_OK &&
+        MH_EnableHook(destroy) == MH_OK;
+    if (!followed) originalChannelDestroy = nullptr;
+    log("Saw engine guard %s", followed ? "follows sound channel lifetimes" : "off (sound channel destructor not hooked)");
 }
 // Lab (SS2VR_LAB_SOUND_PERF=1): the engine reaches its sound backend (SfxOAL or
 // SfxDSD) through exported function pointers; the per-frame ones are wrapped to
