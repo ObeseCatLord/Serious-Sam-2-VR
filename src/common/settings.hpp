@@ -51,6 +51,11 @@ struct VrSettings {
     // behind the display (the game never idles a display frame waiting for work).
     bool eagerRequests = false;
     bool menuBackdrop = false;         // [Menu] Backdrop: a live Floaterra behind the VR main menu
+    // [Menu] VrKeyboard: the keyboard a focused text field opens in VR (text_entry.hpp
+    // KeyboardChoice): 0 none, 1 automatic (SteamVR's on SteamVR, WayVR's on Monado/WiVRn
+    // when WayVR runs, else the game's own key grid), 2 SteamVR only, 3 WayVR only, 4 the grid.
+    int vrKeyboard = 1;
+    bool savePasswords = true; // [Menu] SavePasswords: server passwords kept in SS2VR.passwords.ini.
     bool renderScaleSet = false; // [Render] Scale chosen in SS2VR.user.ini (never adjusted).
     float refreshRate = 0; // Requested display refresh rate (Hz, XR_FB_display_refresh_rate); 0: the runtime's.
     float drawDistance = 2; // Multiplies the game's model detail and clutter distances (1 = as configured).

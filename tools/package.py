@@ -42,6 +42,12 @@ def package(output=None):
     for relative, path in payload.items():
         expected = 0x14c if relative in ('Bin/d3d9.dll', 'Bin/SS2VRServer.dll', 'Bin/SS2VR/OpenAL32.dll') else 0x8664
         if machine(path) != expected: raise ValueError('Architecture mismatch: ' + relative)
+    # WayVR keyboard helper: a static x86-64 Linux program the host starts under Wine.
+    helper = ROOT/'build-wayvr/ss2vr-wayvr'
+    with helper.open('rb') as f: header = f.read(20)
+    if header[:4] != b'\x7fELF' or header[4] != 2 or header[18:20] != b'\x3e\x00':
+        raise ValueError('ss2vr-wayvr must be an x86-64 ELF')
+    payload['Bin/SS2VR/ss2vr-wayvr'] = helper
     payload['Bin/SS2VR/LICENSE.txt'] = ROOT/'LICENSE'
     payload['Bin/SS2VR/SS2VR.ini'] = ROOT/'config/SS2VR.ini'
     payload['Bin/SS2VR/alsoft.ini'] = ROOT/'config/alsoft.ini'

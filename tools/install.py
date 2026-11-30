@@ -55,17 +55,20 @@ def install(game, package, dry):
     folder = game/'Bin/SS2VR'
     view_cache = None
     user_settings = None
+    passwords = None
     # Uninstall keeps the mod's own runtime files (host log, cached headset view
     # size, the VR options panel's SS2VR.user.ini); a folder holding only those is ours.
     leftovers = [] if folder.is_symlink() or not folder.is_dir() else list(folder.iterdir())
     if folder.is_dir() and not folder.is_symlink() and leftovers and \
        all(f.is_file() and not f.is_symlink() and
-           ((f.name.startswith('ss2vr_host') and f.suffix == '.log') or f.name in ('headset-view.ini', 'SS2VR.user.ini'))
+           ((f.name.startswith('ss2vr_host') and f.suffix == '.log') or
+            f.name in ('headset-view.ini', 'SS2VR.user.ini', 'SS2VR.passwords.ini'))
            for f in leftovers):
         if not dry:
             for f in leftovers:
                 if f.name == 'headset-view.ini': view_cache = f.read_bytes()
                 if f.name == 'SS2VR.user.ini': user_settings = f.read_bytes()
+                if f.name == 'SS2VR.passwords.ini': passwords = f.read_bytes()
                 f.rename(game/'Bin'/(f.name + '.previous'))
             folder.rmdir()
     elif folder.exists() or folder.is_symlink():
@@ -104,6 +107,7 @@ def install(game, package, dry):
                     shutil.copyfileobj(source, output)
             if digest(target) != entries[relative]:
                 raise ValueError('Copied package content changed: ' + relative)
+            if relative == 'Bin/SS2VR/ss2vr-wayvr': target.chmod(0o755)
         with destination(game, str(RECEIPT)).open('x') as output:
             receipt_created=True
             json.dump({'files':entries, 'version':manifest['version']}, output, indent=2)
@@ -124,6 +128,10 @@ def install(game, package, dry):
         # The user's VR options carry over to the new build.
         chosen = destination(game, 'Bin/SS2VR/SS2VR.user.ini')
         if not chosen.exists(): chosen.write_bytes(user_settings)
+    if passwords is not None:
+        # Saved server passwords (the join prompt) carry over too.
+        saved = destination(game, 'Bin/SS2VR/SS2VR.passwords.ini')
+        if not saved.exists(): saved.write_bytes(passwords)
     print('Installed SS2VR development build. No game/runtime was launched.')
 
 def uninstall(game, dry):

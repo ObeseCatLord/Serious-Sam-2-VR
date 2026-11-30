@@ -14,6 +14,7 @@
 #include "common/world_markers.hpp"
 #include "game.hpp"
 #include "menu.hpp"
+#include "text_entry.hpp"
 #include "backdrop.hpp"
 #include "native_finally.hpp"
 #include "native_memory.hpp"
@@ -412,6 +413,7 @@ static int __fastcall labClientConnect(void *client, void *edx, int a, int b) {
                 labServerAddress ? *labServerAddress : 0u, labServerPort ? int(*labServerPort) : 0);
         }
     }
+    text_entry::beforeConnect(); // A saved server password.
     return labOriginalClientConnect(client, edx, a, b);
 }
 // +connect <a dedicated server's SteamID> joins it directly (the server browser's

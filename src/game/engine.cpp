@@ -53,6 +53,7 @@
 #include "common/world_markers.hpp"
 #include "game.hpp"
 #include "menu.hpp"
+#include "text_entry.hpp"
 #include "backdrop.hpp"
 #include "scope_gpu.hpp"
 #include "multiplayer.hpp"
@@ -757,6 +758,9 @@ static void pollSettingsFile() {
     settings.vrViewOnly = fresh.vrViewOnly;
     settings.widescreenFilms = fresh.widescreenFilms;
     setWidescreenFilms(fresh.widescreenFilms);
+    settings.vrKeyboard = fresh.vrKeyboard;
+    settings.savePasswords = fresh.savePasswords;
+    text_entry::configure(fresh.vrKeyboard, fresh.savePasswords);
     setVrViewOnly(fresh.vrViewOnly);
     settings.creatureHandAim = fresh.creatureHandAim;
     settings.rideHeadPitch = fresh.rideHeadPitch;
@@ -12657,11 +12661,15 @@ static const char *__cdecl translate(const char *id) {
 // under VR it showed keyboard keys. Only that call answers "gamepad" while VR
 // input is live; the game's other callers (fire-button flip, aiming) keep the
 // real answer.
+// The focused text gadget's step asks it too (Sam2Game 1AFBD3): "gamepad" shows the
+// game's own key grid instead of taking typed keys (text_entry::nativeGridWanted).
 static int(__cdecl *originalUsingGamepad)() = nullptr;
-static uintptr_t netricsaPromptReturn = 0;
+static uintptr_t netricsaPromptReturn = 0, enterTextStepReturn = 0;
 static int __cdecl usingGamepad() {
-    if (netricsaPromptReturn && reinterpret_cast<uintptr_t>(__builtin_return_address(0)) == netricsaPromptReturn &&
-        vrInputLive())
+    const auto caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (netricsaPromptReturn && caller == netricsaPromptReturn && vrInputLive())
+        return 1;
+    if (enterTextStepReturn && caller == enterTextStepReturn && text_entry::nativeGridWanted())
         return 1;
     return originalUsingGamepad ? originalUsingGamepad() : 0;
 }
@@ -14409,6 +14417,7 @@ bool attach(bool headless) {
     single_pass::setInstancing(settings.singlePassInstancing);
     single_pass::setLazyState(settings.singlePassLazyState);
     setLabAutoContinue(settings.labAutoContinue);
+    text_entry::configure(settings.vrKeyboard, settings.savePasswords);
     auto g = GetModuleHandleW(L"Sam2Game.dll"), e = GetModuleHandleW(L"Engine.dll"),
          c = GetModuleHandleW(L"Core.dll");
     if (g && !headless) {
@@ -14874,6 +14883,11 @@ bool attach(bool headless) {
         const auto *site = reinterpret_cast<const uint8_t *>(g) + 0x18a099;
         if (!memcmp(site, netricsaSite, 2) && !memcmp(site + 6, netricsaAfter, 4)) {
             netricsaPromptReturn = reinterpret_cast<uintptr_t>(site + 6);
+            // call [inpUsingGamepad]; neg eax; sbb eax,eax; inc eax (CMGEnterText's keyboard mode).
+            static const uint8_t gridAfter[]{0xf7, 0xd8, 0x1b, 0xc0, 0x40};
+            const auto *grid = reinterpret_cast<const uint8_t *>(g) + 0x1afbd3;
+            if (!memcmp(grid, netricsaSite, 2) && !memcmp(grid + 2, site + 2, 4) && !memcmp(grid + 6, gridAfter, 5))
+                enterTextStepReturn = reinterpret_cast<uintptr_t>(grid + 6);
             H(e, "?inpUsingGamepad@SeriousEngine@@YAHXZ", usingGamepad, originalUsingGamepad);
         } else
             log("Netricsa prompt call site mismatch: keyboard prompts stay");
@@ -15106,6 +15120,7 @@ bool attach(bool headless) {
          ok;
     if (!headless) {
         ok = menus::initialize(g, internalHook) && ok;
+        text_entry::initialize(g, e, c, hook, internalHook); // Optional: off when a hook is missing.
         ok = backdrop::initializeObservers(g, e, internalHook, hook) && ok;
         backdrop::setEnabled(settings.menuBackdrop);
         ok = remote_render::initialize(e, c, g, internalHook, settings.remoteHeadTracking,labRideControlConfigured,

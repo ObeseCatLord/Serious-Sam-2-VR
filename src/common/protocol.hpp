@@ -5,7 +5,7 @@
 namespace ss2vr {
 // MaxDimension only bounds sanity checks: images travel in pixel sections sized
 // to the current canvas, which follows the runtime's recommended eye size.
-constexpr uint32_t Magic = 0x32565253, Abi = 17, MaxDimension = 16384, WeaponCount = 17;
+constexpr uint32_t Magic = 0x32565253, Abi = 18, MaxDimension = 16384, WeaponCount = 17;
 // Pixel sections: slot0 left/right, slot1 left/right, then the mono menu frame.
 constexpr unsigned PixelBufferCount = 5, MenuPixelBuffer = 4;
 constexpr unsigned slotPixelBuffer(unsigned slot, unsigned eye) { return slot * 2 + eye; }
@@ -163,6 +163,26 @@ struct HandVelocity {
     Vec3 linear{}, angular{};
     uint32_t valid = 0, reserved = 0;
 };
+// ABI18: text entry. The game publishes a focused native text field (a menu's
+// text gadget, the chat line, the mod's server password prompt); the host opens
+// a system keyboard (SteamVR's, WayVR's) for it and sends the typed keys back
+// through a ring the game drains one key per frame (text_entry.hpp packKey).
+enum TextEntryKeyboard : uint32_t {
+    TextKeyboardNone = 0, TextKeyboardSteamVR = 1, TextKeyboardWayVR = 2, TextKeyboardUnavailable = 3
+};
+constexpr uint32_t TextEntryRing = 32;
+struct TextEntry {
+    // Game -> host. focusGeneration advances for each newly focused field.
+    uint32_t focusGeneration = 0, active = 0, password = 0, maxChars = 0;
+    char description[64]{};
+    // Host -> game. keyWrite counts every key ever written; the slot is keyWrite % TextEntryRing.
+    uint32_t keyWrite = 0;
+    uint32_t keys[TextEntryRing]{};
+    // The keyboard the host shows for hostGeneration (a focusGeneration), or that
+    // none could be shown (TextKeyboardUnavailable): the game then offers its own
+    // key grid. closedGeneration: the user closed the keyboard for that field.
+    uint32_t hostKeyboard = 0, hostGeneration = 0, closedGeneration = 0, reserved[2]{};
+};
 // Shared::error: 0 none, HostErrorFailed, or HostErrorRuntimeStarting (the OpenXR
 // runtime was still starting or had no headset yet: a new host may succeed).
 constexpr uint32_t HostErrorFailed = 1, HostErrorRuntimeStarting = 2;
@@ -192,7 +212,7 @@ struct Shared {
     // ABI17: seated feedback. A driven vehicle's continuous vibration (0..1, both
     // hands) and a sequence advanced by each hard impact.
     float rideRumble = 0;
-    uint32_t rideImpactSequence = 0;
+    uint32_t rideImpactSequence = 0;    TextEntry text;
 };
 #pragma pack(pop)
 static_assert(sizeof(Vec3) == 12 && sizeof(Quat) == 16 && sizeof(Pose) == 28);
@@ -201,7 +221,7 @@ static_assert(offsetof(Shared, latest) == 48);
 static_assert(sizeof(Input) == 272 && sizeof(Request) == 480);
 static_assert(sizeof(MenuPointer) == 64);
 static_assert(sizeof(WorldSubmission)==40 && sizeof(PixelSections)==16 && sizeof(SharedImages)==40);
-static_assert(sizeof(HandVelocity) == 32);
-static_assert(sizeof(Shared) == 2144 && offsetof(Shared, pixels) == 2000 && offsetof(Shared, images) == 2024 &&
+static_assert(sizeof(HandVelocity) == 32 && sizeof(TextEntry) == 232);
+static_assert(sizeof(Shared) == 2376 && offsetof(Shared, text) == 2144 && offsetof(Shared, pixels) == 2000 && offsetof(Shared, images) == 2024 &&
               offsetof(Shared, latestTime) == 2064); // Same on x86 and x64.
 } // namespace ss2vr

@@ -119,7 +119,7 @@ func destination(game, relative string) (string, error) {
 
 func isRuntimeLeftover(name string) bool {
 	return (strings.HasPrefix(name, "ss2vr_host") && filepath.Ext(name) == ".log") ||
-		name == "headset-view.ini" || name == "SS2VR.user.ini"
+		name == "headset-view.ini" || name == "SS2VR.user.ini" || name == "SS2VR.passwords.ini"
 }
 
 // checkFingerprints compares each game_fingerprints entry with <game>/Bin/<name>.
@@ -284,7 +284,7 @@ func install(out io.Writer, game, pkg string, m *Manifest, dry bool) error {
 	}
 	pkg, _ = resolveGame(pkg)
 	folder := filepath.Join(game, "Bin", "SS2VR")
-	var viewCache, userSettings []byte
+	var viewCache, userSettings, passwords []byte
 	var moved []string
 	restoreLeftovers := func() {
 		if len(moved) == 0 {
@@ -304,6 +304,10 @@ func install(out io.Writer, game, pkg string, m *Manifest, dry bool) error {
 			}
 		case "SS2VR.user.ini":
 			if userSettings, err = os.ReadFile(src); err != nil {
+				return err
+			}
+		case "SS2VR.passwords.ini":
+			if passwords, err = os.ReadFile(src); err != nil {
 				return err
 			}
 		}
@@ -380,6 +384,10 @@ func install(out io.Writer, game, pkg string, m *Manifest, dry bool) error {
 		if digest, err := fileSHA256(target); err != nil || digest != m.Files[relative] {
 			return fmt.Errorf("copied package content changed: %s", relative)
 		}
+		if relative == "Bin/SS2VR/ss2vr-wayvr" {
+			// Wine runs the WayVR keyboard helper as a Linux program.
+			_ = os.Chmod(target, 0o755)
+		}
 		return nil
 	}
 	writeReceipt := func() error {
@@ -409,8 +417,9 @@ func install(out io.Writer, game, pkg string, m *Manifest, dry bool) error {
 		rollback()
 		return err
 	}
-	// Keep the runtime's last recommended eye size and the user's VR options.
-	for name, data := range map[string][]byte{"headset-view.ini": viewCache, "SS2VR.user.ini": userSettings} {
+	// Keep the runtime's last recommended eye size, the user's VR options and saved server passwords.
+	for name, data := range map[string][]byte{"headset-view.ini": viewCache, "SS2VR.user.ini": userSettings,
+		"SS2VR.passwords.ini": passwords} {
 		if data == nil {
 			continue
 		}

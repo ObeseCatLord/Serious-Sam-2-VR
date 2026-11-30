@@ -21,6 +21,7 @@
 #include "common/weapon_names.hpp"
 #include "common/win_settings.hpp"
 #include "common/world_submission.hpp"
+#include "vr_keyboard.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -1255,6 +1256,7 @@ struct Host {
     Log &log;
     Api api;
     Channel channel;
+    host::VrKeyboard keyboard; // A focused text field's headset keyboard (vr_keyboard.hpp).
     Handle gameProcess;
     bool ownsChannel = false, running = false, quit = false, failed = false, runtimeStarting = false;
     XrInstance instance = XR_NULL_HANDLE;
@@ -1707,6 +1709,8 @@ struct Host {
                 runtime.runtimeName, XR_VERSION_MAJOR(runtime.runtimeVersion),
                 XR_VERSION_MINOR(runtime.runtimeVersion), XR_VERSION_PATCH(runtime.runtimeVersion));
             log.write(description);
+            keyboard.log = [this](const char *message) { log.write(message); };
+            keyboard.runtime(runtime.runtimeName);
         } else log.result("Runtime properties diagnostic", propertiesResult);
         log.write("OpenXR enabled extension: XR_KHR_D3D11_enable");
         XrSystemGetInfo get{XR_TYPE_SYSTEM_GET_INFO};
@@ -3703,6 +3707,7 @@ struct Host {
                 break;
             }
             events();
+            keyboard.step(channel, settings.vrKeyboard);
             if (labExitDue()) {
                 log.write("Lab: host stops (SS2VR_LAB_HOST_EXIT)");
                 quit = true;

@@ -257,6 +257,7 @@ func TestUpdatePreservesUserSettings(t *testing.T) {
 	}
 	// Runtime files the mod writes while playing.
 	writeFile(t, filepath.Join(game, "Bin/SS2VR/SS2VR.user.ini"), "[User]\nIPD=63\n")
+	writeFile(t, filepath.Join(game, "Bin/SS2VR/SS2VR.passwords.ini"), "[Passwords]\n1.2.3.4:26600=\"pw\"\n")
 	writeFile(t, filepath.Join(game, "Bin/SS2VR/headset-view.ini"), "width=2016\n")
 	writeFile(t, filepath.Join(game, "Bin/SS2VR/ss2vr_host.log"), "log")
 
@@ -279,6 +280,9 @@ func TestUpdatePreservesUserSettings(t *testing.T) {
 	}
 	if got := readFile(t, filepath.Join(game, "Bin/SS2VR/headset-view.ini")); got != "width=2016\n" {
 		t.Errorf("headset view not carried over: %q", got)
+	}
+	if got := readFile(t, filepath.Join(game, "Bin/SS2VR/SS2VR.passwords.ini")); got != "[Passwords]\n1.2.3.4:26600=\"pw\"\n" {
+		t.Errorf("saved passwords not carried over: %q", got)
 	}
 	if got := readFile(t, filepath.Join(game, "Bin/ss2vr_host.log.previous")); got != "log" {
 		t.Errorf("old log not kept as .previous: %q", got)

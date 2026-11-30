@@ -102,7 +102,7 @@ with tempfile.TemporaryDirectory(prefix='ss2vr-contract-') as temporary:
     import shutil
     import zipfile
     packaging.ROOT = root
-    for directory in ['build-game', 'build-host/openxr/src/loader', 'build-openal', 'licenses',
+    for directory in ['build-game', 'build-host/openxr/src/loader', 'build-openal', 'build-wayvr', 'licenses',
                       'config', 'tests', 'tools', 'tools/data']:
         (root/directory).mkdir(parents=True, exist_ok=True)
     for name in ['README.md', 'LICENSE', 'THIRD_PARTY.md', '.clang-format', '.gitignore', 'tools/install.py',
@@ -115,6 +115,10 @@ with tempfile.TemporaryDirectory(prefix='ss2vr-contract-') as temporary:
         shutil.copy2(products[component],root/relative)
     shutil.copy2(products['host'],root/'build-host/openxr/src/loader/libopenxr_loader.dll')
     shutil.copy2(products['game'],root/'build-openal/OpenAL32.dll') # A 32-bit PE stands in for OpenAL Soft.
+    # The WayVR helper must be an x86-64 ELF; a PE in its place is refused.
+    shutil.copy2(products['host'],root/'build-wayvr/ss2vr-wayvr')
+    must_reject(lambda: packaging.package(root/'wrong-helper'))
+    (root/'build-wayvr/ss2vr-wayvr').write_bytes(b'\x7fELF\x02\x01\x01' + bytes(11) + b'\x3e\x00' + bytes(44))
     must_reject(lambda: packaging.package(root/'src/recursive-output'))
     assert not (root/'src/recursive-output').exists()
     out=root/'staged'

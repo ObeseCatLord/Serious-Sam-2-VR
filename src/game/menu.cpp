@@ -4,6 +4,7 @@
 #include "common/session_focus.hpp"
 #include "game.hpp"
 #include "multiplayer.hpp"
+#include "text_entry.hpp"
 #include <algorithm>
 #include <cstring>
 #include <limits>
@@ -92,6 +93,7 @@ static bool sameMenuGeneration(const MenuPointer &pointer) {
 }
 static void __cdecl poll() {
     originalPoll(); // Preserve the normal keyboard, mouse and menu event ordering.
+    text_entry::poll(); // Server password prompt and typed keys (also without a headset).
     if (!hooksReady.load(std::memory_order_acquire) || !channel.shared)
         return;
     pollThread = GetCurrentThreadId();

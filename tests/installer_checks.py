@@ -34,9 +34,12 @@ with tempfile.TemporaryDirectory(prefix='ss2vr-installer-') as folder:
  # The VR options panel's SS2VR.user.ini survives an update; the host log moves aside.
  installer.install(game,package,False)
  (game/'Bin/SS2VR/SS2VR.user.ini').write_bytes(b'[Render]\nFoveation=2\n');(game/'Bin/SS2VR/ss2vr_host.log').write_bytes(b'log')
+ (game/'Bin/SS2VR/SS2VR.passwords.ini').write_bytes(b'[Passwords]\n1.2.3.4:26600="pw"\n') # Saved join passwords too.
  installer.uninstall(game,False);installer.install(game,package,False)
  assert (game/'Bin/SS2VR/SS2VR.user.ini').read_bytes()==b'[Render]\nFoveation=2\n' and (game/'Bin/ss2vr_host.log.previous').exists()
+ assert (game/'Bin/SS2VR/SS2VR.passwords.ini').read_bytes()==b'[Passwords]\n1.2.3.4:26600="pw"\n'
  (game/'Bin/SS2VR/SS2VR.user.ini').unlink();(game/'Bin/ss2vr_host.log.previous').unlink();(game/'Bin/SS2VR.user.ini.previous').unlink()
+ (game/'Bin/SS2VR/SS2VR.passwords.ini').unlink();(game/'Bin/SS2VR.passwords.ini.previous').unlink()
  installer.uninstall(game,False)
  # Unsafe paths must be rejected before any mutation.
  for relative in ['../escape','Bin/../escape','Bin/Engine.dll','Bin/SS2VR/../../escape',
