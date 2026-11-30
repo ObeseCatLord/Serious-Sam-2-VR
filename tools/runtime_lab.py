@@ -1456,6 +1456,11 @@ def run(cfg):
             raise RuntimeError('Fresh native log does not certify early online isolation')
         gameplay_receipt=('Lab multiplayer gameplay observed behind the Steam write barrier' if multiplayer else
                           'Lab local gameplay observed with online interface=0')
+        # A co-op client can show the stereo world before its VR lease enables
+        # play; its receipt follows with the lease. Wait for it (bounded).
+        receipt_deadline=time.monotonic()+15
+        while not stock and gameplay_receipt not in isolation_log and time.monotonic()<receipt_deadline:
+            time.sleep(.25);isolation_log=(lab/'Bin/SS2VR.log').read_text(errors='replace')
         if (not stock and gameplay_receipt not in isolation_log) or \
             (stock and not (state['local_transport'] and state['online_interface_null'])):
             raise RuntimeError('Fresh native local gameplay/isolation invariant not observed')
