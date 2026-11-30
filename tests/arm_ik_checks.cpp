@@ -1,4 +1,5 @@
 #include "common/arm_ik.hpp"
+#include "common/remote_avatar.hpp"
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -56,5 +57,33 @@ int main() {
     folded.lower = folded.upper;
     assert(!solveArm(folded, target, nullptr, d));
     assert(!solveArm(arm, {NAN, 0, 0}, nullptr, d));
+    {
+        // A remote player 40 cm from their calibrated spot, looking 120 degrees
+        // to the side: the head stays on the neck and turns at most 75 degrees;
+        // the hands keep their place relative to the real head, within reach.
+        AvatarPose tracked{{yaw(120 * Pi / 180), {.4f, .05f, -.2f}},
+                           {{{}, {.2f, -.5f, -.6f}}, {{}, {.4f + 2, 0, -.2f}}}};
+        const auto rooted = rootAvatarAtHead(tracked);
+        assert(near(rooted.head.p, {}) && std::abs(2 * std::acos(rooted.head.q.w) - 75 * Pi / 180) < 1e-3f);
+        assert(near(rooted.grip[0].p, {-.2f, -.55f, -.4f}) && std::abs(len(rooted.grip[1].p) - AvatarReachMeters) < 1e-4f);
+        AvatarPose small{{yaw(.3f), {}}, {}};
+        assert(std::abs(rootAvatarAtHead(small).head.q.y - yaw(.3f).y) < 1e-6f);
+        // Smoothing: a held 20 Hz step is approached over frames, a jump snaps.
+        AvatarSmoother smoother;
+        AvatarPose a{}, b{};
+        b.grip[0].p = {.1f, 0, 0};
+        smoother.step(a, 7, 1, 1, 1, 10.0);
+        const float x1 = smoother.step(b, 7, 1, 1, 1, 10.011).grip[0].p.x;
+        assert(x1 > 0 && x1 < .1f);
+        const float x2 = smoother.step(b, 7, 1, 1, 1, 10.1).grip[0].p.x;
+        assert(x2 > x1 && x2 <= .1f);
+        b.grip[0].p = {2, 0, 0};
+        assert(smoother.step(b, 7, 1, 1, 1, 10.111).grip[0].p.x == 2);
+        // A new incarnation or a gap restarts at the target.
+        b.grip[0].p = {0, 1, 0};
+        assert(smoother.step(b, 7, 1, 2, 1, 10.122).grip[0].p.y == 1);
+        b.grip[0].p = {0, 1.2f, 0};
+        assert(smoother.step(b, 7, 1, 2, 1, 11.0).grip[0].p.y == 1.2f);
+    }
     std::puts("Arm IK checks passed");
 }

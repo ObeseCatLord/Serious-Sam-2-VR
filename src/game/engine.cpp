@@ -2494,6 +2494,7 @@ static bool labPlacement(void *puppet, Pose &out);
 // voices are still heard at the last listener place, and nothing is sent.
 static uint64_t lastVoiceTick = 0;
 static voice::Scene lastVoiceListener;
+static void nametagTick(void *p);
 static void voiceTick(void *p, const Snapshot &s) {
     lastVoiceTick = GetTickCount64();
     voice::configure(settings.voice);
@@ -2544,6 +2545,7 @@ static void voiceTick(void *p, const Snapshot &s) {
         }
     }
     voice::publish(scene);
+    nametagTick(p);
     network::VoicePacket packet;
     for (unsigned i = 0; i < 8 && voice::takeOutbound(packet); ++i)
         if (p) multiplayer::sendVoice(p, packet);
@@ -5615,6 +5617,8 @@ static void drawLasers();
 static void drawAmmoScreens();
 static bool drivenVehicle(void *ride);
 static void drawVoiceIndicators();
+static void drawNametags();
+static bool nametagsShown = false; // This eye drew name tags (their mic replaces the rings).
 static void drawSteeringWheel();
 static void drawWeaponWheels();
 static void drawHeldGrenade();
@@ -5652,6 +5656,7 @@ static void __fastcall viewExecute(void *command, void *) {
             LARGE_INTEGER sectionStart{}; QueryPerformanceCounter(&sectionStart);
             drawLasers();
             drawAmmoScreens();
+            drawNametags();
             drawVoiceIndicators();
             notePerfSection(1, sectionStart);
             drawSteeringWheel();
@@ -7755,7 +7760,7 @@ static void drawVoiceIndicators() {
             }
     };
     for (const auto &sp : scene.speakers)
-        if (sp.avatar && sp.positioned && voice::talking(sp.avatar)) ring(sp.position + Vec3{0, .35f, 0}, .12f, 0xff3cdc5au);
+        if (!nametagsShown && sp.avatar && sp.positioned && voice::talking(sp.avatar)) ring(sp.position + Vec3{0, .35f, 0}, .12f, 0xff3cdc5au);
     if (sending && controllerTracked(eyeRequest.input, 0)) {
         const Pose hand = worldHandTracking(eyeAnchor, eyeSnapshot.origin, eyeSnapshot.turn, eyeRequest.input.head,
                                             eyeRequest.input.hand[0]);
@@ -10397,6 +10402,7 @@ static struct {
 } wheelFont;
 static void loadWheelFont() {
     auto &f=wheelFont;
+    if(f.tried)return; // The wheel and the name tags share one instance.
     f.tried=true;
     if(!fontDataType || !*fontDataType || !constructFontInstance || !fontTexture || !fontGlyph || !fontCellHeight)return;
     const char *loaded=nullptr;
@@ -10698,30 +10704,33 @@ static void drawWheelIcon(void *texture,const WheelBillboard &b,float halfWidth,
 }
 // A short line of text in the wheel font, `height` metres per text line, its
 // left edge at u and its line centred on v; 0 if the font is not ready.
-static constexpr unsigned WheelTextLength=8;
+static constexpr unsigned WheelTextLength=8,WheelTextMaxLength=32; // Ammo counts; name tags.
 static bool wheelGlyph(char c,WheelBox2 &box) {
     return withNativeFinally([&] {fontGlyph(wheelFont.instance,&box,long(uint8_t(c)));},[](bool) noexcept {}) &&
            std::isfinite(box.x0) && std::isfinite(box.x1) && box.x1>=box.x0 && box.y1>=box.y0;
 }
-static float wheelTextWidth(const char *text,float height) {
+static float wheelTextWidth(const char *text,float height,unsigned limit=WheelTextLength) {
     if(!wheelFont.ready)return 0;
     const float scale=height/wheelFont.cell;
     float width=0;
-    for(unsigned i=0;text[i] && i!=WheelTextLength;++i) {
+    limit=std::min(limit,WheelTextMaxLength);
+    for(unsigned i=0;text[i] && i!=limit;++i) {
         WheelBox2 box{};
         if(wheelGlyph(text[i],box))width+=(box.x1-box.x0)*wheelFont.texels[0]*scale;
     }
     return width;
 }
-static void drawWheelText(const char *text,const WheelBillboard &b,float u,float v,float height,uint32_t tint) {
+static void drawWheelText(const char *text,const WheelBillboard &b,float u,float v,float height,uint32_t tint,
+                          unsigned limit=WheelTextLength) {
     if(!wheelFont.ready || !steeringWheelTextureReady(wheelFont.texture))return;
     wheelBatch.flush();
-    static Vec3 position[WheelTextLength*12];
-    static float uv[WheelTextLength*12][2];
-    static uint32_t color[WheelTextLength*12];
+    static Vec3 position[WheelTextMaxLength*12];
+    static float uv[WheelTextMaxLength*12][2];
+    static uint32_t color[WheelTextMaxLength*12];
     const float scale=height/wheelFont.cell,top=v+.5f*height;
     unsigned n=0;
-    for(unsigned i=0;text[i] && i!=WheelTextLength;++i) {
+    limit=std::min(limit,WheelTextMaxLength);
+    for(unsigned i=0;text[i] && i!=limit;++i) {
         WheelBox2 box{};
         if(!wheelGlyph(text[i],box))continue;
         const float w=(box.x1-box.x0)*wheelFont.texels[0]*scale,h=(box.y1-box.y0)*wheelFont.texels[1]*scale;
@@ -10989,6 +10998,165 @@ static void drawWeaponWheels() {
     // the world left it (a fogged HUD draw is rejected and drops the pair).
     if(fogControl) {
         if(wasFog)(*enableFog)();
+        else (*disableFog)();
+    }
+}
+// Name tags ([Multiplayer] Nametags): each other player's name over their
+// head, as QuakeSpasm VR shows them, with a small microphone on the tag while
+// that player talks ([Voice] Indicators). The name is the game's player name
+// (CPlayerPuppetEntity+0x888, a CString whose first field is its text; read
+// by CPlayerBrainEntity::GetPuppetName, Sam2Game RVA 0xED320). Peers' Steam
+// IDs never reach a client (the game reads only its own Steam persona, to log
+// it at Steam init), so a Steam persona name is not available here.
+// Collected on the game thread (voiceTick); drawn in each eye after the root
+// world, billboarded to the head, world-locked over the body, and sized with
+// distance so a tag stays readable far away. Never for the local player.
+struct Nametag {
+    uint32_t player = 0;
+    Vec3 position{};
+    bool positioned = false;
+    char name[WheelTextMaxLength]{};
+};
+static SRWLOCK nametagLock = SRWLOCK_INIT;
+static std::array<Nametag, 18> nametagList{};
+static unsigned nametagCount = 0;
+static void copyPlayerName(void *player, char (&out)[WheelTextMaxLength]) {
+    out[0] = 0;
+    const char *text = nullptr;
+    if (!readableMemory(static_cast<uint8_t *>(player) + 0x888, 4)) return;
+    std::memcpy(&text, static_cast<uint8_t *>(player) + 0x888, 4);
+    unsigned n = 0;
+    for (; text && n + 1 < WheelTextMaxLength && readableMemory(text + n, 1) && text[n]; ++n) {
+        const unsigned char c = static_cast<unsigned char>(text[n]);
+        out[n] = c >= 0x20 && c < 0x7f ? char(c) : '?';
+    }
+    out[n] = 0;
+    // Trim spaces; Serious Engine colour codes ("^c...") are left as typed.
+    while (n && out[n - 1] == ' ') out[--n] = 0;
+}
+static void nametagTick(void *p) {
+    std::array<Nametag, 18> next{};
+    unsigned count = 0;
+    if (settings.nametags && p && singlePlayer && !singlePlayer() && baseViewOrigin && isAlive && pointerHandle)
+        for (void *player : multiplayer::activePlayers()) {
+            if (!player || player == p || count >= next.size() || !isAlive(player)) continue;
+            auto &tag = next[count];
+            tag.player = pointerHandle(player);
+            Pose view{};
+            baseViewOrigin(player, &view, 0);
+            tag.position = view.p;
+            tag.positioned = finite(view);
+            copyPlayerName(player, tag.name);
+            if (!tag.name[0]) std::snprintf(tag.name, sizeof tag.name, "Player");
+            if (tag.player) ++count;
+        }
+    AcquireSRWLockExclusive(&nametagLock);
+    nametagList = next;
+    nametagCount = count;
+    ReleaseSRWLockExclusive(&nametagLock);
+}
+static void drawNametags() {
+    nametagsShown = false;
+    if (!settings.nametags || !wheelFont.ready || !eyeAnchorReady || !nativeMainThread || !nativeMainThread() ||
+        !eyeSnapshot.ui.gameplay || !rootView || !currentCanvas || !*currentCanvas || !unbindVertexBuffers ||
+        !*unbindVertexBuffers || !bindVertexArray || !*bindVertexArray || !drawVertices || !*drawVertices ||
+        !useSimpleShader || !constantColor || !currentTexture || !nativeBlendType || !blendSource ||
+        !blendDestination || !setBlendFunction || !*setBlendFunction)
+        return;
+    std::array<Nametag, 18> tags;
+    AcquireSRWLockShared(&nametagLock);
+    tags = nametagList;
+    const unsigned count = nametagCount;
+    ReleaseSRWLockShared(&nametagLock);
+    if (!count) return;
+    const Pose head = worldHeadTracking(eyeAnchor, eyeSnapshot.origin, eyeSnapshot.turn, eyeRequest.input.head);
+    if (!finite(head)) return;
+    ortho();
+    activateView(rootView);
+    const bool wasDepth = *depthEnabled != 0, wasWrite = *depthWriting != 0;
+    const bool wasBlend = *blending != 0, wasAlpha = *alphaTesting != 0;
+    const bool fogControl = fogging && enableFog && disableFog && *enableFog && *disableFog,
+               wasFog = fogControl && *fogging != 0;
+    const int priorSource = *blendSource, priorDestination = *blendDestination, priorComparison = *depthComparison;
+    // Over the world, so a tag shows where a player is even behind cover; unfogged.
+    (*disableDepth)();
+    (*disableDepthWrite)();
+    (*disableAlpha)();
+    if (fogControl) (*disableFog)();
+    nativeBlendType(501); // GFU_BT_TRANSLUCENT
+    (*unbindVertexBuffers)();
+    useSimpleShader(0);
+    constexpr uint32_t green = 0x3cdc5affu; // RGBA, as the talking rings.
+    for (unsigned i = 0; i < count && i < tags.size(); ++i) {
+        const auto &tag = tags[i];
+        Pose body;
+        // The anchor this frame's avatar is posed at, else the tick's eye place.
+        const bool anchored = tag.player && remote_render::frozenBodyAnchor(tag.player, body);
+        if (!tag.player || (!anchored && !tag.positioned)) continue;
+        const Vec3 eye = anchored ? body.p : tag.position;
+        if (!std::isfinite(eye.x + eye.y + eye.z)) continue;
+        const Vec3 toEye = eye - head.p;
+        const float distance = std::sqrt(dot(toEye, toEye));
+        if (!(distance > .3f) || distance > 300) continue;
+        // About 0.6 degrees per text line however far, never under 5 cm.
+        const float height = std::max(.05f, .0105f * distance);
+        const bool talking = settings.voice.indicators && voice::talking(tag.player);
+        const float pad = .35f * height, mic = talking ? .9f * height : 0;
+        const float textWidth = wheelTextWidth(tag.name, height, WheelTextMaxLength);
+        if (!(textWidth > 0)) continue;
+        const float width = textWidth + mic + 2 * pad, panel = 1.45f * height;
+        const Vec3 centre = eye + Vec3{0, .3f + .5f * panel, 0};
+        Vec3 forward = head.p - centre;
+        const float reach = std::sqrt(dot(forward, forward));
+        if (!(reach > .1f)) continue;
+        forward = forward * (1 / reach);
+        Vec3 right = cross(Vec3{0, 1, 0}, forward);
+        const float rightLength = std::sqrt(dot(right, right));
+        if (!(rightLength > .05f)) continue; // Straight above or below: no upright tag.
+        right = right * (1 / rightLength);
+        const WheelBillboard b{centre, right, cross(forward, right)};
+        const float u0 = -.5f * width, u1 = .5f * width, v0 = -.5f * panel, v1 = .5f * panel;
+        wheelBatch.quad(talking ? 0x123a1ed0u : 0x0c1018b8u, b, u0, v0, u1, v1);
+        if (talking) {
+            const float edge = .06f * height;
+            wheelBatch.quad(green, b, u0, v1 - edge, u1, v1);
+            wheelBatch.quad(green, b, u0, v0, u1, v0 + edge);
+            wheelBatch.quad(green, b, u0, v0, u0 + edge, v1);
+            wheelBatch.quad(green, b, u1 - edge, v0, u1, v1);
+            // Microphone: a capsule head in a cradle on a stand.
+            const float c = u0 + pad + .5f * mic, s = height;
+            const auto at = [&](float u, float v) { return WheelBillboard{b.at(u, v), b.right, b.up}; };
+            wheelBatch.quad(green, b, c - .13f * s, -.02f * s, c + .13f * s, .26f * s);
+            wheelBatch.ring(green, at(c, .26f * s), 0, .13f * s, 16);
+            wheelBatch.ring(green, at(c, -.02f * s), 0, .13f * s, 16);
+            wheelBatch.quad(green, b, c - .25f * s, -.05f * s, c - .2f * s, .14f * s);
+            wheelBatch.quad(green, b, c + .2f * s, -.05f * s, c + .25f * s, .14f * s);
+            // The cradle's lower half: from 3 o'clock through 6 to 9 (arc sweeps from 12).
+            wheelBatch.arc(green, WheelBillboard{b.at(c, -.05f * s), b.up * -1, b.right}, .2f * s, .25f * s, .5f, 16);
+            wheelBatch.quad(green, b, c - .025f * s, -.38f * s, c + .025f * s, -.25f * s);
+            wheelBatch.quad(green, b, c - .14f * s, -.42f * s, c + .14f * s, -.37f * s);
+        }
+        wheelBatch.flush();
+        const float u = u0 + pad + mic, shadow = .06f * height;
+        drawWheelText(tag.name, b, u + shadow, -shadow, height, 0xa0000000u, WheelTextMaxLength);
+        drawWheelText(tag.name, b, u, 0, height, talking ? 0xffb4ffc4u : 0xffffffffu, WheelTextMaxLength); // ARGB
+        useSimpleShader(0);
+        nametagsShown = true;
+    }
+    wheelBatch.flush();
+    (*unbindVertexBuffers)(); // Leave no client arrays bound to later native draws.
+    (*setBlendFunction)(priorSource, priorDestination);
+    if (wasBlend) (*enableBlend)();
+    else (*disableBlend)();
+    if (wasDepth) (*enableDepth)();
+    else (*disableDepth)();
+    if (wasWrite) (*enableDepthWrite)();
+    else (*disableDepthWrite)();
+    if (wasAlpha) (*enableAlpha)();
+    else (*disableAlpha)();
+    (*setDepthComparison)(priorComparison);
+    if (fogControl) {
+        if (wasFog) (*enableFog)();
         else (*disableFog)();
     }
 }
@@ -11685,6 +11853,8 @@ static void __fastcall poll(void *b, void *) {
                 s.input.primaryInputGeneration[h], s.input.sequence);
     updateSteeringWheel(s); // Before controlsLock: may load a native texture.
     loadWeaponWheelTextures(s);
+    if (settings.nametags && singlePlayer && !singlePlayer() && nativeMainThread && nativeMainThread())
+        loadWheelFont(); // Name tags (once).
     loadWeaponWheelModels(s);
     const bool respawn = respawnRoute(s), netricsa = netricsaOpen(s);
     AcquireSRWLockExclusive(&controlsLock);

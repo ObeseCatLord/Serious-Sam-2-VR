@@ -88,6 +88,8 @@ struct VrSettings {
     bool physicalMelee = false; // Unique-saw single-player integration gate.
     bool headFade = false;
     bool remoteHeadTracking = true;
+    // [Multiplayer] Nametags: names over other players' heads, with a mic while they talk.
+    bool nametags = true;
     float headRadius = .12f, headClearanceMargin = .05f;
     Pose gripOffset[WeaponCount];
     // Hand-held weapon model scale: [Weapons] Scale (0 = automatic, matching the
