@@ -71,17 +71,19 @@ static void logCommand(int command, bool ready) {
     }
 }
 static void logPointer(bool same, bool source, bool ready, bool held, uintptr_t menu, uint32_t pointerGeneration,
-                       uint32_t publishedGeneration, uint64_t pointerSequence, uint64_t menuSequence, uint32_t rejected) {
+                       uint32_t publishedGeneration, uint64_t pointerSequence, uint64_t menuSequence, uint32_t rejected,
+                       uint32_t focus) {
     static unsigned count = 0, previous = ~0u;
-    const unsigned state = unsigned(same) | unsigned(source) << 1 | unsigned(ready) << 2 | unsigned(held) << 3;
+    const unsigned state = unsigned(same) | unsigned(source) << 1 | unsigned(ready) << 2 | unsigned(held) << 3 |
+                           (rejected & 0x1ffu) << 4 | (focus & 3u) << 13;
     if (state == previous || count >= 64) return;
     previous = state;
     ++count;
     log("Menu pointer sameMenu=%d source=%d nativeReady=%d cursor=%u held=%d menu=%08x captured=%08x "
-        "generation=%u pointerGeneration=%u published=%u pointerFrame=%llu menuFrame=%llu rejected=%x", same, source, ready,
+        "generation=%u pointerGeneration=%u published=%u pointerFrame=%llu menuFrame=%llu rejected=%x focus=%u", same, source, ready,
         read32(base + 0x3fe214), held, unsigned(menu), unsigned(capturedMenu), generation, pointerGeneration,
         publishedGeneration, static_cast<unsigned long long>(pointerSequence), static_cast<unsigned long long>(menuSequence),
-        rejected);
+        rejected, focus);
 }
 // A withdrawn pointer (generation 0) or one for the current menu identity.
 static bool sameMenuGeneration(const MenuPointer &pointer) {
@@ -198,7 +200,7 @@ static void __cdecl poll() {
         return;
     bool held = trigger.update(pointer.trigger, allowed);
     if (menu) logPointer(sameMenu, sourceEligible, nativeReady, held, menu, pointer.interactionGeneration,
-                         publishedGeneration, pointer.menuSequence, menuSequence, rejected);
+                         publishedGeneration, pointer.menuSequence, menuSequence, rejected, input.focused);
     if (down && !held) {
         // Native release clears its global mouse-held state and routes through
         // the current menu. Never retain a down state after focus/target loss.
