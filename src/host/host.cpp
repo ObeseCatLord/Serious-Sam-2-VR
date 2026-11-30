@@ -2201,6 +2201,34 @@ struct Host {
     // Reopen the game's pixel sections when it publishes a new generation.
     // Private lab only: one zero-copy left eye written as a PPM beside the log,
     // proving what the headset receives (lab captures otherwise use pixel pairs).
+    // Lab: a driver's menu-capture-<name> file beside the host asks for the menu
+    // panel's image (the game's 2D frame) as <name>-menu.ppm.
+    void labMenuCapture(uint32_t width, uint32_t height) {
+        static unsigned polls = 0;
+        if (++polls % 15 || menuSourcePixels.size() < size_t(width) * height * 4) return;
+        wchar_t lab[2]{};
+        if (GetEnvironmentVariableW(L"SS2VR_LAB_PRIVATE_DISPLAY", lab, 2) != 1 || lab[0] != L'1') return;
+        WIN32_FIND_DATAW found{};
+        const std::wstring dir = executableDirectory();
+        HANDLE search = FindFirstFileW((dir + L"menu-capture-*").c_str(), &found);
+        if (search == INVALID_HANDLE_VALUE) return;
+        const std::wstring request = found.cFileName;
+        FindClose(search);
+        DeleteFileW((dir + request).c_str());
+        const std::wstring name = request.substr(13);
+        bool safe = !name.empty() && name.size() < 40;
+        for (wchar_t ch : name) safe = safe && (iswalnum(ch) || ch == L'-');
+        if (!safe) return;
+        if (auto *file = _wfopen((dir + name + L"-menu.ppm").c_str(), L"wb")) {
+            std::fprintf(file, "P6\n%u %u\n255\n", width, height);
+            for (size_t i = 0; i < size_t(width) * height; ++i) {
+                const uint8_t *p = menuSourcePixels.data() + i * 4;
+                const uint8_t rgb[3]{p[2], p[1], p[0]};
+                std::fwrite(rgb, 1, 3, file);
+            }
+            std::fclose(file);
+        }
+    }
     void probeZeroCopy(ID3D11Texture2D *source, const wchar_t *name = L"zero-copy-probe-left.ppm") {
         wchar_t lab[2]{};
         if (GetEnvironmentVariableW(L"SS2VR_LAB_PRIVATE_DISPLAY", lab, 2) != 1 || lab[0] != L'1' || !source)
@@ -3430,6 +3458,7 @@ struct Host {
                 }
             }
         }
+        if (fresh) labMenuCapture(width, height);
         // The IPC busy for a moment or the pixel sections being replaced (a canvas
         // resize): the last panel image stays up. Leaving the panel out showed a
         // black frame in cutscenes and intermissions.

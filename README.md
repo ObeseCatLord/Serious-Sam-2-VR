@@ -83,6 +83,16 @@ Every player and the server need the same mod version. Desktop players can join 
 players. Run the dedicated server with `+mod SS2VR`. Turn on **USE COMBO WEAPONS**
 in the co-op settings for independent dual weapons.
 
+Joining a server that has a password (`+pass` on the server) asks for it. What you
+type is saved per server in `Bin/SS2VR/SS2VR.passwords.ini` (plain text) and sent on
+later joins, so the next join from the server list needs nothing typed
+(`[Menu] SavePasswords=0` keeps it for the session only).
+
+Text fields in VR (the password, chat, names) open a headset keyboard by themselves:
+SteamVR's keyboard on SteamVR, WayVR's keyboard on Monado/WiVRn when a current WayVR
+is running, otherwise the game's own on-screen keys (`[Menu] VrKeyboard` in
+`SS2VR.ini`).
+
 ## Settings
 
 In VR, open **VR options** from the weapon wheel's options bubble or the button under
