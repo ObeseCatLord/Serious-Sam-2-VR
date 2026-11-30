@@ -38,6 +38,15 @@ inline std::string addressKey(uint32_t ip, uint32_t port) {
     std::snprintf(text, sizeof text, "%u.%u.%u.%u:%u", ip >> 24, (ip >> 16) & 255u, (ip >> 8) & 255u, ip & 255u, port);
     return text;
 }
+// The join's address. The server list sets only the SteamID (Sam2Game 1CB1B0):
+// the engine's address globals keep an earlier join's (Specify Server, +connect,
+// a bundle's next-launch server), so a listed server's own address wins.
+struct Endpoint {
+    uint32_t ip = 0, port = 0;
+};
+inline Endpoint joinEndpoint(bool listed, Endpoint listing, Endpoint globals) {
+    return listed && listing.ip && listing.port ? listing : globals;
+}
 inline std::string steamKey(uint64_t id) {
     if (!id) return {};
     char text[32];

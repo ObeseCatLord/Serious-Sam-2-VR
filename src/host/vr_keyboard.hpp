@@ -11,6 +11,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <string>
 #include <windows.h>
@@ -64,10 +65,32 @@ struct OpenVrKeyboard {
         if (!wide.empty() && wide.back() != L'\\' && wide.back() != L'/') wide += L'\\';
         return wide;
     }
+    // A marker beside the host spans the first OpenVR calls (start, the first
+    // show and event poll). A host that died there leaves it: later hosts keep
+    // SteamVR's keyboard off (the game's own keys instead) rather than restart into
+    // the same crash while the field is still focused. Deleting the file retries.
+    std::wstring marker;
+    bool markerHeld = false;
+    void releaseMarker() { if (markerHeld) { DeleteFileW(marker.c_str()); markerHeld = false; } }
     bool start() {
         if (overlay) return true;
         if (failed) return false;
         failed = true; // Until every step succeeds; not retried.
+        wchar_t module[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, module, MAX_PATH);
+        marker = module;
+        marker.resize(marker.find_last_of(L"\\/") + 1);
+        marker += L"steamvr-keyboard.starting";
+        if (GetFileAttributesW(marker.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            log("SteamVR keyboard: off (a host stopped while starting it before; delete Bin/SS2VR/steamvr-keyboard.starting to try again)");
+            return false;
+        }
+        if (FILE *file = _wfopen(marker.c_str(), L"wb")) { std::fclose(file); markerHeld = true; }
+        if (!startClient()) { releaseMarker(); return false; }
+        failed = false;
+        return true;
+    }
+    bool startClient() {
         const std::wstring root = clientPath();
         for (const wchar_t *relative : {L"bin\\vrclient_x64.dll", L"bin\\win64\\vrclient_x64.dll"})
             if (!client && !root.empty()) client = LoadLibraryW((root + relative).c_str());
@@ -84,7 +107,6 @@ struct OpenVrKeyboard {
         const int created = slot<int(__cdecl *)(void *, const char *, const char *, uint64_t *)>(overlay, 1)(
             overlay, "ss2vr.textentry", "SS2VR keyboard", &handle);
         if (created) { char m[96]; std::snprintf(m, sizeof m, "SteamVR keyboard: CreateOverlay failed (EVROverlayError %d)", created); log(m); overlay = nullptr; return false; }
-        failed = false;
         log("SteamVR keyboard: OpenVR overlay client ready (IVROverlay_028)");
         return true;
     }
@@ -113,6 +135,7 @@ struct OpenVrKeyboard {
     // Keys typed since the last call; closed: the user closed the keyboard.
     template <class Put> void events(Put &&put, bool &closed) {
         if (!overlay) return;
+        struct Release { OpenVrKeyboard &k; ~Release() { k.releaseMarker(); } } release{*this}; // After the first poll.
         alignas(8) uint8_t event[64];
         for (int n = 0; n < 64 && slot<bool(__cdecl *)(void *, uint64_t, void *, uint32_t)>(overlay, 48)(overlay, handle, event, 64); ++n) {
             uint32_t type = 0;
@@ -282,20 +305,26 @@ public:
             wayvr.pendingSince = 0;
         }
         bool closed = false;
-        te::KeyEvent keys[64];
-        size_t count = 0;
-        openvr.events([&](te::KeyEvent e) { if (count < 64) keys[count++] = e; }, closed);
-        if (count || closed) {
+        openvr.events([&](te::KeyEvent e) { if (pending.size() < 512) pending.push_back(e); }, closed);
+        if (!active && !shownGeneration) pending.clear(); // The field went away.
+        if (!pending.empty() || closed) {
             Lock lock(channel, 20);
             if (!lock) return;
             auto &t = channel.shared->text;
-            for (size_t i = 0; i < count; ++i) t.keys[t.keyWrite++ % TextEntryRing] = te::packKey(keys[i]);
+            // The game takes one key a frame: never more than the ring holds ahead of it.
+            while (!pending.empty() && t.keyWrite - t.keyRead < TextEntryRing) {
+                t.keys[t.keyWrite++ % TextEntryRing] = te::packKey(pending.front());
+                pending.pop_front();
+            }
             if (closed) { t.closedGeneration = openvr.generation; closedGeneration = openvr.generation; }
         }
+        // A field gone before WayVR answered "shown": its keyboard goes too.
+        if (wayvr.shown && !active && !wayvr.pendingSince) { wayvr.run("hide"); wayvr.shown = false; }
     }
 private:
     bool steamvr = false, runtimeKnown = false;
     uint32_t shownGeneration = 0, closedGeneration = 0;
+    std::deque<te::KeyEvent> pending; // Typed keys waiting for room in the ring.
     OpenVrKeyboard openvr;
     WayvrKeyboard wayvr;
     void publishStatus(Channel &channel, uint32_t status, uint32_t generation) {

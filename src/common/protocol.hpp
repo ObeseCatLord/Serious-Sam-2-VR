@@ -181,7 +181,9 @@ struct TextEntry {
     // The keyboard the host shows for hostGeneration (a focusGeneration), or that
     // none could be shown (TextKeyboardUnavailable): the game then offers its own
     // key grid. closedGeneration: the user closed the keyboard for that field.
-    uint32_t hostKeyboard = 0, hostGeneration = 0, closedGeneration = 0, reserved[2]{};
+    uint32_t hostKeyboard = 0, hostGeneration = 0, closedGeneration = 0;
+    // Game -> host: keys taken from the ring so far (the host waits for room).
+    uint32_t keyRead = 0, reserved = 0;
 };
 // Shared::error: 0 none, HostErrorFailed, or HostErrorRuntimeStarting (the OpenXR
 // runtime was still starting or had no headset yet: a new host may succeed).

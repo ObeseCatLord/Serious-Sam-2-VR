@@ -214,10 +214,11 @@ Target joinTarget() {
     t.ip = serverAddress ? *serverAddress : 0;
     t.port = serverPort && *serverPort > 0 ? uint32_t(*serverPort) : 0;
     ServerInfo info;
-    if (t.steam && listed(t.steam, info)) {
-        if (!t.ip || !t.port) { t.ip = info.ip; t.port = info.port; }
-        t.name = info.name;
-    }
+    const bool known = t.steam && listed(t.steam, info);
+    if (known) t.name = info.name;
+    const te::Endpoint chosen = te::joinEndpoint(known, {info.ip, info.port}, {t.ip, t.port});
+    t.ip = chosen.ip;
+    t.port = chosen.port;
     return t;
 }
 std::string savedFor(const Target &t) {
@@ -535,14 +536,19 @@ void textPoll() {
                 log("Text entry: headset keyboard for field %u: %s", t.hostGeneration,
                     t.hostKeyboard == TextKeyboardSteamVR ? "SteamVR" : t.hostKeyboard == TextKeyboardWayVR ? "WayVR"
                     : t.hostKeyboard == TextKeyboardUnavailable ? "none available" : "none");
+            if (t.hostKeyboard == TextKeyboardWayVR && (hostKeyboard != TextKeyboardWayVR || t.hostGeneration != hostGeneration))
+                log("Text entry: WayVR types into the focused desktop window; the game window %s it",
+                    foregroundGame() ? "has" : "does NOT have");
             hostKeyboard = t.hostKeyboard;
             hostGeneration = t.hostGeneration;
             if (t.keyWrite - keysRead > TextEntryRing) keysRead = t.keyWrite - TextEntryRing;
+            t.keyRead = keysRead;
             while (keysRead != t.keyWrite && !haveKey) {
                 const uint32_t word = t.keys[keysRead % TextEntryRing];
                 ++keysRead;
                 haveKey = field.active() && focusGeneration != enteredGeneration && te::unpackKey(word, key);
             }
+            t.keyRead = keysRead;
         }
     }
     if (!haveKey && field.active() && !field.chat) {

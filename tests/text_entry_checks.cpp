@@ -24,6 +24,12 @@ int main() {
     check(storablePassword("sneed") && !storablePassword("") && !storablePassword("a\nb") &&
           !storablePassword(std::string(256, 'x')), "storable");
 
+    // A listed server's own address wins over the engine's (possibly stale) globals.
+    Endpoint listing{0x81d5a143u, 26600}, globals{0x645c6c52u, 26700};
+    check(joinEndpoint(true, listing, globals).ip == listing.ip && joinEndpoint(true, listing, globals).port == 26600, "listed");
+    check(joinEndpoint(false, listing, globals).ip == globals.ip, "not listed");
+    check(joinEndpoint(true, Endpoint{}, globals).port == 26700, "listed without address");
+
     // Injected key lParam round trip; real key messages are not mistaken for it.
     uint16_t unit = 0;
     check(injectedUnit(injectedLParam('A'), unit) && unit == 'A', "inject A");
