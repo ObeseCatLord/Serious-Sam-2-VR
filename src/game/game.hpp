@@ -42,6 +42,8 @@ void installMainMenuLayout() noexcept;
 bool rideHandlePose(uint32_t ride, float &steer, bool &held) noexcept;
 // bridge.cpp: a level's 2D aspect ([Render] UiAspect).
 void setLevelUiAspect(float aspect) noexcept;
+// bridge.cpp: films on the 16:9 canvas ([Render] WidescreenFilms).
+void setWidescreenFilms(bool enabled) noexcept;
 void setDesktopWorld(bool render) noexcept;
 bool netricsaShown() noexcept; // engine.cpp: Netricsa is open (its controls are player commands).
 bool levelActive() noexcept;

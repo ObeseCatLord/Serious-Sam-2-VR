@@ -106,6 +106,8 @@ inline VrSettings loadSettings(const std::wstring &filename) {
     settings.singlePassInstancing = number(L"Render", L"SinglePassInstancing", 0, 0, 1) >= .5f;
     settings.singlePassLazyState = number(L"Render", L"SinglePassLazyState", 1, 0, 1) >= .5f;
     settings.uiAspect = number(L"Render", L"UiAspect", 16.f / 9, 1.f, 2.5f);
+    settings.stereoWithoutControls = number(L"Render", L"StereoWithoutControls", 1, 0, 1) >= .5f;
+    settings.widescreenFilms = number(L"Render", L"WidescreenFilms", 1, 0, 1) >= .5f;
     settings.refreshRate = profiled(L"Render", L"RefreshRate", 0, 72, 0, 240);
     settings.drawDistance = profiled(L"Render", L"DrawDistance", 2, 1, 1, 4);
     settings.throwStrength = number(L"Throwing", L"Strength", 2.5f, .5f, 5);

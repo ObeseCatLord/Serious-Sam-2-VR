@@ -541,6 +541,9 @@ struct Snapshot {
     // A pause menu over a live level (menuViewFrame): the world goes on rendering in
     // stereo behind it, head tracked, with every control off (ui.gameplay 0).
     bool menuView = false;
+    // Play off for a control reason only (worldViewEligible): the world goes on
+    // rendering in stereo from the head, every control off (ui.gameplay 0), no panel.
+    bool worldView = false;
 };
 // Stationary input-consumption ownership lives beside the copied pose payload.
 // Snapshot publication/reset cannot copy or discard an accounted native level.
@@ -734,6 +737,8 @@ static void pollSettingsFile() {
     settings.scopeIdleMagnification = fresh.scopeIdleMagnification;
     settings.immersiveSwimming = fresh.immersiveSwimming;
     settings.instantRides = fresh.instantRides;
+    settings.stereoWithoutControls = fresh.stereoWithoutControls;
+    settings.widescreenFilms = fresh.widescreenFilms;
     settings.creatureHandAim = fresh.creatureHandAim;
     settings.rideHeadPitch = fresh.rideHeadPitch;
     settings.gripTurnRateDegrees = fresh.gripTurnRateDegrees;
@@ -947,6 +952,15 @@ static bool trackingEligible(void *p, bool pausedView = false) {
            (singlePlayer() || multiplayer::server() || multiplayer::negotiatedLocal()) && isAlive(p) &&
            (pausedView || (!isNetricsa(p) && !menus::active())) && !cinematicCameraActive() && readNativeRider(p, rider) &&
            (rider.seated() || (rider.handheld() && !thirdPerson(p)));
+}
+// Play off only for reasons that concern control, not the view: 3 the co-op server's
+// VR lease (a client's ack older than 500 ms after a hitch, or renegotiating), 9 a
+// ride's mount or dismount animation (a co-op client gets the game's animation, its
+// instant transitions are host-only), 10 the game's third-person flag. The headset
+// keeps the stereo world from the head then ([Render] StereoWithoutControls).
+constexpr unsigned ViewOnlyIneligibility = 1u << 3 | 1u << 9 | 1u << 10;
+static bool viewEligible(void *p) {
+    return settings.stereoWithoutControls && p && !(trackingIneligibility(p) & ~ViewOnlyIneligibility);
 }
 static bool trackingAnchor(void *p, Pose &out) {
     if (!trackingEligible(p))
@@ -1965,6 +1979,7 @@ static void publishSnapshot(const Snapshot &s) {
         channel.shared->ui = s.ui;
         if (!s.ui.gameplay && rideTransitionHold) channel.shared->ui.gameplay = GameplayHold; // Host: hold the world.
         if (s.menuView) channel.shared->ui.gameplay = GameplayMenuView; // Host: the world behind the menu.
+        else if (s.worldView) channel.shared->ui.gameplay = GameplayView; // Host: the world, no controls.
         for (int h = 0; h < 2; ++h)
             channel.shared->ui.fireSequence[h] = fireFeedback[h].load(std::memory_order_relaxed);
         channel.shared->ui.damageSequence = damageFeedback.load(std::memory_order_relaxed);
@@ -2567,6 +2582,14 @@ static bool menuViewEligible(void *p, const Snapshot &s, const Input &input, con
            s.interruption.permits(input, GetTickCount64(), s.inputProducer) && trackingEligible(p, true) &&
            nativeRiderCurrent(p, rider) && validTrackingEpoch(s.generation);
 }
+// The stereo world without controls outside menus (viewEligible): checked like the
+// menu view, for the same player, input and rider.
+static bool worldViewEligible(void *p, const Snapshot &s, const Input &input, const RiderIdentity &rider,
+                              bool riderValid) {
+    return riderValid && s.initialized && fresh(input) &&
+           s.interruption.permits(input, GetTickCount64(), s.inputProducer) && viewEligible(p) &&
+           nativeRiderCurrent(p, rider) && validTrackingEpoch(s.generation);
+}
 static uint64_t lastUpdateTick = 0; // Main thread: the simulation's last snapshot update.
 static bool scopeEyeAligned(unsigned hand, uint32_t weapon, uint64_t now); // Scope by eye (below).
 static void update(void *p) {
@@ -2723,6 +2746,17 @@ static void update(void *p) {
         log("Backdrop player tracking origin taken");
     }
     s.menuView = !enabled && menuViewEligible(p, s, input, rider, riderValid);
+    s.worldView = !enabled && !s.menuView && worldViewEligible(p, s, input, rider, riderValid);
+    {
+        static bool lastView = false;
+        static unsigned viewLogs = 0;
+        if (s.worldView != lastView && viewLogs < 200) {
+            ++viewLogs;
+            log("Stereo view without controls %s (reasons=0x%x)", s.worldView ? "on" : "off",
+                s.worldView ? trackingIneligibility(p) : 0u);
+        }
+        lastView = s.worldView;
+    }
     s.ui.health = health(p);
     s.ui.armor = armor(p);
     if (enabled && hadHealth && s.ui.health < previousHealth)
@@ -3702,6 +3736,7 @@ bool menuViewFrame() noexcept {
         if (!validTrackingEpoch(s.generation)) return false;
     }
     s.menuView = view;
+    if (view) s.worldView = false;
     if (view) {
         s.input = input;
         s.ui.tickMs = now;
@@ -4831,6 +4866,7 @@ static void invalidateInterruptedInput() noexcept {
     current.zoom[0] = current.zoom[1] = false;
     current.ui.gameplay = 0;
     current.menuView = false;
+    current.worldView = false;
     ReleaseSRWLockExclusive(&snapshotLock);
 }
 static void __fastcall simulationStep(void *simulation, void *) {
@@ -5763,7 +5799,7 @@ static void __fastcall viewPrepare(void *command, void *, const Matrix34 &view, 
 }
 bool headFramePrepared(void* player,const Request& request) noexcept {
     const auto snapshot=copySnapshot();
-    if(!settings.headFade||snapshot.menuView||(!snapshot.rider.handheld()&&!snapshot.rider.seated()))return true;
+    if(!settings.headFade||snapshot.menuView||snapshot.worldView||(!snapshot.rider.handheld()&&!snapshot.rider.seated()))return true;
     if(player!=snapshot.player||simulationThread.load()!=GetCurrentThreadId())return false;
     AcquireSRWLockShared(&laserLock);
     const auto& h=headVolumeObservation;
@@ -5783,7 +5819,7 @@ bool beginStereo(void *p, const Request &request, uint32_t &remoteOwner) {
     eyeHeadClearance={};headVolumeDrawSafe=true;pairHeadNearBits=0;
     eyeSnapshot = copySnapshot();
     if (!nativeFrameIdentity(request, eyeSnapshot.input, eyeSnapshot.generation, eyeSnapshot.initialized,
-                             eyeSnapshot.ui.gameplay || eyeSnapshot.menuView,
+                             eyeSnapshot.ui.gameplay || eyeSnapshot.menuView || eyeSnapshot.worldView,
                              p == eyeSnapshot.player && livePlayer(eyeSnapshot)) ||
         !vrSession(eyeSnapshot))
         return false;
@@ -5818,7 +5854,8 @@ bool beginStereo(void *p, const Request &request, uint32_t &remoteOwner) {
     }
     if (ready) {
         freezeLasers(request);
-        if (settings.headFade && !eyeSnapshot.menuView && (eyeSnapshot.rider.handheld()||eyeSnapshot.rider.seated())) {
+        if (settings.headFade && !eyeSnapshot.menuView && !eyeSnapshot.worldView &&
+            (eyeSnapshot.rider.handheld()||eyeSnapshot.rider.seated())) {
             const Pose head = worldHeadTracking(eyeAnchor,eyeSnapshot.origin,eyeSnapshot.turn,request.input.head);
             HeadVolumeObservation diagnosticSample;
             HeadQueryDiagnostic diagnosticQuery;
@@ -5902,9 +5939,10 @@ bool commitStereo(void *p,const Request &request,Slot &slot,uint32_t remoteOwner
         ++snapshotNativeReadDepth;counted=true;
         AcquireSRWLockShared(&snapshotLock);held=true;
         const bool eligible=nativeFrameIdentity(request,current.input,current.generation,current.initialized,
-            current.ui.gameplay || current.menuView,p==current.player && livePlayer(current)) && vrSession(current) &&
-            eyeSnapshot.rigRevision==current.rigRevision &&
-            fresh(current.input) && trackingEligible(p,current.menuView) && nativeRiderCurrent(p,current.rider) && !weaponPairFault && headVolumeDrawSafe;
+            current.ui.gameplay || current.menuView || current.worldView,p==current.player && livePlayer(current)) && vrSession(current) &&
+            eyeSnapshot.rigRevision==current.rigRevision && fresh(current.input) &&
+            (current.worldView && !current.ui.gameplay ? viewEligible(p) : trackingEligible(p,current.menuView)) &&
+            nativeRiderCurrent(p,current.rider) && !weaponPairFault && headVolumeDrawSafe;
         if(eligible)slot.headClearance=eyeHeadClearance;
         const RideGripRig rig{eyeSnapshot.rider,eyeSnapshot.inputProducer,eyeSnapshot.generation,
             eyeSnapshot.rigRevision,graphicsResourceGeneration(),eyeAnchor,eyeSnapshot.origin,eyeSnapshot.turn};
@@ -9173,7 +9211,8 @@ static bool markerFrameCurrent(void *player, const Request &request, int index) 
     const auto live = copySnapshot();
     return live.rigRevision==eyeSnapshot.rigRevision &&
            live.rider == eyeSnapshot.rider && nativeRiderCurrent(player, eyeSnapshot.rider) &&
-           nativeFrameIdentity(request, live.input, live.generation, live.initialized, live.ui.gameplay || live.menuView,
+           nativeFrameIdentity(request, live.input, live.generation, live.initialized,
+                               live.ui.gameplay || live.menuView || live.worldView,
                                live.player == player && livePlayer(live)) && vrSession(live) && fresh(live.input);
 }
 static bool markerDrawPortCurrent(void *drawPort, const Request &request, WorldMarkerDimensions &out) {
@@ -9457,7 +9496,10 @@ static void __fastcall render(void *p,void *) {
         const bool eligible = samePlayer && trackingEligible(p);
         // A pause menu over the level (menuViewFrame): the stereo view without controls.
         const bool menuView = samePlayer && !eligible && s.menuView && (menus::worldHidden() || netricsa);
-        const bool view = menuView && trackingEligible(p, true);
+        // Play off for a control reason only (a co-op client between VR leases, a
+        // ride's mount animation): the stereo world from the head, no controls.
+        const bool worldView = samePlayer && !eligible && !menuView && s.worldView && viewEligible(p);
+        const bool view = (menuView && trackingEligible(p, true)) || worldView;
         const bool session = (eligible || view) && vrSession(s), currentInput = session && fresh(s.input);
         static unsigned renderDiagnostics = 0;
         if (s.ui.gameplay && renderDiagnostics < 4) {
@@ -12211,7 +12253,7 @@ static void finishRoomscaleRevision(LocalRoomscaleAttempt& c,bool moved,bool set
             roomscaleFaulted.store(true);nativeInputFailed();
             current.generation=advanceEpochUnlocked();
             current.ui.trackingGeneration=current.generation;
-            current.ui.gameplay=0;current.menuView=false;
+            current.ui.gameplay=0;current.menuView=false;current.worldView=false;
         }
     }
     ReleaseSRWLockExclusive(&snapshotLock);
@@ -13128,6 +13170,7 @@ bool attach(bool headless) {
         // At the front end (startup) the front-end canvas's 16:9 applies instead
         // (bridge followCanvasResolution, set again as the main menu is created).
         setLevelUiAspect(settings.uiAspect);
+        setWidescreenFilms(settings.widescreenFilms);
         installMainMenuLayout();
         auto *aspect = reinterpret_cast<float *>(reinterpret_cast<uintptr_t>(g) + 0x3f9de0);
         if (levelActive()) {

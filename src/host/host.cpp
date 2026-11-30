@@ -3295,7 +3295,8 @@ struct Host {
         const bool fresh = ui.tickMs && now >= ui.tickMs && now - ui.tickMs <= UiFreshMs;
         for (unsigned h = 0; h != 2; ++h) {
             auto &wheel = wheels[h];
-            const bool open = fresh && ui.gameplay && ui.gameplay != GameplayMenuView && ui.wheel[h].open;
+            const bool open = fresh && ui.gameplay && ui.gameplay != GameplayMenuView && ui.gameplay != GameplayView &&
+                              ui.wheel[h].open;
             if (!open) {
                 wheel.reset();
                 continue;
@@ -3589,7 +3590,8 @@ struct Host {
                                 input.primaryInputGeneration[hand]};
     }
     void feedback(const Ui &ui, const Input &input, bool menuVisible, float rumble = 0, uint32_t impacts = 0) {
-        bool valid = !quit && running && hapticsAvailable && ui.gameplay && inputFocused(input) &&
+        // The world without controls (GameplayView) gives no feedback.
+        bool valid = !quit && running && hapticsAvailable && ui.gameplay && ui.gameplay != GameplayView && inputFocused(input) &&
                      input.headValid && !menuVisible && ui.tickMs && GetTickCount64() >= ui.tickMs &&
                      GetTickCount64() - ui.tickMs <= UiFreshMs;
         if (!valid) {
