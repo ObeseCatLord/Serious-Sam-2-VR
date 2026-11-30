@@ -623,8 +623,9 @@ static void gestureRetentionChecks() {
               nearPose(low.grip[1], bodyHandTracking(current.frame.origin, current.frame.turn, right.head, right.grip[1])) &&
               low.gestureSequence[0] == 1000 && low.gestureSequence[1] == 1010 && validatePose(low),
           "both retained G samples use their own raw head/grip against the current origin");
-    auto expired = gesturePose(1200, 0);
-    check(!pending.apply(expired, 1200, fixtureCapture(expired, 1200)) && expired.gesturePulseMask == 2,
+    constexpr uint64_t leftExpiry = 1000 + PendingIntents::ExpiryMs;
+    auto expired = gesturePose(leftExpiry, 0);
+    check(!pending.apply(expired, leftExpiry, fixtureCapture(expired, leftExpiry)) && expired.gesturePulseMask == 2,
           "origin composition never renews either gesture TTL");
     pending.consume(expired.gesturePulseMask);
     auto duplicate = second;
@@ -936,7 +937,7 @@ static void mixedGameplayOwnershipChecks() {
     check(peer.finishInterval(ack) && credits.acknowledge(ack, 11, 22) &&
               !credits.hasOutstandingCapability(11, 22),
           "desktop neutral interval retires the exact transport credit");
-    check(!peer.relayRecipientReady(1000 + MaxPoseAgeMs + 1),
+    check(!peer.relayRecipientReady(1000 + AuthorityPoseAgeMs + 1),
           "desktop relay recipient must remain fresh");
     OrderedPosePolicy occupied;
     check(occupied.validation.bindCapability(11, 22) && occupied.receive(neutral, 1000, ack) &&
@@ -1220,7 +1221,34 @@ int main() {
     check(peer.acceptPose(p, 1010) && peer.physicalFireAllowed(0),
           "new serial while physically released arms hand");
     check(!peer.acceptPose(p, 1020), "sequence is monotonic within a generation");
-    check(peer.fresh(1210) && !peer.fresh(1211), "caller supplied local tick enforces 200ms freshness");
+    check(peer.fresh(1010 + AuthorityPoseAgeMs) && !peer.fresh(1011 + AuthorityPoseAgeMs),
+          "caller supplied local tick enforces the authority freshness window");
+    {
+        // One stop-and-wait cycle on an internet link (V co-op 2026-11-28: 120-250 ms
+        // between poses): a held trigger stays admitted across a late pose.
+        PeerState held{};
+        check(held.bindCapability(11, 22), "held-trigger peer binds");
+        auto released = validPose(1);
+        released.releasedSerial[0] = 6;
+        check(held.acceptPose(released, 1000) && held.physicalFireAllowed(0), "release arms the hand");
+        auto down = validPose(2);
+        down.releasedSerial[0] = 6;
+        manualDown(down, 1);
+        check(held.acceptPose(down, 1150) && (down.fireMask & 1), "press after release fires");
+        auto late = validPose(3);
+        late.releasedSerial[0] = 6;
+        manualDown(late, 1);
+        check(held.acceptPose(late, 1400) && (late.fireMask & 1) && held.physicalFireAllowed(0),
+              "a 250 ms pose gap keeps the held trigger");
+        auto stalled = validPose(4);
+        stalled.releasedSerial[0] = 6;
+        manualDown(stalled, 1);
+        check(held.acceptPose(stalled, 1401 + AuthorityPoseAgeMs) && !(stalled.fireMask & 1) &&
+                  !held.physicalFireAllowed(0),
+              "a stall beyond the lease still needs a new release");
+    }
+    static_assert(AuthorityPoseAgeMs <= CapabilityLeaseMs,
+                  "server authority never outlives the client's own fire lease");
     peer.invalidateTracking();
     p = validPose(3, 2);
     p.validMask = 5;
@@ -1255,7 +1283,7 @@ int main() {
     p.physicalDownMask = p.fireMask = 1;
     p.primaryNeutralSampleMask = uint8_t(HandMask & ~p.physicalDownMask & p.primarySampleEligibleMask);
     p.releasedSerial[0] = 9;
-    check(peer.acceptPose(p, 1700) && !peer.physicalFireAllowed(0),
+    check(peer.acceptPose(p, 1331 + AuthorityPoseAgeMs) && !peer.physicalFireAllowed(0),
           "expired stream requires new physical release");
 
     // Action activity is not inferred from hand tracking. An inactive sample
@@ -1526,7 +1554,7 @@ int main() {
         check(encode(relayMessage, wire) && parse(wire, decoded) == ParseResult::Valid &&
                   decoded.relay.pose.fireMask == ordinaryFire && decoded.relay.pose.pulseMask == 1,
               "Mixed pulse relay survives real wire codec without inventing held fire");
-        check(!relayRig.freeze(3010 + MaxPoseAgeMs + 1, sample, &frozenRelay) &&
+        check(!relayRig.freeze(3010 + AuthorityPoseAgeMs + 1, sample, &frozenRelay) &&
                   !frozenRelay.sequence && !frozenRelay.fireMask && !frozenRelay.pulseMask,
               "Expired interval emits no relay snapshot or pulse");
     }
@@ -1543,7 +1571,7 @@ int main() {
         check(relayRig.receive(historical, 4010, ack), "Historical zoom pulse reaches pending slot");
         if (scenario == 1)
             relayRig.validation.invalidateWeaponGeneration(2, 1);
-        const uint64_t freezeTime = scenario == 2 ? 4010 + MaxPoseAgeMs + 1 : 4010;
+        const uint64_t freezeTime = scenario == 2 ? 4010 + AuthorityPoseAgeMs + 1 : 4010;
         const bool frozen = relayRig.freeze(freezeTime, sample, &frozenRelay);
         if (scenario == 0) {
             relayMessage.relay = {frozenRelay, 99, 7};
@@ -1633,7 +1661,7 @@ int main() {
     check(!blocked.receive(second, 2001, ack) && ack.acceptedSequence == 2 && blocked.pending.sequence == 1 &&
               blocked.validation.lastSequence == 1,
           "full server slot discards exact new token without changing pending validation");
-    check(!blocked.freeze(2201, sample) && blocked.finishInterval(ack) && ack.acceptedSequence == 1,
+    check(!blocked.freeze(2001 + AuthorityPoseAgeMs, sample) && blocked.finishInterval(ack) && ack.acceptedSequence == 1,
           "expired queued snapshot is discarded at native boundary without refreshing its age");
     check(!blocked.receive(second, 2202, ack, false) && ack.acceptedSequence == 2,
           "rate-rejected snapshot explicitly returns its own token");

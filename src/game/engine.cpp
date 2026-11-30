@@ -1429,6 +1429,7 @@ static void suppressHandheld(network::PosePacket &pose) {
     pose.wheelOrEquipBlockedMask |= network::HandMask;
 }
 static bool currentWeaponSample(const multiplayer::Sample &, const multiplayer::Sample &, unsigned);
+static void reportAuthorityShots() noexcept;
 static void authorityStepBody(void *player) {
     if (singlePlayer() || !multiplayer::server())
         return;
@@ -1557,7 +1558,7 @@ static bool currentWeaponSample(const multiplayer::Sample &captured, const multi
     const auto now = GetTickCount64();
     return hand < 2 && captured.valid && live.negotiated && live.valid &&
            captured.avatar == live.avatar && captured.incarnation == live.incarnation &&
-           now >= captured.receivedMs && now - captured.receivedMs <= network::MaxPoseAgeMs &&
+           now >= captured.receivedMs && now - captured.receivedMs <= network::AuthorityPoseAgeMs &&
            network::currentIntentSample(captured.pose, live.pose, hand, live.liveIntentEpoch[hand]);
 }
 static void *livePlayer(const Snapshot &s) {
@@ -4923,6 +4924,7 @@ static void __fastcall entityStep(void *manager, void *) {
                 interval->networkPrepared = !singlePlayer() && multiplayer::server() && multiplayer::beginTick();
                 if (singlePlayer() || multiplayer::server()) allowNativeSprinting();
                 multiplayer::reportDiagnostics();
+                if (!singlePlayer() && multiplayer::server()) reportAuthorityShots();
                 const auto players = multiplayer::activePlayers();
                 const auto snapshot = copySnapshot();
                 // Reserve ALL subjects before any update, freeze or gameplay
@@ -6602,6 +6604,24 @@ static void finishPhysicalWeapon(PhysicalWeaponInvocation &invocation, uint64_t 
         physicalWeapon = !aborted && generation == graphicsResourceGeneration() ? previous : nullptr;
     });
 }
+// Server diagnostics: shots fired by negotiated VR players, how many left from
+// the player's hand, and why the rest kept the native (view) placement. Logged
+// with the 5 s multiplayer summary (reportAuthorityShots).
+static std::atomic<unsigned> authorityShots{0}, authorityHandAimed{0}, authorityIneligible{0}, authorityStale{0};
+static std::atomic<uint64_t> authorityWorstAgeMs{0};
+static void reportAuthorityShots() noexcept {
+    static uint64_t next = 0;
+    static unsigned reported = 0;
+    const uint64_t now = GetTickCount64();
+    if (now < next) return;
+    next = now + 5000;
+    const unsigned shots = authorityShots.load();
+    if (shots == reported) return;
+    reported = shots;
+    log("Multiplayer authority shots=%u handAimed=%u nativeAim: ineligible=%u stale=%u worstPoseAge=%llums",
+        shots, authorityHandAimed.load(), authorityIneligible.load(), authorityStale.load(),
+        (unsigned long long)authorityWorstAgeMs.exchange(0));
+}
 struct MuzzleContext {
     bool accepted = false, authoritative = false;
     RiderIdentity rider;
@@ -6646,6 +6666,13 @@ static MuzzleContext muzzleContext(void *weapon, const Snapshot &s, bool explici
                     context.hand = h;
                     break;
                 }
+            }
+            if (!context.accepted) {
+                const uint64_t now = GetTickCount64();
+                const uint64_t age = now >= value.sample.receivedMs ? now - value.sample.receivedMs : 0;
+                ++(age > network::AuthorityPoseAgeMs ? authorityStale : authorityIneligible);
+                uint64_t worst = authorityWorstAgeMs.load();
+                while (age > worst && !authorityWorstAgeMs.compare_exchange_weak(worst, age)) {}
             }
             return context; // Rejected authority cannot fall through to local tracking.
         }
@@ -6704,6 +6731,7 @@ static Pose *shooting(void *w, Pose *out, PoseGet original, const Snapshot *snap
     withNativeFinally([&] {
         const auto s = nested ? Snapshot{} : (snapshot ? *snapshot : copySnapshot());
         const auto context = nested ? MuzzleContext{} : muzzleContext(w, s, snapshot != nullptr);
+        if (context.authoritative) ++authorityShots;
         if(nested && activeAttachmentObservation)activeAttachmentObservation->nested=true;
         const bool observeAttachment=snapshot && context.accepted && !nested && context.hand==1 &&
             labSniperConfigured && labPreparation->sniperZoom && labOnlineIsolationInstalled() &&
@@ -6772,8 +6800,10 @@ static Pose *shooting(void *w, Pose *out, PoseGet original, const Snapshot *snap
                     // Same measured emitters as the client's own shots and laser.
                     if (const Vec3 *emitter = measuredEmitter(primaryField(w, 0xb4)))
                         target = {normalize(grip.q), grip.p + rotate(normalize(grip.q), *emitter * emitterScale(primaryField(w, 0xb4)))};
-                    if (finite(target))
+                    if (finite(target)) {
                         *out = target;
+                        ++authorityHandAimed;
+                    }
                     return;
                 }
                 Pose body, nativeCamera;
