@@ -19,6 +19,10 @@ void setVoiceSink(VoiceSink sink);
 // Someone to talk to: a client negotiated with its server, or a listen host
 // with at least one negotiated peer.
 bool voiceSession();
+// Name tags: the Steam persona name (sanitized UTF-8) another player's SS2VR
+// client reported, relayed by the server; false when unknown (older builds on
+// either end, no Steam). Any thread.
+bool personaName(uint32_t avatar, char *out, size_t size);
 // Game thread: the local player's packet (client: to the server, which relays
 // it; listen host: to every negotiated peer).
 bool sendVoice(void *localPlayer, network::VoicePacket packet);

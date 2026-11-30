@@ -42,7 +42,7 @@ inline bool eligibleAuthorityMuzzle(const network::PosePacket &pose, const Muzzl
         !b.owner || b.sampleAvatar != b.owner || b.peerAvatar != b.owner || !b.peerIncarnation ||
         b.sampleIncarnation != b.peerIncarnation || !b.handle || b.boundHandle != b.handle ||
         b.currentHandle != b.handle || b.otherHandle == b.handle || b.nowMs < b.receivedMs ||
-        b.nowMs - b.receivedMs > network::MaxPoseAgeMs || b.nativeId < 0 ||
+        b.nowMs - b.receivedMs > network::AuthorityPoseAgeMs || b.nativeId < 0 ||
         pose.nativeWeaponId[b.hand] != b.nativeId)
         return false;
     const uint8_t required = uint8_t(1u | (2u << b.hand));

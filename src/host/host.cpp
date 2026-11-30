@@ -353,6 +353,7 @@ struct Swapchain {
         handle = XR_NULL_HANDLE;
         ownership = {};
         images.clear();
+        lastWritten = SIZE_MAX; // A new chain's images hold nothing yet (the world hold reads it).
         width = height = 0;
     }
     void abandon() noexcept {
@@ -3295,7 +3296,8 @@ struct Host {
         const bool fresh = ui.tickMs && now >= ui.tickMs && now - ui.tickMs <= UiFreshMs;
         for (unsigned h = 0; h != 2; ++h) {
             auto &wheel = wheels[h];
-            const bool open = fresh && ui.gameplay && ui.gameplay != GameplayMenuView && ui.wheel[h].open;
+            const bool open = fresh && ui.gameplay && ui.gameplay != GameplayMenuView && ui.gameplay != GameplayView &&
+                              ui.wheel[h].open;
             if (!open) {
                 wheel.reset();
                 continue;
@@ -3354,8 +3356,11 @@ struct Host {
         return cursorChain.ownership.previousImageAvailable();
     }
     // The cached pair (the last world frame given to the headset) into the backdrop.
-    bool captureBackdrop() {
-        if (!cachedValid || !eye[0].lastTexture() || !eye[1].lastTexture()) return false;
+    // held: the last pair the eye swapchains were given, after the cached pair was
+    // retired (a moment in a level without a new pair: see the world hold below).
+    bool captureBackdrop(bool held = false) {
+        if ((!cachedValid && !(held && lastSubmittedSequence)) || !eye[0].lastTexture() || !eye[1].lastTexture())
+            return false;
         for (unsigned h = 0; h != 2; ++h)
             if (backdrop[h].width != eye[h].width || backdrop[h].height != eye[h].height || !backdrop[h].handle) {
                 if (!drainGpu()) return false;
@@ -3370,7 +3375,9 @@ struct Host {
         }
         backdropRequest = cachedRequest;
         backdropValid = true;
-        log.write("Menu over the level: last world frame held behind it");
+        static unsigned captures = 0;
+        if (++captures <= 64 || captures % 500 == 0)
+            log.write(held ? "Level without a new pair: last world frame held" : "Menu over the level: last world frame held behind it");
         return true;
     }
     void backdropLayer(XrCompositionLayerProjection &layer, std::array<XrCompositionLayerProjectionView, 2> &views,
@@ -3589,7 +3596,8 @@ struct Host {
                                 input.primaryInputGeneration[hand]};
     }
     void feedback(const Ui &ui, const Input &input, bool menuVisible, float rumble = 0, uint32_t impacts = 0) {
-        bool valid = !quit && running && hapticsAvailable && ui.gameplay && inputFocused(input) &&
+        // The world without controls (GameplayView) gives no feedback.
+        bool valid = !quit && running && hapticsAvailable && ui.gameplay && ui.gameplay != GameplayView && inputFocused(input) &&
                      input.headValid && !menuVisible && ui.tickMs && GetTickCount64() >= ui.tickMs &&
                      GetTickCount64() - ui.tickMs <= UiFreshMs;
         if (!valid) {
@@ -3900,7 +3908,6 @@ struct Host {
                             menuLayer(input, menuQuad, cursorQuad, optionsButtonQuad, layers);
                     } else {
                         menuAnchor.reset();
-                        backdropValid = false;
                         wheelLayers(snapshot.ui, input, quadLayers, layers);
                     }
                     optionsLayer(input, optionsQuad, layers);
@@ -3915,6 +3922,20 @@ struct Host {
             // Only the game's own HUD is shown (composited into the stereo pair);
             // there is no substitute panel when a pair arrives without it.
             bool worldPresented = admitFinalWorld(layers, world, input, validViews,views, insetWorld);
+            // A native VR game: in a level (the game says play, held play or the world
+            // without controls) a frame without a new world pair - a co-op stall, a death
+            // view, stereo resources being made - shows the last world frame, world-fixed
+            // and head tracked, never a black or flat view. A presented pair retires it.
+            if (published && !snapshot.menuVisible) {
+                if (worldPresented) backdropValid = false;
+                else if (snapshot.ui.gameplay != GameplayOff && !quit && !api.lossPending && frameState.shouldRender &&
+                         input.focused && input.headValid) {
+                    if (!backdropValid) captureBackdrop(true);
+                    std::vector<const XrCompositionLayerBaseHeader *> held;
+                    backdropLayer(backdropProjection, backdropViews, held);
+                    layers.insert(layers.begin(), held.begin(), held.end());
+                }
+            }
             worldPresented=finalNativeUiLayers(quit,api.lossPending,layers,worldPresented);
             if (worldPresented) {
                 ++submissions;

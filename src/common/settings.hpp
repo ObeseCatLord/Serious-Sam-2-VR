@@ -26,10 +26,23 @@ struct VrSettings {
     bool singlePassLazyState = true;   // Half state kept on the device between consecutive pass draws.
     bool waterMirror = false; // Water reflects a mirrored render of the world (else the surroundings cube, the default).
     float waterMirrorScale = .5f; // That render's size, as a fraction of an eye's.
+    int lensFlares = 1; // In VR: 0 none, 1 only the glow at the light, 2 the game's own (its rings follow the head).
+    float lensFlareStrength = .5f; // In VR: the flares' brightness, 0 to 1 (1 = the game's own).
     int shadowRefreshFrames = 1; // A caster with an unchanged light projection is rendered anew every this many frames.
     bool shadowReuse = true; // Dynamic shadow images rendered once per frame and reused for the second eye.
     bool desktopWorld = false; // Also draw the world into the desktop window on VR frames (costs a third render).
     float uiAspect = 16.f / 9; // Aspect the game lays out its 2D view (menus, HUD, movies) at in VR.
+    // [Render] VrViewOnly: a native VR game - once VR runs, the headset never shows the
+    // game's flat frame in place of the world. Play off for a control reason only (a
+    // co-op client between VR leases, a ride's mount animation, a third-person flag)
+    // keeps the stereo world from the head with the controls off; any other moment in a
+    // level without a stereo view (a death view, a stall) holds the last world frame.
+    // Only what the game shows instead of its world (menus, films, Netricsa, cinematic
+    // cameras, the front end) is shown, on a world-fixed panel. 0: the old flat frames.
+    bool vrViewOnly = true;
+    // [Render] WidescreenFilms: pre-rendered films are drawn on the 16:9 canvas (as on a
+    // desktop screen) instead of stretched over the square eye canvas.
+    bool widescreenFilms = true;
     // Low-spec profile (Steam Frame and other ARM64 machines running the game under
     // emulation): lower defaults and the game's costly effects off (see LowSpec).
     bool lowSpec = false;
@@ -95,6 +108,8 @@ struct VrSettings {
     bool physicalMelee = false; // Unique-saw single-player integration gate.
     bool headFade = false;
     bool remoteHeadTracking = true;
+    // [Multiplayer] Nametags: names over other players' heads, with a mic while they talk.
+    bool nametags = true;
     float headRadius = .12f, headClearanceMargin = .05f;
     Pose gripOffset[WeaponCount];
     // Hand-held weapon model scale: [Weapons] Scale (0 = automatic, matching the

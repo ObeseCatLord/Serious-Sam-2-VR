@@ -20,6 +20,7 @@
 #include "hud_wrist.hpp"
 #include "single_pass.hpp"
 #include "water_mirror.hpp"
+#include "../common/screen_grab.hpp"
 #include "env_probe.hpp"
 #include "common/env_probe.hpp"
 #include "scope_gpu.hpp"
@@ -1965,17 +1966,33 @@ static HRESULT WINAPI stretch(IDirect3DDevice9 *d, IDirect3DSurface9 *source, co
                               IDirect3DSurface9 *target, const RECT *targetRect,
                               D3DTEXTUREFILTERTYPE filter) {
     scopeGpuOutput(d);
-    // The engine's whole-screen copies (bloom's source, the water's screen image)
-    // during the single pass come from the double-wide target: both eyes side by
-    // side, which every eye then showed squeezed into its own view (a faint
-    // second scene split at each eye's centre, fixed to the head). One eye's
-    // half is copied instead; blurred glow tolerates the other eye's image.
+    // The engine's screen copies (bloom's source, the water's image of what lies
+    // under it, haze, glass) during the single pass come from the double-wide
+    // target: both eyes side by side, which every eye then showed squeezed into
+    // its own view (a faint second scene split at each eye's centre, fixed to the
+    // head). One eye's half is copied instead (common/screen_grab.hpp). The
+    // engine also copies only an object's screen rectangle: that is the left
+    // eye's pixels as asked, and the same rectangle of the right eye's half
+    // belongs in the grab's twin. (Until V1071 only whole-screen copies had a
+    // twin: the right eye saw those objects filled with a rectangle of the left
+    // eye's view, which moved with the head.)
+    // Lab (SS2VR_LAB_GRAB_PARTS=0): rectangle copies as before, to compare;
+    // =2: their twins are never filled, which shows the neutral image in their place.
+    static const wchar_t labPartsMode = [] { wchar_t v[2]{}; return GetEnvironmentVariableW(L"SS2VR_LAB_GRAB_PARTS", v, 2) == 1 ? v[0] : L'1'; }();
+    static const bool labParts = labPartsMode != L'0';
+    const bool labUnfilled = labPartsMode == L'2' && sourceRect;
     RECT half{};
-    if (activeEye >= 0 && !sourceRect && width && height) {
+    screen_grab::Plan plan{};
+    bool perEye = false;
+    const bool tracked = labParts || !sourceRect;
+    if (activeEye >= 0 && width && height && tracked) {
         D3DSURFACE_DESC desc{};
         IDirect3DSurface9 *resolved = eyeSurface(source);
-        if (resolved && SUCCEEDED(resolved->GetDesc(&desc)) && desc.Width == 2 * width && desc.Height == height) {
-            half = {0, 0, LONG(width), LONG(height)};
+        const screen_grab::Rect asked = sourceRect ? screen_grab::Rect{sourceRect->left, sourceRect->top, sourceRect->right, sourceRect->bottom} : screen_grab::Rect{};
+        if (resolved && SUCCEEDED(resolved->GetDesc(&desc)) &&
+            screen_grab::plan(desc.Width, desc.Height, width, height, sourceRect ? &asked : nullptr, plan)) {
+            perEye = true;
+            half = {plan.left.left, plan.left.top, plan.left.right, plan.left.bottom};
             sourceRect = &half;
         }
     }
@@ -1983,13 +2000,19 @@ static HRESULT WINAPI stretch(IDirect3DDevice9 *d, IDirect3DSurface9 *source, co
         observeUiOutput(d, [&] {
             replay::recordStretch(eyeSurface(source), sourceRect, eyeSurface(target), targetRect, filter);
             return originalStretch(d, eyeSurface(source), sourceRect, eyeSurface(target), targetRect, filter); }, target, false);
-    // The right eye's half into the grab's twin, which the right eye's draws
-    // sample: refraction, haze and glass then show each eye its own image.
-    if (sourceRect == &half && SUCCEEDED(result) && eyeSurface(target) == target) {
-        if (IDirect3DSurface9 *twin = single_pass::grabTwin(d, target)) {
-            const RECT right{LONG(width), 0, LONG(2 * width), LONG(height)};
-            if (FAILED(originalStretch(d, eyeSurface(source), &right, twin, targetRect, filter))) eyeInvalid = true;
+    // The right eye's image of the same copy into the grab's twin, which the
+    // right eye's draws sample. Any other copy into a grab leaves its twin out
+    // of date: no eye is shown that grab until a copy fills both again.
+    if (SUCCEEDED(result) && target && eyeSurface(target) == target && tracked) {
+        bool filled = false;
+        if (perEye) {
+            if (IDirect3DSurface9 *twin = single_pass::grabTwin(d, target)) {
+                const RECT right{plan.right.left, plan.right.top, plan.right.right, plan.right.bottom};
+                filled = !labUnfilled && SUCCEEDED(originalStretch(d, eyeSurface(source), &right, twin, targetRect, filter));
+                if (!filled && !labUnfilled) eyeInvalid = true;
+            }
         }
+        single_pass::grabCopied(target, filled, half.right - half.left, half.bottom - half.top);
     }
     if ((activeEye >= 0 || scopeScratch) && FAILED(result))
         eyeInvalid = true;
@@ -2005,6 +2028,7 @@ static HRESULT WINAPI readTarget(IDirect3DDevice9 *d, IDirect3DSurface9 *source,
 static HRESULT WINAPI fill(IDirect3DDevice9 *d, IDirect3DSurface9 *target, const RECT *rect, D3DCOLOR color) {
     scopeGpuOutput(d);
     HRESULT result = observeUiOutput(d, [&] { replay::recordFill(eyeSurface(target), rect, color); return originalFill(d, eyeSurface(target), rect, color); }, target, false);
+    if (SUCCEEDED(result) && target && eyeSurface(target) == target) single_pass::grabCopied(target, false, 0, 0);
     if ((activeEye >= 0 || scopeScratch) && FAILED(result))
         eyeInvalid = true;
     return result;
@@ -2333,6 +2357,15 @@ static float levelUiAspect = 16.f / 9;
 void setLevelUiAspect(float aspect) noexcept {
     if (std::isfinite(aspect) && aspect > .3f && aspect < 4.f) levelUiAspect = aspect;
 }
+// Pre-rendered films (Sam2Game 233350) draw their frame as a 640x480 ortho quad over
+// the whole current drawport, whatever its aspect; their subtitles go in a 4:3 box
+// (230940: ForceAspectRatio 1.333). On the square eye canvas the film (640x368, ~16:9)
+// came out squeezed into a square panel. A film on top switches the canvas to the
+// front end's 16:9, where it is drawn exactly as on a desktop screen.
+static std::atomic<bool> widescreenFilms{true};
+void setWidescreenFilms(bool enabled) noexcept { widescreenFilms.store(enabled, std::memory_order_relaxed); }
+static std::atomic<bool> vrViewOnly{true};
+void setVrViewOnly(bool enabled) noexcept { vrViewOnly.store(enabled, std::memory_order_relaxed); }
 static int32_t *pixResWidth = nullptr, *pixResHeight = nullptr;
 static int32_t userPixRes[2]{};
 static bool pixResFollowing = false;
@@ -3704,12 +3737,19 @@ static void presentBody(IDirect3DDevice9 *d) {
         // 16:9 canvas and is shown whole, exactly as on a desktop screen (its
         // 640x480 menus stretched over it, its title art at 16:9). A level gets the
         // eye-sized canvas. Switched after a second in the new state (no flapping
-        // through a load).
-        static bool level = false;
+        // through a load). A film in a level ([Render] WidescreenFilms) is front-end
+        // content: the canvas follows it at once, both ways (a second on the square
+        // canvas showed the film squeezed, and after it a second of flat play).
+        static bool level = false, film = false;
         static uint64_t since = 0;
         const uint64_t now = GetTickCount64();
-        const bool active = levelActive();
-        if (active != level) {
+        const bool movie = widescreenFilms.load(std::memory_order_relaxed) && menus::movieOnTop();
+        const bool active = levelActive() && !movie;
+        if (movie != film) {
+            film = movie;
+            level = active;
+            since = 0;
+        } else if (active != level) {
             if (!since) since = now;
             if (now - since > 1000) { level = active; since = 0; }
         } else since = 0;
@@ -3720,14 +3760,31 @@ static void presentBody(IDirect3DDevice9 *d) {
     // The world live behind a pause menu or Netricsa (GameplayMenuView) is not play:
     // the flat frame (Netricsa's panel) is still shown. Neither is the world behind a
     // film: a network game keeps rendering it while a level film plays in front.
+    const bool inLevel = levelActive();
+    const bool movieOnTop = menus::movieOnTop();
     bool gameplay = ui.gameplay && ui.gameplay != GameplayMenuView && now >= ui.tickMs && now - ui.tickMs < 250 &&
-                    !menus::movieOnTop();
+                    !movieOnTop;
     const bool nativeMenu = menus::active();
-    // Every frame the stereo world path cannot own is presented on the flat
-    // screen: menus, loading, pre-rendered movies, cinematic cameras, Netricsa,
-    // death views, and gameplay without stereo resources. Only native menus
-    // accept pointer interaction; Confirm/Back keys work for all of them.
-    const bool menuVisible = nativeMenu || !gameplay || !stereoReady;
+    // What the game shows instead of its world: native menus, films, Netricsa, a
+    // cinematic camera, and everything outside a level (front end, loading). Only
+    // these are shown on the flat panel (world-fixed in the headset; over a level,
+    // in front of the last world frame).
+    // The loading screen's "press A to continue" after a load is the game's screen too
+    // (the level is already there, paused behind it): its text is translated as drawn.
+    const bool cinematic = inLevel && cinematicCameraActive();
+    const uint64_t promptSeen = loadingPromptTick.load(std::memory_order_relaxed);
+    const bool loadingPrompt = promptSeen && now >= promptSeen && now - promptSeen < 1000;
+    const bool flatContent = nativeMenu || movieOnTop || netricsaShown() || cinematic || loadingPrompt || !inLevel;
+    // A native VR game ([Render] VrViewOnly): inside a level every other frame is the
+    // world, and the headset never gets the flat game frame in its place - not in a
+    // co-op stall or VR-lease renegotiation, a ride's animation, a death view, or
+    // while stereo resources are being made. The engine renders it in stereo from the
+    // head without controls (GameplayView) where it can and otherwise has the host
+    // hold the last world frame (GameplayHold). The desktop mirror window still shows
+    // the game's own frame. Off: such frames are shown flat, as before.
+    // Only native menus accept pointer interaction; Confirm/Back keys work for all.
+    const bool menuVisible = vrViewOnly.load(std::memory_order_relaxed) ? flatContent :
+                             nativeMenu || !gameplay || !stereoReady;
     autoContinue(nativeMenu, nativeMenu || !gameplay, now);
     static unsigned diagnostics = 0, previousClassification = ~0u;
     const unsigned classification = unsigned(nativeMenu) | (unsigned(gameplay) << 1) | (unsigned(stereoReady) << 2);
@@ -3746,6 +3803,28 @@ static void presentBody(IDirect3DDevice9 *d) {
     if (indexHands && nativeMenu)
         for (auto &b : navigation.buttons) b &= ~uint32_t(Menu);
     MenuAction action = menuNavigation.sample(navigation, menuVisible, valid, menus::pointerAvailable());
+    {
+        // Diagnostics: native menu commands and the pointer are applied in the
+        // game's own menu input poll (menus). A native menu up while that poll does
+        // not run takes no controller input at all; say so, with window focus.
+        // The poll runs only while a menu exists, so it is judged from 1 s after
+        // the menu appeared: no poll since then is a stall.
+        static unsigned stalls = 0;
+        static uint64_t menuSince = 0;
+        static bool reported = false;
+        const bool up = nativeMenu && !menus::movieOnTop();
+        if (!up) { menuSince = 0; reported = false; }
+        else if (!menuSince) menuSince = now;
+        const uint64_t polled = menus::lastPollMs();
+        if (up && valid && !reported && now - menuSince > 1000 && polled < menuSince) {
+            reported = true;
+            if (stalls < 16) {
+                ++stalls;
+                log("Menu input poll not run in the %llu ms a native menu has been up (foreground=%d focus=%u)",
+                    static_cast<unsigned long long>(now - menuSince), int(foregroundGame()), unsigned(input.focused));
+            }
+        }
+    }
     // The weapon wheel's menu bubble opens the pause menu exactly as Menu does.
     if (wheelMenuRequested(now) && action == MenuAction::None && valid && !menuVisible)
         action = MenuAction::Back;
@@ -3850,44 +3929,46 @@ static void presentBody(IDirect3DDevice9 *d) {
     const auto generation = resourceGeneration.load(std::memory_order_acquire);
     const uint32_t copyWidth = width, copyHeight = height;
     IDirect3DSurface9 *backbuffer = nullptr;
-    // The game letterboxes its 2D view to gfx_fAspectRatio inside the (eye-
-    // sized) canvas; the flat screen shows only that band, at its own aspect.
-    // Its menus are drawn over the whole canvas (a 4:3 box filling the square
-    // eye canvas): the band cut off their top and bottom, so a native menu shows
-    // the whole canvas (the pointer maps image -> canvas either way).
-    // Native menus lay out a 640x480 (4:3) space stretched over the whole canvas
-    // (V481/V482: the cursor spans its full width and height), so on the square
-    // eye canvas they looked squeezed: their image is the canvas scaled to 4:3.
-    // Other flat frames (Netricsa, in-engine cutscenes, loading) are drawn over
-    // the whole canvas too (V780: the HUD, Netricsa and subtitles reach its
-    // edges; the 16:9 band cut them): all of it is copied, and cropped to that
-    // band below only when everything outside the band is black (letterbox bars).
+    // The game is a 16:9 game: everything it draws as its screen - its menus (a
+    // 640x480 layout space stretched over the whole drawport), the main menu and
+    // title (laid out for 16:9), Netricsa, films (a 640x480 quad over the whole
+    // drawport) and loading screens - fills the canvas and is meant for a 16:9
+    // screen, as on a desktop. On the square eye canvas that image is the screen
+    // squeezed, so it is published at the screen's 16:9 from the first frame on
+    // any canvas. (It used to be widened to 4:3 off the 16:9 front-end canvas, on
+    // the mistaken idea that the menus are a 4:3 design: every return to the front
+    // end showed a 4:3 panel for the second the canvas stayed square, and under the
+    // menu backdrop the whole time - host 1440x1080, then 1920x1080.)
+    // The world's own frames shown flat (a cinematic camera) are drawn letterboxed
+    // to gfx_fAspectRatio (16:9) inside the canvas: cropped to that band when the
+    // rest is black, else the canvas as drawn (the HUD and subtitles reach its edges,
+    // V780).
+    const bool netricsaPanel = !nativeMenu && netricsa && inLevel;
+    const bool screen = nativeMenu || netricsaPanel || movieOnTop || loadingPrompt || !inLevel;
     const UiBand source{0, 0, copyWidth, copyHeight};
-    const UiBand letterbox = nativeMenu ? source : uiBand(copyWidth, copyHeight);
+    const UiBand letterbox = screen ? source : uiBand(copyWidth, copyHeight);
     // Over a level (the pause menu, Netricsa) the headset shows the world behind
     // this panel. The pause menu was drawn without the world (menus::worldHidden):
     // its black around the menu is transparent (keyed in the host). Netricsa is drawn over the
     // world: its panel alone is shown (its layout spans 8-92% x 14-86% y of the canvas).
-    const bool netricsaPanel = !nativeMenu && netricsa && levelActive();
+    // Any other panel in a level (a film, a cinematic camera) is shown in front of the
+    // last world frame too, never in a black void.
     const bool keyed = nativeMenu && menus::worldHidden();
-    const uint32_t overlay = (keyed || netricsaPanel ? MenuOverLevel : 0u) | (keyed ? MenuKeyed : 0u) |
+    const bool overLevel = keyed || netricsaPanel || (inLevel && !backdrop::active());
+    const uint32_t overlay = (overLevel ? MenuOverLevel : 0u) | (keyed ? MenuKeyed : 0u) |
                              (netricsaPanel ? MenuAlpha : 0u);
+    // The image is at most 1920x1080 (all a ~2 m panel resolves) and must fit the
+    // canvas-sized pixel buffer.
     const auto scaled = [&](float sourceWidth, uint32_t &w, uint32_t &h) {
-        const float fit = std::min({1.f, 1920.f / std::max(1.f, sourceWidth), 1080.f / float(std::max(1u, source.height))});
+        float fit = std::min({1.f, 1920.f / std::max(1.f, sourceWidth), 1080.f / float(std::max(1u, source.height))});
+        const float area = sourceWidth * float(source.height) * fit * fit, room = float(copyWidth) * float(copyHeight);
+        if (area > room) fit *= std::sqrt(room / area) * .999f;
         w = std::max(2u, uint32_t(sourceWidth * fit)) & ~1u;
         h = std::max(2u, uint32_t(float(source.height) * fit)) & ~1u;
     };
     uint32_t outWidth = 0, outHeight = 0;
-    // The front end's 16:9 canvas is shown as it is, like a desktop screen.
-    const bool frontEndCanvas = copyWidth == MenuCanvasWidth && copyHeight == MenuCanvasHeight;
-    // Netricsa is laid out for 4:3 over the whole canvas too (its round logo came
-    // out 1.55 times taller than wide on the 1344x1512 eye canvas): widened alike.
-    scaled((nativeMenu || netricsaPanel) && !frontEndCanvas ? float(source.height) * 4.f / 3.f : float(source.width),
+    scaled(screen ? float(source.height) * float(MenuCanvasWidth) / float(MenuCanvasHeight) : float(source.width),
            outWidth, outHeight);
-    // The scaled image must fit the canvas-sized pixel buffer. (Bounding the
-    // unscaled 4:3 width instead left every eye canvas, all narrower than 4:3,
-    // at the canvas aspect: 1344x1512 was still published as 960x1080.)
-    if (uint64_t(outWidth) * outHeight > uint64_t(copyWidth) * copyHeight) scaled(float(source.width), outWidth, outHeight);
     withNativeFinally([&] {
         if (FAILED(sourceBackbuffer(&backbuffer))) return;
         if (menuScaledWidth != outWidth || menuScaledHeight != outHeight || !menuScaled || !menuScaledRead) {

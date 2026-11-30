@@ -5,6 +5,7 @@
 #include "common/voice.hpp"
 #include "game.hpp"
 #include "native_finally.hpp"
+#include "native_memory.hpp"
 #include <array>
 #include <atomic>
 #include <bcrypt.h>
@@ -93,6 +94,13 @@ struct Peer : network::OrderedPosePolicy {
     uint64_t rateStart = 0, lastRelay = 0;
     unsigned rateCount = 0;
     ss2vr::voice::Admission voice; // Per-source voice budget and duplicates.
+    // Name tags: this peer's Identity (its Steam account), and the recipient
+    // server nonce each other slot was last sent it under (IdentityRelay).
+    network::Identity identity{};
+    bool identified = false;
+    uint64_t identitySerial = 0;
+    std::array<uint64_t, 18> identitySentNonce{}, identitySentSerial{};
+    uint64_t identitySentMs = 0;
     void resetForCapability(uint32_t nextBrain, uint32_t nextAvatar) noexcept {
         const bool owned = retainGameplayOwnership(brain, avatar, nextBrain, nextAvatar);
         *this = {};
@@ -115,6 +123,11 @@ static std::array<Peer, 18> peers;
 // the log every 5 s (reportDiagnostics) so a session's traffic is visible.
 static std::atomic<unsigned> seenHello{0}, seenPose{0}, seenVoice{0}, seenAck{0}, seenRelay{0}, seenVoiceRelay{0},
     sentHello{0}, sentPose{0}, sentVoice{0};
+// Server: time between Poses arriving from one slot (the client sends its next
+// Pose only after the ACK of the last one). The worst gap is reset per summary.
+static std::array<uint64_t, 18> lastPoseArrival{};
+static std::atomic<unsigned> poseGapsOver200{0}, poseGapsOverLease{0};
+static std::atomic<uint64_t> worstPoseGap{0};
 static network::PosePacket lastRelayPose{};
 static uint32_t lastRelayAvatar = 0;
 // Voice path diagnostics (reportVoice): where packets go or are dropped.
@@ -144,6 +157,7 @@ struct Local {
     bool hasLatest = false;
     uint64_t inputSequence = 0;
     IntentInputBoundary intentBoundary[2];
+    uint64_t identityServerNonce = 0, lastIdentity = 0; // Identity sent under this capability.
 };
 static Local local;
 // Existing Local/Pending owners only. Preserve all native consumption tokens;
@@ -185,6 +199,41 @@ struct Remote {
     network::ObserverGestureIntents gestures;
 };
 static std::array<Remote, 18> remotes;
+// Client: other players' Identity (IdentityRelay), by local avatar handle.
+struct Persona {
+    uint32_t avatar = 0, incarnation = 0;
+    network::Identity identity{};
+};
+static std::array<Persona, 18> personas;
+static uint64_t nextIdentitySerial = 0;
+// The local Steam account (steam_api.dll's SteamUser/SteamFriends, the same
+// interfaces Engine.dll logs "Steam account" with at startup): SteamID64 via
+// ISteamUser::GetSteamID (slot 2, sret) and ISteamFriends::GetPersonaName
+// (slot 0). False without Steam.
+static bool localSteamIdentity(network::Identity &out) {
+    using SteamInterface = void *(__cdecl *)();
+    static const auto steamUser = loadProc<SteamInterface>(GetModuleHandleW(L"steam_api.dll"), "SteamUser");
+    static const auto steamFriends = loadProc<SteamInterface>(GetModuleHandleW(L"steam_api.dll"), "SteamFriends");
+    void *user = steamUser ? steamUser() : nullptr;
+    void *friends = steamFriends ? steamFriends() : nullptr;
+    uint64_t id = 0;
+    if (user && readableMemory(*static_cast<void **>(user), 12)) {
+        using GetSteamId = uint64_t *(__thiscall *)(void *, uint64_t *);
+        reinterpret_cast<GetSteamId>((*static_cast<void ***>(user))[2])(user, &id);
+    }
+    std::string name;
+    if (friends && readableMemory(*static_cast<void **>(friends), 4)) {
+        using GetPersonaName = const char *(__thiscall *)(void *);
+        const char *text = reinterpret_cast<GetPersonaName>((*static_cast<void ***>(friends))[0])(friends);
+        size_t n = 0;
+        while (text && n < 256 && readableMemory(text + n, 1) && text[n]) ++n;
+        if (text) name = sanitizePersona(std::string_view(text, n));
+    }
+    if (!id && name.empty()) return false;
+    out.steamId = id;
+    out.assign(name);
+    return true;
+}
 static uint64_t nonce() {
     uint64_t result = 0;
     if (BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(&result), sizeof(result),
@@ -312,10 +361,13 @@ static bool send(uint32_t brain, const network::Message &message, bool reliable,
 static void resetLocal() {
     local = {};
     remotes = {};
+    personas = {};
 }
 static void resetPeer(int slot) {
     if (slot >= 0 && slot < int(peers.size()))
         peers[slot] = {};
+    if (slot >= 0 && slot < int(lastPoseArrival.size()))
+        lastPoseArrival[size_t(slot)] = 0; // A new player's first Pose is not a gap.
 }
 static bool sendPeerAck(void *server, int slot, uint32_t brain, uint32_t incarnation,
                         const network::Ack &token) {
@@ -441,6 +493,13 @@ static bool receiveServer(void *server, void *rpc, bool reliableTransport) {
             reply = peer.validation.clientNonce == message.hello.nonce && peer.validation.serverNonce != 0;
         } else if (message.kind == network::Kind::Pose && reliableTransport) {
             ++seenPose;
+            if (auto &last = lastPoseArrival[size_t(slot) % lastPoseArrival.size()]; last && now >= last) {
+                const uint64_t gap = now - last;
+                if (gap > 200) ++poseGapsOver200;
+                if (gap > network::AuthorityPoseAgeMs) ++poseGapsOverLease;
+                if (gap > worstPoseGap.load()) worstPoseGap.store(gap);
+            }
+            lastPoseArrival[size_t(slot) % lastPoseArrival.size()] = now;
             if (now - peer.rateStart >= 1000) {
                 peer.rateStart = now;
                 peer.rateCount = 0;
@@ -448,6 +507,15 @@ static bool receiveServer(void *server, void *rpc, bool reliableTransport) {
             // Discard ACKs name the submitted capability, including retired ones;
             // they return credit without reviving that capability on either peer.
             reply = !receivePeer(peer, message.pose, now, ack.ack, ++peer.rateCount <= 40);
+        } else if (message.kind == network::Kind::Identity && peer.validation.serverNonce &&
+                   message.identity.clientNonce == peer.validation.clientNonce &&
+                   message.identity.serverNonce == peer.validation.serverNonce) {
+            if (!peer.identified || peer.identity.steamId != message.identity.steamId ||
+                peer.identity.view() != message.identity.view()) {
+                peer.identity = message.identity;
+                peer.identified = true;
+                peer.identitySerial = ++nextIdentitySerial; // Relayed again to everyone.
+            }
         } else if (message.kind == network::Kind::Voice && peer.validation.serverNonce &&
                    message.voice.clientNonce == peer.validation.clientNonce &&
                    message.voice.serverNonce == peer.validation.serverNonce) {
@@ -582,7 +650,7 @@ static void executeClientBody(void *unusedThis, int h, uint32_t brain, int j, in
                 ++seenAck;
                 const uint64_t now = GetTickCount64();
                 if (local.credits.acknowledge(message.ack, local.clientNonce, local.serverNonce,
-                                             !local.serverNonce || now - local.lastAck <= 500)) {
+                                             !local.serverNonce || now - local.lastAck <= network::CapabilityLeaseMs)) {
                     if (!message.ack.intentEpoch[0] || !message.ack.intentEpoch[1]) {
                         return; // Retired/exhausted metadata can retire credit, never grant a lease.
                     }
@@ -616,6 +684,23 @@ static void executeClientBody(void *unusedThis, int h, uint32_t brain, int j, in
                 }
             } else if (message.kind == network::Kind::VoiceRelay) {
                 ++voiceRelayNonce;
+            }
+            if (message.kind == network::Kind::IdentityRelay && local.serverNonce &&
+                message.identityRelay.identity.clientNonce == local.clientNonce &&
+                message.identityRelay.identity.serverNonce == local.serverNonce) {
+                using MapEntity = int(__thiscall *)(void *, uint32_t, uint32_t *);
+                auto table = *reinterpret_cast<void ***>(client);
+                auto mapper = reinterpret_cast<MapEntity>(table[0xc8 / 4]);
+                uint32_t mapped[3]{};
+                if (mapper(client, message.identityRelay.subjectAvatar, mapped) >= 0 && resolve(mapped[1]) &&
+                    mapped[1] != local.avatar) {
+                    Persona *slot = nullptr;
+                    for (auto &entry : personas)
+                        if (entry.avatar == mapped[1]) { slot = &entry; break; }
+                    for (auto &entry : personas)
+                        if (!slot && (!entry.avatar || !resolve(entry.avatar))) slot = &entry;
+                    if (slot) *slot = {mapped[1], message.identityRelay.subjectIncarnation, message.identityRelay.identity};
+                }
             }
             if (message.kind == network::Kind::Relay) {
                 ++seenRelay;
@@ -719,7 +804,7 @@ bool negotiatedLocal() {
         return false;
     bool result = false;
     withPeerLock<false>([&] {
-        result = local.serverNonce && local.net == currentNet() && GetTickCount64() - local.lastAck <= 500;
+        result = local.serverNonce && local.net == currentNet() && GetTickCount64() - local.lastAck <= network::CapabilityLeaseMs;
     });
     return result;
 }
@@ -826,6 +911,8 @@ static bool submitInput(void *player, network::PosePacket &admitted, bool reliab
     network::PendingIntents::HandoffReceipt pulseReceipt;
     void *submittedNet = nullptr;
     bool accepted = false;
+    network::Message identity{}; // Client: its Steam identity, once per capability and every 10 s.
+    bool sendIdentity = false;
     if (!withPeerLock([&] {
         if (local.net != currentNet() || local.brain != brain || local.avatar != avatar) {
             resetLocal();
@@ -873,7 +960,7 @@ static bool submitInput(void *player, network::PosePacket &admitted, bool reliab
                 admitted = packet;
             }
         } else if (isClient()) {
-            if ((local.serverNonce && now - local.lastAck > 500) ||
+            if ((local.serverNonce && now - local.lastAck > network::CapabilityLeaseMs) ||
                 (!local.serverNonce && local.lastHello && now - local.lastHello > 500 &&
                  local.credits.hasOutstandingCapability(local.clientNonce, 0))) {
                 local.credits.revokeHellos(); // Unanswered: a new Hello may go out.
@@ -946,6 +1033,15 @@ static bool submitInput(void *player, network::PosePacket &admitted, bool reliab
                 if (ready)
                     local.lastSent = now;
             }
+            if (local.serverNonce && local.clientNonce &&
+                (local.identityServerNonce != local.serverNonce || now - local.lastIdentity >= 10000)) {
+                local.identityServerNonce = local.serverNonce;
+                local.lastIdentity = now;
+                identity.kind = network::Kind::Identity;
+                identity.identity.clientNonce = local.clientNonce;
+                identity.identity.serverNonce = local.serverNonce;
+                sendIdentity = true;
+            }
         }
     }))
         return false;
@@ -957,6 +1053,13 @@ static bool submitInput(void *player, network::PosePacket &admitted, bool reliab
             handoff.granted = false;
             ReleaseSRWLockExclusive(&lock);
         }
+    }
+    if (sendIdentity && localSteamIdentity(identity.identity)) {
+        static unsigned traced = 0;
+        if (traced++ < 4)
+            log("Multiplayer client identity sent (SteamID %s, name %u bytes)",
+                identity.identity.steamId ? "known" : "unknown", unsigned(identity.identity.nameBytes));
+        send(brain, identity, true); // Older servers drop it (unknown kind).
     }
     if (accepted && sentPulseMask) {
         AcquireSRWLockExclusive(&lock);
@@ -1003,7 +1106,7 @@ bool localPrimaryAllowed(void *player, unsigned hand, uint32_t intentEpoch,
     AcquireSRWLockShared(&lock);
     const bool allowed = net && local.net == net && avatar && local.avatar == avatar &&
         local.clientNonce && local.serverNonce && local.lastAck && now >= local.lastAck &&
-        now - local.lastAck <= 500 && local.hasLatest && local.inputSequence == inputSequence &&
+        now - local.lastAck <= network::CapabilityLeaseMs && local.hasLatest && local.inputSequence == inputSequence &&
         local.intentBoundary[hand].epoch == intentEpoch &&
         local.pending.currentPrimaryIntent(local.latest, hand, intentEpoch, primaryGeneration, requireFire);
     ReleaseSRWLockShared(&lock);
@@ -1020,7 +1123,7 @@ bool localGestureAllowed(void *player, unsigned hand, uint32_t intentEpoch,
     AcquireSRWLockShared(&lock);
     const bool allowed = net && local.net == net && avatar && local.avatar == avatar &&
         local.clientNonce && local.serverNonce && local.lastAck && now >= local.lastAck &&
-        now - local.lastAck <= 500 && local.hasLatest && local.inputSequence == inputSequence &&
+        now - local.lastAck <= network::CapabilityLeaseMs && local.hasLatest && local.inputSequence == inputSequence &&
         local.intentBoundary[hand].epoch == intentEpoch &&
         local.pending.currentGestureIntent(local.latest, hand, intentEpoch, gestureGeneration,
                                            gestureSequence, requireDown);
@@ -1037,7 +1140,7 @@ bool localZoomAllowed(void *player,unsigned hand,uint32_t intentEpoch,
     const uint8_t bit=uint8_t(1u<<hand);
     const bool allowed=net && local.net==net && avatar && local.avatar==avatar &&
         local.clientNonce && local.serverNonce && local.lastAck && now>=local.lastAck &&
-        now-local.lastAck<=500 && local.hasLatest && local.inputSequence==inputSequence &&
+        now-local.lastAck<=network::CapabilityLeaseMs && local.hasLatest && local.inputSequence==inputSequence &&
         local.intentBoundary[hand].epoch==intentEpoch &&
         network::matchesIntentEpoch(local.latest,hand,intentEpoch) &&
         local.latest.zoomInputGeneration[hand]==zoomGeneration &&
@@ -1169,6 +1272,9 @@ void reportDiagnostics() noexcept {
         seenVoiceRelay.load(), sentHello.load(), sentPose.load(), sentVoice.load(), negotiated, int(local.serverNonce != 0),
         lastRelayAvatar, double(r.head.p.x), double(r.head.p.y), double(r.head.p.z), double(r.grip[0].p.x),
         double(r.grip[0].p.y), double(r.grip[0].p.z), double(r.grip[1].p.x), double(r.grip[1].p.y), double(r.grip[1].p.z));
+    if (const uint64_t worst = worstPoseGap.exchange(0); isSrv && worst)
+        log("Multiplayer server pose gaps: over200ms=%u overLease=%u worst=%llums (lease %llums)", poseGapsOver200.load(),
+            poseGapsOverLease.load(), (unsigned long long)worst, (unsigned long long)network::AuthorityPoseAgeMs);
     reportVoice(isSrv);
 }
 bool beginTick() {
@@ -1226,6 +1332,47 @@ static void settlePeerAck(const PeerAckOwner &entry, bool submitted) noexcept {
     ReleaseSRWLockExclusive(&lock);
 }
 } // namespace
+// Server: forwards each peer's Identity to every other negotiated peer, under
+// that recipient's nonces, once per (recipient capability, identity change)
+// and again every 20 s; reliable transport. Bounded by 18 x 17 small messages.
+static void relayIdentities() {
+    struct Pending { int slot; uint32_t brain; network::IdentityRelay relay; };
+    static std::array<Pending, 18 * 17> pending{};
+    size_t count = 0;
+    const uint64_t now = GetTickCount64();
+    if (!withPeerLock([&] {
+    for (int subjectSlot = 0; subjectSlot < int(peers.size()); ++subjectSlot) {
+        auto &subject = peers[subjectSlot];
+        if (!subject.identified || !subject.avatar || !subject.incarnation || !subject.validation.serverNonce)
+            continue;
+        const bool refresh = now - subject.identitySentMs >= 20000;
+        if (refresh) subject.identitySentMs = now;
+        for (int slot = 0; slot < int(peers.size()); ++slot) {
+            const auto &recipient = peers[slot];
+            if (slot == subjectSlot || !recipient.avatar || recipient.avatar == subject.avatar ||
+                !recipient.validation.serverNonce || !recipient.validation.clientNonce ||
+                !bound(activeServer, slot, recipient.brain) || count >= pending.size())
+                continue;
+            if (!refresh && subject.identitySentNonce[slot] == recipient.validation.serverNonce &&
+                subject.identitySentSerial[slot] == subject.identitySerial)
+                continue;
+            subject.identitySentNonce[slot] = recipient.validation.serverNonce;
+            subject.identitySentSerial[slot] = subject.identitySerial;
+            auto &entry = pending[count++];
+            entry = {slot, recipient.brain, {subject.identity, subject.avatar, subject.incarnation}};
+            entry.relay.identity.clientNonce = recipient.validation.clientNonce;
+            entry.relay.identity.serverNonce = recipient.validation.serverNonce;
+        }
+    }
+    }))
+        return;
+    for (size_t i = 0; i < count; ++i) {
+        network::Message message{};
+        message.kind = network::Kind::IdentityRelay;
+        message.identityRelay = pending[i].relay;
+        send(pending[i].brain, message, true, pending[i].slot);
+    }
+}
 void completeTick() {
     std::array<PeerAckOwner, 18> completed{};
     size_t count = 0, next = 0;
@@ -1251,6 +1398,7 @@ void completeTick() {
             const bool submitted = sendPeerAck(server, entry.slot, entry.brain, entry.incarnation, entry.ack);
             settlePeerAck(entry, submitted);
         }
+        if (server) relayIdentities();
     }, [&](bool aborted) noexcept {
         if (aborted)
             nativeInputFailed();
@@ -1286,7 +1434,7 @@ Sample authority(void *player) {
             result.liveIntentEpoch[0] = peer.validation.intentEpoch[0];
             result.liveIntentEpoch[1] = peer.validation.intentEpoch[1];
             peer.validation.filterWeaponIntents(result.pose);
-            if (GetTickCount64() - result.receivedMs > network::MaxPoseAgeMs)
+            if (GetTickCount64() - result.receivedMs > network::AuthorityPoseAgeMs)
                 result.valid = false;
             break;
         }
@@ -1530,5 +1678,35 @@ bool initialize(HMODULE engine, HMODULE core, HMODULE sam, HookInstaller install
     H("?Close@CClientInterface@SeriousEngine@@UAEXXZ", closeClient, originalClientClose);
 #undef H
     return ok;
+}
+bool personaName(uint32_t avatar, char *out, size_t size) {
+    if (!out || !size || !avatar || !hooksReady.load(std::memory_order_acquire)) return false;
+    out[0] = 0;
+    bool found = false;
+    withPeerLock<false>([&] {
+        const auto take = [&](const network::Identity &identity) {
+            const auto name = identity.view();
+            if (name.empty()) return;
+            const size_t n = name.size() < size ? name.size() : size - 1;
+            std::memcpy(out, name.data(), n);
+            out[n] = 0;
+            found = true;
+        };
+        if (activeServer && activeServer == currentNet()) {
+            for (const auto &peer : peers)
+                if (peer.avatar == avatar && peer.identified && peer.validation.serverNonce) { take(peer.identity); break; }
+        } else if (local.net && local.net == currentNet() && local.serverNonce) {
+            for (const auto &entry : personas)
+                if (entry.avatar == avatar) {
+                    // A newer pose capability under this handle is someone else (or a rejoin) until relayed again.
+                    bool stale = false;
+                    for (const auto &remote : remotes)
+                        stale |= remote.avatar == avatar && remote.incarnation && remote.incarnation != entry.incarnation;
+                    if (!stale) take(entry.identity);
+                    break;
+                }
+        }
+    });
+    return found;
 }
 } // namespace ss2vr::game::multiplayer

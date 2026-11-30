@@ -28,6 +28,7 @@
 #include "common/wear_calibration.hpp"
 #include "steering_wheel_mesh.hpp"
 #include "common/swimming_input.hpp"
+#include "common/water_reflection.hpp"
 #include "common/native_zoom.hpp"
 #include "common/native_primary_projection.hpp"
 #include "common/native_primary_dispatch.hpp"
@@ -541,6 +542,13 @@ struct Snapshot {
     // A pause menu over a live level (menuViewFrame): the world goes on rendering in
     // stereo behind it, head tracked, with every control off (ui.gameplay 0).
     bool menuView = false;
+    // Play off for a control reason only (worldViewEligible): the world goes on
+    // rendering in stereo from the head, every control off (ui.gameplay 0), no panel.
+    bool worldView = false;
+    // Any other moment in a level without the stereo view, except what the game shows
+    // instead of its world (menus, films, Netricsa, a cinematic camera): a death view, a
+    // stall. The host holds the last world frame (GameplayHold), never a flat frame.
+    bool holdWorld = false;
 };
 // Stationary input-consumption ownership lives beside the copied pose payload.
 // Snapshot publication/reset cannot copy or discard an accounted native level.
@@ -657,6 +665,7 @@ static void clearCalibration(int h) {
 }
 static WeaponWheel wheels[2];
 static GripJump gripJumps[2]; // Game thread only.
+static bool clientCarryLive[2]{}; // Game thread only: this update's hand is live (grip carry, client).
 // Game-local presentation of each open wheel; WheelUi is its fixed IPC subset.
 // Kept beside the copied Snapshot rather than growing every snapshot copy.
 struct WheelPresentation {
@@ -729,11 +738,17 @@ static void pollSettingsFile() {
     settings.shadowRefreshFrames = fresh.shadowRefreshFrames;
     settings.waterMirror = fresh.waterMirror;
     settings.waterMirrorScale = fresh.waterMirrorScale;
+    settings.lensFlares = fresh.lensFlares;
+    settings.lensFlareStrength = fresh.lensFlareStrength;
     settings.desktopWorld = fresh.desktopWorld;
     settings.scopeAlwaysLive = fresh.scopeAlwaysLive;
     settings.scopeIdleMagnification = fresh.scopeIdleMagnification;
     settings.immersiveSwimming = fresh.immersiveSwimming;
     settings.instantRides = fresh.instantRides;
+    settings.vrViewOnly = fresh.vrViewOnly;
+    settings.widescreenFilms = fresh.widescreenFilms;
+    setWidescreenFilms(fresh.widescreenFilms);
+    setVrViewOnly(fresh.vrViewOnly);
     settings.creatureHandAim = fresh.creatureHandAim;
     settings.rideHeadPitch = fresh.rideHeadPitch;
     settings.gripTurnRateDegrees = fresh.gripTurnRateDegrees;
@@ -947,6 +962,15 @@ static bool trackingEligible(void *p, bool pausedView = false) {
            (singlePlayer() || multiplayer::server() || multiplayer::negotiatedLocal()) && isAlive(p) &&
            (pausedView || (!isNetricsa(p) && !menus::active())) && !cinematicCameraActive() && readNativeRider(p, rider) &&
            (rider.seated() || (rider.handheld() && !thirdPerson(p)));
+}
+// Play off only for reasons that concern control, not the view: 3 the co-op server's
+// VR lease (a client's ack older than 500 ms after a hitch, or renegotiating), 9 a
+// ride's mount or dismount animation (a co-op client gets the game's animation, its
+// instant transitions are host-only), 10 the game's third-person flag. The headset
+// keeps the stereo world from the head then ([Render] VrViewOnly).
+constexpr unsigned ViewOnlyIneligibility = 1u << 3 | 1u << 9 | 1u << 10;
+static bool viewEligible(void *p) {
+    return settings.vrViewOnly && p && !(trackingIneligibility(p) & ~ViewOnlyIneligibility);
 }
 static bool trackingAnchor(void *p, Pose &out) {
     if (!trackingEligible(p))
@@ -1429,6 +1453,7 @@ static void suppressHandheld(network::PosePacket &pose) {
     pose.wheelOrEquipBlockedMask |= network::HandMask;
 }
 static bool currentWeaponSample(const multiplayer::Sample &, const multiplayer::Sample &, unsigned);
+static void reportAuthorityShots() noexcept;
 static void authorityStepBody(void *player) {
     if (singlePlayer() || !multiplayer::server())
         return;
@@ -1557,7 +1582,7 @@ static bool currentWeaponSample(const multiplayer::Sample &captured, const multi
     const auto now = GetTickCount64();
     return hand < 2 && captured.valid && live.negotiated && live.valid &&
            captured.avatar == live.avatar && captured.incarnation == live.incarnation &&
-           now >= captured.receivedMs && now - captured.receivedMs <= network::MaxPoseAgeMs &&
+           now >= captured.receivedMs && now - captured.receivedMs <= network::AuthorityPoseAgeMs &&
            network::currentIntentSample(captured.pose, live.pose, hand, live.liveIntentEpoch[hand]);
 }
 static void *livePlayer(const Snapshot &s) {
@@ -1963,8 +1988,10 @@ static void publishSnapshot(const Snapshot &s) {
     Lock l(channel);
     if (l && trackingEpoch(*channel.shared) == s.generation) {
         channel.shared->ui = s.ui;
-        if (!s.ui.gameplay && rideTransitionHold) channel.shared->ui.gameplay = GameplayHold; // Host: hold the world.
+        if (!s.ui.gameplay && (rideTransitionHold || s.holdWorld))
+            channel.shared->ui.gameplay = GameplayHold; // Host: hold the world.
         if (s.menuView) channel.shared->ui.gameplay = GameplayMenuView; // Host: the world behind the menu.
+        else if (s.worldView) channel.shared->ui.gameplay = GameplayView; // Host: the world, no controls.
         for (int h = 0; h < 2; ++h)
             channel.shared->ui.fireSequence[h] = fireFeedback[h].load(std::memory_order_relaxed);
         channel.shared->ui.damageSequence = damageFeedback.load(std::memory_order_relaxed);
@@ -2119,6 +2146,73 @@ static bool gripCarryAuthority(void *player) {
         deleteArray && preDeleteArray && postDeleteArray && player && local(player) &&
         (singlePlayer() || multiplayer::server());
 }
+// Co-op client grip pickup. A client has no authority over props, so the hand
+// carry above (TakeObject on the local puppet) is server-side only and a client's
+// grip did nothing (co-op 2026-11-28: no "Grip carry" line at all in the client
+// log). Here the same grab scan instead presses the native Use for one short pulse,
+// which the client already sends to the server as its native action: the server's
+// stock carry takes the prop (the one the player looks at, held in front, not in
+// the hand). Releasing the grip pulses Use again to drop it, only while the
+// replicated carry handle (puppet+0x564) shows a carried object.
+struct ClientUseCarry {
+    int hand = -1;              // Grip hand that asked for the carry (-1: none).
+    uint64_t pulseUntil = 0;    // Use is held until this tick (ms).
+    uint64_t pressedAt = 0;
+    uint64_t releasedAt = 0;    // Grip let go (live sample) before the carry was seen (0: held).
+    bool seenCarry = false, reported = false;
+};
+static ClientUseCarry clientUseCarry; // Game thread only.
+static constexpr uint64_t ClientUsePulseMs = 150, ClientCarryWaitMs = 1500;
+static bool clientUseCarryAvailable(void *player) {
+    return hooksReady.load(std::memory_order_acquire) && hullsInRange && hullOwner && hullBody && deleteArray &&
+        preDeleteArray && postDeleteArray && player && local(player) && multiplayer::remoteClient() &&
+        !gripCarryAuthority(player);
+}
+static bool clientCarrying(void *player) {
+    const uint32_t carried = player ? primaryField(player, 0x564) : 0;
+    return carried && resolve(carried);
+}
+// Grip state for the client carry; called every update after the grab scan.
+// Only a live sample (controls on, hand tracked, input focused) with the grip
+// up is a release: a pause, a tracking drop or lost focus keeps the carry, and
+// a release before the carry replicated still drops it once it shows.
+static void updateClientUseCarry(void *player, const bool gripDown[2], const bool live[2], bool onFoot) {
+    auto &c = clientUseCarry;
+    if (c.hand < 0) return;
+    const uint64_t now = GetTickCount64();
+    const bool carrying = clientCarrying(player);
+    const auto finish = [&c](uint64_t pulseUntil) { c = {}; c.pulseUntil = pulseUntil; };
+    const auto drop = [&](const char *why) {
+        log("Grip carry (client): %s, Use to drop hand=%d", why, c.hand);
+        finish(std::max(c.pulseUntil, now) + ClientUsePulseMs); // Second Use drops it (stock toggle).
+    };
+    if (carrying && !c.seenCarry) {
+        c.seenCarry = true;
+        log("Grip carry (client): native carry seen hand=%d after %llu ms", c.hand,
+            static_cast<unsigned long long>(now - c.pressedAt));
+    }
+    if (!c.reported && !c.seenCarry && now - c.pressedAt > 1000) {
+        c.reported = true; // Bounded evidence: Use sent but no carry replicated (yet).
+        log("Grip carry (client): no native carry seen 1 s after Use hand=%d", c.hand);
+    }
+    if (c.seenCarry && !carrying) { // Ended natively (Use, Fire throw, death): nothing to drop.
+        log("Grip carry (client): native carry ended hand=%d", c.hand);
+        finish(c.pulseUntil);
+        return;
+    }
+    if (c.releasedAt) {
+        if (carrying && now >= c.pulseUntil) drop("carry showed after the grip was released");
+        else if (!carrying && now - c.releasedAt > ClientCarryWaitMs) finish(c.pulseUntil); // Nothing was taken.
+        return;
+    }
+    if (!live[c.hand] || (gripDown[c.hand] && onFoot)) return; // Still held, or not a release.
+    if (carrying) {
+        if (now >= c.pulseUntil) drop("grip released");
+        else c.releasedAt = now; // The pick-up press is still held: drop after it.
+    } else
+        c.releasedAt = now;
+}
+static bool clientUsePulse() { return GetTickCount64() < clientUseCarry.pulseUntil; }
 static bool handWorldPose(const Snapshot &s, void *player, unsigned h, Pose &out) {
     Pose body;
     const auto &in = s.input;
@@ -2494,6 +2588,7 @@ static bool labPlacement(void *puppet, Pose &out);
 // voices are still heard at the last listener place, and nothing is sent.
 static uint64_t lastVoiceTick = 0;
 static voice::Scene lastVoiceListener;
+static void nametagTick(void *p);
 static void voiceTick(void *p, const Snapshot &s) {
     lastVoiceTick = GetTickCount64();
     voice::configure(settings.voice);
@@ -2544,6 +2639,7 @@ static void voiceTick(void *p, const Snapshot &s) {
         }
     }
     voice::publish(scene);
+    nametagTick(p);
     network::VoicePacket packet;
     for (unsigned i = 0; i < 8 && voice::takeOutbound(packet); ++i)
         if (p) multiplayer::sendVoice(p, packet);
@@ -2565,6 +2661,14 @@ static bool menuViewEligible(void *p, const Snapshot &s, const Input &input, con
                              bool riderValid) {
     return riderValid && s.initialized && (menus::worldHidden() || netricsaShown()) && fresh(input) &&
            s.interruption.permits(input, GetTickCount64(), s.inputProducer) && trackingEligible(p, true) &&
+           nativeRiderCurrent(p, rider) && validTrackingEpoch(s.generation);
+}
+// The stereo world without controls outside menus (viewEligible): checked like the
+// menu view, for the same player, input and rider.
+static bool worldViewEligible(void *p, const Snapshot &s, const Input &input, const RiderIdentity &rider,
+                              bool riderValid) {
+    return riderValid && s.initialized && fresh(input) &&
+           s.interruption.permits(input, GetTickCount64(), s.inputProducer) && viewEligible(p) &&
            nativeRiderCurrent(p, rider) && validTrackingEpoch(s.generation);
 }
 static uint64_t lastUpdateTick = 0; // Main thread: the simulation's last snapshot update.
@@ -2722,7 +2826,38 @@ static void update(void *p) {
         wearCalibration.captureOrigin(input.head, input.tickMs);
         log("Backdrop player tracking origin taken");
     }
+    // A co-op client is in its level before the server grants its VR lease: the
+    // origin is taken then too, so the world is shown in stereo from the head (no
+    // controls) instead of the flat frame until the lease comes.
+    if (!enabled && !s.initialized && settings.vrViewOnly && riderValid && fresh(input) && viewEligible(p) &&
+        s.interruption.permits(input, GetTickCount64(), inputProducer) && nativeRiderCurrent(p, rider) &&
+        validTrackingEpoch(s.generation)) {
+        recoverRigForNewOrigin(s);
+        s.origin = {yaw(horizontalHeading(input.head.q)), input.head.p};
+        s.initialized = true;
+        wearCalibration.captureOrigin(input.head, input.tickMs);
+        log("Tracking origin taken for the view without controls");
+    }
     s.menuView = !enabled && menuViewEligible(p, s, input, rider, riderValid);
+    s.worldView = !enabled && !s.menuView && worldViewEligible(p, s, input, rider, riderValid);
+    {
+        // What the game shows instead of its world (5 Netricsa, 6 a menu, 7 a cinematic
+        // camera, or a film) goes on the panel; any other moment off play in a level
+        // holds the last world frame.
+        const unsigned off = enabled ? 0u : trackingIneligibility(p);
+        s.holdWorld = settings.vrViewOnly && !enabled && !s.menuView && !s.worldView && s.initialized &&
+                      !(off & (1u << 5 | 1u << 6 | 1u << 7)) && !menus::movieOnTop();
+    }
+    {
+        static bool lastView = false;
+        static unsigned viewLogs = 0;
+        if (s.worldView != lastView && viewLogs < 200) {
+            ++viewLogs;
+            log("Stereo view without controls %s (reasons=0x%x)", s.worldView ? "on" : "off",
+                s.worldView ? trackingIneligibility(p) : 0u);
+        }
+        lastView = s.worldView;
+    }
     s.ui.health = health(p);
     s.ui.armor = armor(p);
     if (enabled && hadHealth && s.ui.health < previousHealth)
@@ -2864,7 +2999,8 @@ static void update(void *p) {
         const bool gripDown = valid && (input.buttons[h] & Wheel) && !twoHandGrip[h] &&
             !(grenadeThrow.holding() && grenadeThrow.hand == unsigned(h)); // A hand holding a grenade does not grab.
         if (gripDown && !gripCarry.gripDown[h] && rider.handheld() && gripCarry.hand < 0 &&
-            gripCarry.requestHand < 0 && !wheels[h].open && gripCarryAuthority(p)) {
+            gripCarry.requestHand < 0 && !wheels[h].open && clientUseCarry.hand < 0 &&
+            (gripCarryAuthority(p) || clientUseCarryAvailable(p))) {
             Snapshot reach = s;
             reach.input = input;
             Pose hand;
@@ -2916,7 +3052,15 @@ static void update(void *p) {
                     if (body && finite(placement)) hand.p = placement.p;
                     log("Grip carry pointed hand=%d at %.2f m", h, std::sqrt(dot(gap, gap)));
                 }
-                if (hull) {
+                if (hull && clientUseCarryAvailable(p)) {
+                    if (clientCarrying(p)) {
+                        log("Grip carry (client): already carrying natively, grip ignored hand=%d", h);
+                    } else {
+                        const uint64_t now = GetTickCount64();
+                        clientUseCarry = {h, now + ClientUsePulseMs, now, false, false};
+                        log("Grip carry (client): takeable object at hand=%d, native Use sent", h);
+                    }
+                } else if (hull) {
                     gripCarry.requestHand = h;
                     gripCarry.requestHull = hull;
                     gripCarry.requestPose = hand;
@@ -2943,9 +3087,11 @@ static void update(void *p) {
             }
         }
         gripCarry.gripDown[h] = gripDown;
+        clientCarryLive[h] = valid && inputFocused(input);
+        if (h == 1) updateClientUseCarry(p, gripCarry.gripDown, clientCarryLive, rider.handheld());
         // Carry wins over jump; in vehicles the grip grasps instead.
         gripJumps[h].update(gripDown, (input.wheelAdmissionMask & (1u << h)) != 0, rider.handheld(),
-                            gripCarry.requestHand == h || gripCarry.hand == h);
+                            gripCarry.requestHand == h || gripCarry.hand == h || clientUseCarry.hand == h);
         int selected = wheels[h].sample(input, unsigned(h), ui.weapon, ui.count, wheelAllowed, wheelBubbles(), ui.usable);
         if (wheels[h].refused >= 0)
             log("Weapon wheel hand=%d refused id=%d: not enough ammo to fire", h, wheels[h].refused);
@@ -3417,7 +3563,7 @@ static void update(void *p) {
     }
     const bool useButton = ((input.buttons[0] | input.buttons[1]) & Button::Use) != 0;
     if (!useButton) useAwaitsRelease = false;
-    s.use = enabled && !resettingControls && useButton && !useAwaitsRelease;
+    s.use = enabled && !resettingControls && ((useButton && !useAwaitsRelease) || clientUsePulse());
     uint32_t contextualButtons = 0, leftContextual = 0, rightContextual = 0;
     for (unsigned h=0;h<2;++h)
     {
@@ -3702,6 +3848,7 @@ bool menuViewFrame() noexcept {
         if (!validTrackingEpoch(s.generation)) return false;
     }
     s.menuView = view;
+    if (view) s.worldView = s.holdWorld = false;
     if (view) {
         s.input = input;
         s.ui.tickMs = now;
@@ -3724,6 +3871,15 @@ static void __cdecl limitFrameRate(long fps) {
     } else if (fps > 0 && fps < 90 && vrInputLive() && !levelActive()) {
         static bool noted = false;
         if (!noted) { noted = true; log("Menu frame cap %ld raised to 90 at the front end", fps); }
+        fps = 90;
+    } else if (fps > 0 && fps < 90 && vrInputLive() && menus::interactiveMenu()) {
+        // A menu over a level without the live world behind it (the menu view not
+        // eligible: a co-op client leaving, a player not live): the game draws the
+        // menu alone over a held frame, and the 33 fps cap made its cursor and
+        // laser lag (co-op 2026-11-28: 30.3 ms frames, no pairs, under a menu).
+        // The headset paces these frames (bridge paceMenuToHeadset).
+        static bool noted = false;
+        if (!noted) { noted = true; log("Menu frame cap %ld raised to 90 over a level without the live world", fps); }
         fps = 90;
     }
     originalLimitFrameRate(fps);
@@ -4831,6 +4987,8 @@ static void invalidateInterruptedInput() noexcept {
     current.zoom[0] = current.zoom[1] = false;
     current.ui.gameplay = 0;
     current.menuView = false;
+    current.worldView = false;
+    current.holdWorld = false;
     ReleaseSRWLockExclusive(&snapshotLock);
 }
 static void __fastcall simulationStep(void *simulation, void *) {
@@ -4923,6 +5081,7 @@ static void __fastcall entityStep(void *manager, void *) {
                 interval->networkPrepared = !singlePlayer() && multiplayer::server() && multiplayer::beginTick();
                 if (singlePlayer() || multiplayer::server()) allowNativeSprinting();
                 multiplayer::reportDiagnostics();
+                if (!singlePlayer() && multiplayer::server()) reportAuthorityShots();
                 const auto players = multiplayer::activePlayers();
                 const auto snapshot = copySnapshot();
                 // Reserve ALL subjects before any update, freeze or gameplay
@@ -5211,7 +5370,38 @@ static void __fastcall sniperStep(void *weapon,void *) {
         if(aborted) { zoomChange(context.claim.serial,false,false,true); zoomRevokeFrames(weapon);nativeInputFailed(); }
     });
 }
+// CBaseWeaponEntity::OnStep (Sam2Game 0x4ee20) with its owner (+0x28) gone looks
+// the owner up again from its player index (+0xb8, vfunc 0x1ac = 0x49fa0) and then
+// re-attaches the weapon's five sounds (vfunc 0x1a4 = 0x49ae0), each through
+// 0x21d4e0, which uses hvHandleToPointer(sound handle)->+0x50 unchecked. A weapon
+// that outlived its puppet (a co-op respawn left it in neither hand) can hold
+// sound handles that no longer resolve: the 02:29 co-op crash, Sam2Game+0x21d4fc
+// with handle 0x286b. Such a step is left out: the game's own step does nothing
+// else without an owner (a failed lookup returns at 0x4f0b7), and the next tick
+// tries again. Only for the base lookup and re-attach (subclasses that replace
+// either keep their own step).
+static uintptr_t weaponReacquireTarget[2] = {0, 0}; // vfunc 0x1ac, vfunc 0x1a4 (absolute)
+static bool weaponReacquireWouldFault(void *weapon) {
+    if (!resolve || !weaponReacquireTarget[0] || !readableMemory(weapon, 0x84)) return false;
+    const uint32_t owner = primaryField(weapon, 0x28);
+    if ((owner && resolve(owner)) || primaryField(weapon, 0xb8) == 0xffffffffu) return false;
+    const auto *table = *static_cast<uintptr_t *const *>(weapon);
+    if (!readableMemory(table, 0x1b0) || table[0x1ac / 4] != weaponReacquireTarget[0] ||
+        table[0x1a4 / 4] != weaponReacquireTarget[1]) return false;
+    for (unsigned offset = 0x70; offset <= 0x80; offset += 4) {
+        const uint32_t sound = primaryField(weapon, offset);
+        if (!sound || !resolve(sound)) {
+            static std::atomic<unsigned> logged{0};
+            if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
+                log("Weapon step skipped: owner %08x gone and sound +0x%x handle %08x dead (id=%d player=%d)", owner,
+                    offset, sound, int(primaryField(weapon, 0xb4)), int(primaryField(weapon, 0xb8)));
+            return true;
+        }
+    }
+    return false;
+}
 static void __fastcall baseWeaponStep(void *weapon,void *) {
+    if (weaponReacquireWouldFault(weapon)) return;
     const auto caller=reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     auto *parent=zoomContext;
     MeleeStepFrame step;
@@ -5615,6 +5805,8 @@ static void drawLasers();
 static void drawAmmoScreens();
 static bool drivenVehicle(void *ride);
 static void drawVoiceIndicators();
+static void drawNametags();
+static bool nametagsShown = false; // This eye drew name tags (their mic replaces the rings).
 static void drawSteeringWheel();
 static void drawWeaponWheels();
 static void drawHeldGrenade();
@@ -5652,6 +5844,7 @@ static void __fastcall viewExecute(void *command, void *) {
             LARGE_INTEGER sectionStart{}; QueryPerformanceCounter(&sectionStart);
             drawLasers();
             drawAmmoScreens();
+            drawNametags();
             drawVoiceIndicators();
             notePerfSection(1, sectionStart);
             drawSteeringWheel();
@@ -5763,7 +5956,7 @@ static void __fastcall viewPrepare(void *command, void *, const Matrix34 &view, 
 }
 bool headFramePrepared(void* player,const Request& request) noexcept {
     const auto snapshot=copySnapshot();
-    if(!settings.headFade||snapshot.menuView||(!snapshot.rider.handheld()&&!snapshot.rider.seated()))return true;
+    if(!settings.headFade||snapshot.menuView||snapshot.worldView||(!snapshot.rider.handheld()&&!snapshot.rider.seated()))return true;
     if(player!=snapshot.player||simulationThread.load()!=GetCurrentThreadId())return false;
     AcquireSRWLockShared(&laserLock);
     const auto& h=headVolumeObservation;
@@ -5783,7 +5976,7 @@ bool beginStereo(void *p, const Request &request, uint32_t &remoteOwner) {
     eyeHeadClearance={};headVolumeDrawSafe=true;pairHeadNearBits=0;
     eyeSnapshot = copySnapshot();
     if (!nativeFrameIdentity(request, eyeSnapshot.input, eyeSnapshot.generation, eyeSnapshot.initialized,
-                             eyeSnapshot.ui.gameplay || eyeSnapshot.menuView,
+                             eyeSnapshot.ui.gameplay || eyeSnapshot.menuView || eyeSnapshot.worldView,
                              p == eyeSnapshot.player && livePlayer(eyeSnapshot)) ||
         !vrSession(eyeSnapshot))
         return false;
@@ -5818,7 +6011,8 @@ bool beginStereo(void *p, const Request &request, uint32_t &remoteOwner) {
     }
     if (ready) {
         freezeLasers(request);
-        if (settings.headFade && !eyeSnapshot.menuView && (eyeSnapshot.rider.handheld()||eyeSnapshot.rider.seated())) {
+        if (settings.headFade && !eyeSnapshot.menuView && !eyeSnapshot.worldView &&
+            (eyeSnapshot.rider.handheld()||eyeSnapshot.rider.seated())) {
             const Pose head = worldHeadTracking(eyeAnchor,eyeSnapshot.origin,eyeSnapshot.turn,request.input.head);
             HeadVolumeObservation diagnosticSample;
             HeadQueryDiagnostic diagnosticQuery;
@@ -5902,9 +6096,10 @@ bool commitStereo(void *p,const Request &request,Slot &slot,uint32_t remoteOwner
         ++snapshotNativeReadDepth;counted=true;
         AcquireSRWLockShared(&snapshotLock);held=true;
         const bool eligible=nativeFrameIdentity(request,current.input,current.generation,current.initialized,
-            current.ui.gameplay || current.menuView,p==current.player && livePlayer(current)) && vrSession(current) &&
-            eyeSnapshot.rigRevision==current.rigRevision &&
-            fresh(current.input) && trackingEligible(p,current.menuView) && nativeRiderCurrent(p,current.rider) && !weaponPairFault && headVolumeDrawSafe;
+            current.ui.gameplay || current.menuView || current.worldView,p==current.player && livePlayer(current)) && vrSession(current) &&
+            eyeSnapshot.rigRevision==current.rigRevision && fresh(current.input) &&
+            (current.worldView && !current.ui.gameplay ? viewEligible(p) : trackingEligible(p,current.menuView)) &&
+            nativeRiderCurrent(p,current.rider) && !weaponPairFault && headVolumeDrawSafe;
         if(eligible)slot.headClearance=eyeHeadClearance;
         const RideGripRig rig{eyeSnapshot.rider,eyeSnapshot.inputProducer,eyeSnapshot.generation,
             eyeSnapshot.rigRevision,graphicsResourceGeneration(),eyeAnchor,eyeSnapshot.origin,eyeSnapshot.turn};
@@ -6602,6 +6797,24 @@ static void finishPhysicalWeapon(PhysicalWeaponInvocation &invocation, uint64_t 
         physicalWeapon = !aborted && generation == graphicsResourceGeneration() ? previous : nullptr;
     });
 }
+// Server diagnostics: shots fired by negotiated VR players, how many left from
+// the player's hand, and why the rest kept the native (view) placement. Logged
+// with the 5 s multiplayer summary (reportAuthorityShots).
+static std::atomic<unsigned> authorityShots{0}, authorityHandAimed{0}, authorityIneligible{0}, authorityStale{0};
+static std::atomic<uint64_t> authorityWorstAgeMs{0};
+static void reportAuthorityShots() noexcept {
+    static uint64_t next = 0;
+    static unsigned reported = 0;
+    const uint64_t now = GetTickCount64();
+    if (now < next) return;
+    next = now + 5000;
+    const unsigned shots = authorityShots.load();
+    if (shots == reported) return;
+    reported = shots;
+    log("Multiplayer authority shots=%u handAimed=%u nativeAim: ineligible=%u stale=%u worstPoseAge=%llums",
+        shots, authorityHandAimed.load(), authorityIneligible.load(), authorityStale.load(),
+        (unsigned long long)authorityWorstAgeMs.exchange(0));
+}
 struct MuzzleContext {
     bool accepted = false, authoritative = false;
     RiderIdentity rider;
@@ -6646,6 +6859,13 @@ static MuzzleContext muzzleContext(void *weapon, const Snapshot &s, bool explici
                     context.hand = h;
                     break;
                 }
+            }
+            if (!context.accepted) {
+                const uint64_t now = GetTickCount64();
+                const uint64_t age = now >= value.sample.receivedMs ? now - value.sample.receivedMs : 0;
+                ++(age > network::AuthorityPoseAgeMs ? authorityStale : authorityIneligible);
+                uint64_t worst = authorityWorstAgeMs.load();
+                while (age > worst && !authorityWorstAgeMs.compare_exchange_weak(worst, age)) {}
             }
             return context; // Rejected authority cannot fall through to local tracking.
         }
@@ -6704,6 +6924,7 @@ static Pose *shooting(void *w, Pose *out, PoseGet original, const Snapshot *snap
     withNativeFinally([&] {
         const auto s = nested ? Snapshot{} : (snapshot ? *snapshot : copySnapshot());
         const auto context = nested ? MuzzleContext{} : muzzleContext(w, s, snapshot != nullptr);
+        if (context.authoritative) ++authorityShots;
         if(nested && activeAttachmentObservation)activeAttachmentObservation->nested=true;
         const bool observeAttachment=snapshot && context.accepted && !nested && context.hand==1 &&
             labSniperConfigured && labPreparation->sniperZoom && labOnlineIsolationInstalled() &&
@@ -6772,8 +6993,10 @@ static Pose *shooting(void *w, Pose *out, PoseGet original, const Snapshot *snap
                     // Same measured emitters as the client's own shots and laser.
                     if (const Vec3 *emitter = measuredEmitter(primaryField(w, 0xb4)))
                         target = {normalize(grip.q), grip.p + rotate(normalize(grip.q), *emitter * emitterScale(primaryField(w, 0xb4)))};
-                    if (finite(target))
+                    if (finite(target)) {
                         *out = target;
+                        ++authorityHandAimed;
+                    }
                     return;
                 }
                 Pose body, nativeCamera;
@@ -7755,7 +7978,7 @@ static void drawVoiceIndicators() {
             }
     };
     for (const auto &sp : scene.speakers)
-        if (sp.avatar && sp.positioned && voice::talking(sp.avatar)) ring(sp.position + Vec3{0, .35f, 0}, .12f, 0xff3cdc5au);
+        if (!nametagsShown && sp.avatar && sp.positioned && voice::talking(sp.avatar)) ring(sp.position + Vec3{0, .35f, 0}, .12f, 0xff3cdc5au);
     if (sending && controllerTracked(eyeRequest.input, 0)) {
         const Pose hand = worldHandTracking(eyeAnchor, eyeSnapshot.origin, eyeSnapshot.turn, eyeRequest.input.head,
                                             eyeRequest.input.hand[0]);
@@ -9174,7 +9397,8 @@ static bool markerFrameCurrent(void *player, const Request &request, int index) 
     const auto live = copySnapshot();
     return live.rigRevision==eyeSnapshot.rigRevision &&
            live.rider == eyeSnapshot.rider && nativeRiderCurrent(player, eyeSnapshot.rider) &&
-           nativeFrameIdentity(request, live.input, live.generation, live.initialized, live.ui.gameplay || live.menuView,
+           nativeFrameIdentity(request, live.input, live.generation, live.initialized,
+                               live.ui.gameplay || live.menuView || live.worldView,
                                live.player == player && livePlayer(live)) && vrSession(live) && fresh(live.input);
 }
 static bool markerDrawPortCurrent(void *drawPort, const Request &request, WorldMarkerDimensions &out) {
@@ -9458,7 +9682,10 @@ static void __fastcall render(void *p,void *) {
         const bool eligible = samePlayer && trackingEligible(p);
         // A pause menu over the level (menuViewFrame): the stereo view without controls.
         const bool menuView = samePlayer && !eligible && s.menuView && (menus::worldHidden() || netricsa);
-        const bool view = menuView && trackingEligible(p, true);
+        // Play off for a control reason only (a co-op client between VR leases, a
+        // ride's mount animation): the stereo world from the head, no controls.
+        const bool worldView = samePlayer && !eligible && !menuView && s.worldView && viewEligible(p);
+        const bool view = (menuView && trackingEligible(p, true)) || worldView;
         const bool session = (eligible || view) && vrSession(s), currentInput = session && fresh(s.input);
         static unsigned renderDiagnostics = 0;
         if (s.ui.gameplay && renderDiagnostics < 4) {
@@ -10398,6 +10625,7 @@ static struct {
 } wheelFont;
 static void loadWheelFont() {
     auto &f=wheelFont;
+    if(f.tried)return; // The wheel and the name tags share one instance.
     f.tried=true;
     if(!fontDataType || !*fontDataType || !constructFontInstance || !fontTexture || !fontGlyph || !fontCellHeight)return;
     const char *loaded=nullptr;
@@ -10699,30 +10927,33 @@ static void drawWheelIcon(void *texture,const WheelBillboard &b,float halfWidth,
 }
 // A short line of text in the wheel font, `height` metres per text line, its
 // left edge at u and its line centred on v; 0 if the font is not ready.
-static constexpr unsigned WheelTextLength=8;
+static constexpr unsigned WheelTextLength=8,WheelTextMaxLength=32; // Ammo counts; name tags.
 static bool wheelGlyph(char c,WheelBox2 &box) {
     return withNativeFinally([&] {fontGlyph(wheelFont.instance,&box,long(uint8_t(c)));},[](bool) noexcept {}) &&
            std::isfinite(box.x0) && std::isfinite(box.x1) && box.x1>=box.x0 && box.y1>=box.y0;
 }
-static float wheelTextWidth(const char *text,float height) {
+static float wheelTextWidth(const char *text,float height,unsigned limit=WheelTextLength) {
     if(!wheelFont.ready)return 0;
     const float scale=height/wheelFont.cell;
     float width=0;
-    for(unsigned i=0;text[i] && i!=WheelTextLength;++i) {
+    limit=std::min(limit,WheelTextMaxLength);
+    for(unsigned i=0;text[i] && i!=limit;++i) {
         WheelBox2 box{};
         if(wheelGlyph(text[i],box))width+=(box.x1-box.x0)*wheelFont.texels[0]*scale;
     }
     return width;
 }
-static void drawWheelText(const char *text,const WheelBillboard &b,float u,float v,float height,uint32_t tint) {
+static void drawWheelText(const char *text,const WheelBillboard &b,float u,float v,float height,uint32_t tint,
+                          unsigned limit=WheelTextLength) {
     if(!wheelFont.ready || !steeringWheelTextureReady(wheelFont.texture))return;
     wheelBatch.flush();
-    static Vec3 position[WheelTextLength*12];
-    static float uv[WheelTextLength*12][2];
-    static uint32_t color[WheelTextLength*12];
+    static Vec3 position[WheelTextMaxLength*12];
+    static float uv[WheelTextMaxLength*12][2];
+    static uint32_t color[WheelTextMaxLength*12];
     const float scale=height/wheelFont.cell,top=v+.5f*height;
     unsigned n=0;
-    for(unsigned i=0;text[i] && i!=WheelTextLength;++i) {
+    limit=std::min(limit,WheelTextMaxLength);
+    for(unsigned i=0;text[i] && i!=limit;++i) {
         WheelBox2 box{};
         if(!wheelGlyph(text[i],box))continue;
         const float w=(box.x1-box.x0)*wheelFont.texels[0]*scale,h=(box.y1-box.y0)*wheelFont.texels[1]*scale;
@@ -10990,6 +11221,170 @@ static void drawWeaponWheels() {
     // the world left it (a fogged HUD draw is rejected and drops the pair).
     if(fogControl) {
         if(wasFog)(*enableFog)();
+        else (*disableFog)();
+    }
+}
+// Name tags ([Multiplayer] Nametags): each other player's name over their
+// head, as QuakeSpasm VR shows them, with a small microphone on the tag while
+// that player talks ([Voice] Indicators). The name
+// is the Steam persona name each SS2VR client reports about itself (relayed by
+// the server, multiplayer::personaName), else the game's player name
+// (CPlayerPuppetEntity+0x888, a CString whose first field is its text; read
+// by CPlayerBrainEntity::GetPuppetName, Sam2Game RVA 0xED320).
+// Collected on the game thread (voiceTick); drawn in each eye after the root
+// world, billboarded to the head, world-locked over the body, and sized with
+// distance so a tag stays readable far away. Never for the local player.
+struct Nametag {
+    uint32_t player = 0;
+    Vec3 position{};
+    bool positioned = false;
+    char name[WheelTextMaxLength]{};
+};
+static SRWLOCK nametagLock = SRWLOCK_INIT;
+static std::array<Nametag, 18> nametagList{};
+static unsigned nametagCount = 0;
+// The tag text: the player's Steam persona name when their SS2VR client sent
+// it (multiplayer::personaName), else the game's player name; both without
+// markup or control characters, in the font's printable ASCII.
+static void copyPlayerName(void *player, uint32_t handle, char (&out)[WheelTextMaxLength]) {
+    out[0] = 0;
+    char persona[MaxPersonaBytes + 1]{};
+    std::string text;
+    if (multiplayer::personaName(handle, persona, sizeof persona))
+        text = tagText(sanitizePersona(persona), WheelTextMaxLength - 1);
+    if (text.empty()) {
+        const char *name = nullptr;
+        if (!readableMemory(static_cast<uint8_t *>(player) + 0x888, 4)) return;
+        std::memcpy(&name, static_cast<uint8_t *>(player) + 0x888, 4);
+        size_t n = 0;
+        while (name && n < 128 && readableMemory(name + n, 1) && name[n]) ++n;
+        if (name) text = tagText(sanitizePersona(std::string_view(name, n)), WheelTextMaxLength - 1);
+    }
+    std::snprintf(out, sizeof out, "%s", text.c_str());
+}
+static void nametagTick(void *p) {
+    std::array<Nametag, 18> next{};
+    unsigned count = 0;
+    if (settings.nametags && p && singlePlayer && !singlePlayer() && baseViewOrigin && isAlive && pointerHandle)
+        for (void *player : multiplayer::activePlayers()) {
+            if (!player || player == p || count >= next.size() || !isAlive(player)) continue;
+            auto &tag = next[count];
+            tag.player = pointerHandle(player);
+            Pose view{};
+            baseViewOrigin(player, &view, 0);
+            tag.position = view.p;
+            tag.positioned = finite(view);
+            copyPlayerName(player, tag.player, tag.name);
+            if (!tag.name[0]) std::snprintf(tag.name, sizeof tag.name, "Player");
+            if (tag.player) ++count;
+        }
+    AcquireSRWLockExclusive(&nametagLock);
+    nametagList = next;
+    nametagCount = count;
+    ReleaseSRWLockExclusive(&nametagLock);
+}
+static void drawNametags() {
+    nametagsShown = false;
+    if (!settings.nametags || !wheelFont.ready || !eyeAnchorReady || !nativeMainThread || !nativeMainThread() ||
+        !eyeSnapshot.ui.gameplay || !rootView || !currentCanvas || !*currentCanvas || !unbindVertexBuffers ||
+        !*unbindVertexBuffers || !bindVertexArray || !*bindVertexArray || !drawVertices || !*drawVertices ||
+        !useSimpleShader || !constantColor || !currentTexture || !nativeBlendType || !blendSource ||
+        !blendDestination || !setBlendFunction || !*setBlendFunction)
+        return;
+    std::array<Nametag, 18> tags;
+    AcquireSRWLockShared(&nametagLock);
+    tags = nametagList;
+    const unsigned count = nametagCount;
+    ReleaseSRWLockShared(&nametagLock);
+    if (!count) return;
+    const Pose head = worldHeadTracking(eyeAnchor, eyeSnapshot.origin, eyeSnapshot.turn, eyeRequest.input.head);
+    if (!finite(head)) return;
+    ortho();
+    activateView(rootView);
+    const bool wasDepth = *depthEnabled != 0, wasWrite = *depthWriting != 0;
+    const bool wasBlend = *blending != 0, wasAlpha = *alphaTesting != 0;
+    const bool fogControl = fogging && enableFog && disableFog && *enableFog && *disableFog,
+               wasFog = fogControl && *fogging != 0;
+    const int priorSource = *blendSource, priorDestination = *blendDestination, priorComparison = *depthComparison;
+    // Over the world, so a tag shows where a player is even behind cover; unfogged.
+    (*disableDepth)();
+    (*disableDepthWrite)();
+    (*disableAlpha)();
+    if (fogControl) (*disableFog)();
+    nativeBlendType(501); // GFU_BT_TRANSLUCENT
+    (*unbindVertexBuffers)();
+    useSimpleShader(0);
+    constexpr uint32_t green = 0x3cdc5affu; // RGBA, as the talking rings.
+    for (unsigned i = 0; i < count && i < tags.size(); ++i) {
+        const auto &tag = tags[i];
+        Pose body;
+        // The anchor this frame's avatar is posed at, else the tick's eye place.
+        const bool anchored = tag.player && remote_render::frozenBodyAnchor(tag.player, body);
+        if (!tag.player || (!anchored && !tag.positioned)) continue;
+        const Vec3 eye = anchored ? body.p : tag.position;
+        if (!std::isfinite(eye.x + eye.y + eye.z)) continue;
+        const Vec3 toEye = eye - head.p;
+        const float distance = std::sqrt(dot(toEye, toEye));
+        if (!(distance > .3f) || distance > 300) continue;
+        // About 0.6 degrees per text line however far, never under 5 cm.
+        const float height = std::max(.05f, .0105f * distance);
+        const bool talking = settings.voice.indicators && voice::talking(tag.player);
+        const float pad = .35f * height, mic = talking ? .9f * height : 0;
+        const float textWidth = wheelTextWidth(tag.name, height, WheelTextMaxLength);
+        if (!(textWidth > 0)) continue;
+        const float width = textWidth + mic + 2 * pad, panel = 1.45f * height;
+        const Vec3 centre = eye + Vec3{0, .3f + .5f * panel, 0};
+        Vec3 forward = head.p - centre;
+        const float reach = std::sqrt(dot(forward, forward));
+        if (!(reach > .1f)) continue;
+        forward = forward * (1 / reach);
+        Vec3 right = cross(Vec3{0, 1, 0}, forward);
+        const float rightLength = std::sqrt(dot(right, right));
+        if (!(rightLength > .05f)) continue; // Straight above or below: no upright tag.
+        right = right * (1 / rightLength);
+        const WheelBillboard b{centre, right, cross(forward, right)};
+        const float u0 = -.5f * width, u1 = .5f * width, v0 = -.5f * panel, v1 = .5f * panel;
+        wheelBatch.quad(talking ? 0x123a1ed0u : 0x0c1018b8u, b, u0, v0, u1, v1);
+        if (talking) {
+            const float edge = .06f * height;
+            wheelBatch.quad(green, b, u0, v1 - edge, u1, v1);
+            wheelBatch.quad(green, b, u0, v0, u1, v0 + edge);
+            wheelBatch.quad(green, b, u0, v0, u0 + edge, v1);
+            wheelBatch.quad(green, b, u1 - edge, v0, u1, v1);
+            // Microphone: a capsule head in a cradle on a stand.
+            const float c = u0 + pad + .5f * mic, s = height;
+            const auto at = [&](float u, float v) { return WheelBillboard{b.at(u, v), b.right, b.up}; };
+            wheelBatch.quad(green, b, c - .13f * s, -.02f * s, c + .13f * s, .26f * s);
+            wheelBatch.ring(green, at(c, .26f * s), 0, .13f * s, 16);
+            wheelBatch.ring(green, at(c, -.02f * s), 0, .13f * s, 16);
+            wheelBatch.quad(green, b, c - .25f * s, -.05f * s, c - .2f * s, .14f * s);
+            wheelBatch.quad(green, b, c + .2f * s, -.05f * s, c + .25f * s, .14f * s);
+            // The cradle's lower half: from 3 o'clock through 6 to 9 (arc sweeps from 12).
+            wheelBatch.arc(green, WheelBillboard{b.at(c, -.05f * s), b.up * -1, b.right}, .2f * s, .25f * s, .5f, 16);
+            wheelBatch.quad(green, b, c - .025f * s, -.38f * s, c + .025f * s, -.25f * s);
+            wheelBatch.quad(green, b, c - .14f * s, -.42f * s, c + .14f * s, -.37f * s);
+        }
+        wheelBatch.flush();
+        const float u = u0 + pad + mic, shadow = .06f * height;
+        drawWheelText(tag.name, b, u + shadow, -shadow, height, 0xa0000000u, WheelTextMaxLength);
+        drawWheelText(tag.name, b, u, 0, height, talking ? 0xffb4ffc4u : 0xffffffffu, WheelTextMaxLength); // ARGB
+        useSimpleShader(0);
+        nametagsShown = true;
+    }
+    wheelBatch.flush();
+    (*unbindVertexBuffers)(); // Leave no client arrays bound to later native draws.
+    (*setBlendFunction)(priorSource, priorDestination);
+    if (wasBlend) (*enableBlend)();
+    else (*disableBlend)();
+    if (wasDepth) (*enableDepth)();
+    else (*disableDepth)();
+    if (wasWrite) (*enableDepthWrite)();
+    else (*disableDepthWrite)();
+    if (wasAlpha) (*enableAlpha)();
+    else (*disableAlpha)();
+    (*setDepthComparison)(priorComparison);
+    if (fogControl) {
+        if (wasFog) (*enableFog)();
         else (*disableFog)();
     }
 }
@@ -11330,7 +11725,55 @@ static void frame() {
 }
 } // namespace low_spec
 bool lowSpecActive() noexcept { return settings.lowSpec; }
+// [Render] LensFlares: in VR the game's lens flare parts other than the glow at
+// the light itself (rings, discs, the rainbow halo) are placed by the screen's
+// centre and slide over the ground and water with the head; players took them
+// for a head-following water reflection. efx_iLensFlareQuality (Engine) is
+// lowered while VR input is live (water::lensFlareQuality); the player's value
+// is put back on the desktop and before the game saves its cvars.
+namespace lens_flares {
+static low_spec::Override<int32_t> quality;
+static void restore() { quality.restore(); }
+static void frame() {
+    static bool resolved = false;
+    if (!resolved) {
+        resolved = true;
+        low_spec::resolve(quality, L"Engine.dll", "?efx_iLensFlareQuality@SeriousEngine@@3JA");
+        log("Lens flare cvar=%d", quality.cvar != nullptr);
+    }
+    if (!quality.cvar || !vrInputLive() || settings.lensFlares >= 2) { restore(); return; }
+    const int32_t own = quality.active && *quality.cvar == quality.written ? quality.configured : *quality.cvar;
+    const int32_t want = ss2vr::water::lensFlareQuality(own, settings.lensFlares);
+    if (!quality.active && want == own) return;
+    quality.apply(want);
+    static int noted = -1;
+    if (noted != settings.lensFlares) {
+        noted = settings.lensFlares;
+        log("Lens flares in VR (LensFlares=%d): efx_iLensFlareQuality %d -> %d", settings.lensFlares, int(own), int(want));
+    }
+}
+// [Render] LensFlareStrength: CFlareRenderable::RenderObject (Engine) turns
+// each part's brightness into an HSV value and calls colFromHSV once per part
+// (RVA 1591D7) for the colour it draws additively; Engine has no intensity
+// cvar. While a flare renders in VR the value is scaled (water::lensFlareValue).
+// Nothing is written to the game, so the desktop needs no restore.
+using RenderObject = void(__thiscall *)(void *, void *);
+using FromHsv = uint32_t(__cdecl *)(int32_t, int32_t, int32_t);
+static RenderObject originalRender = nullptr;
+static FromHsv originalFromHsv = nullptr;
+static thread_local bool rendering = false;
+static uint32_t __cdecl fromHsv(int32_t hue, int32_t saturation, int32_t value) {
+    if (rendering) value = ss2vr::water::lensFlareValue(value, settings.lensFlareStrength);
+    return originalFromHsv(hue, saturation, value);
+}
+static void __fastcall render(void *flare, void *, void *command) {
+    if (!vrInputLive() || !(settings.lensFlareStrength < 1)) { originalRender(flare, command); return; }
+    rendering = true;
+    withNativeFinally([&] { originalRender(flare, command); }, [](bool) noexcept { rendering = false; });
+}
+} // namespace lens_flares
 void restoreDrawDistance() noexcept {
+    lens_flares::restore();
     low_spec::restore();
     draw_distance::lod.restore();
     draw_distance::clutter.restore();
@@ -11339,7 +11782,8 @@ static int __cdecl appForeground() {
     pollSettingsFile(); // Menus too: the options panel opens over the game's menus.
     draw_distance::frame();
     low_spec::frame();
-    applyEyeCanvas();   // In play too: the canvas changes between the front end (16:9) and a level (eye size).
+    lens_flares::frame();
+    applyEyeCanvas();  // In play too: the canvas changes between the front end (16:9) and a level (eye size).
     maintainSpatialAudio();
     voiceFrame();
     // Desktop play (no headset driving the game): VR options from under the game's menus.
@@ -11706,6 +12150,8 @@ static void __fastcall poll(void *b, void *) {
                 s.input.primaryInputGeneration[h], s.input.sequence);
     updateSteeringWheel(s); // Before controlsLock: may load a native texture.
     loadWeaponWheelTextures(s);
+    if (settings.nametags && singlePlayer && !singlePlayer() && nativeMainThread && nativeMainThread())
+        loadWheelFont(); // Name tags (once).
     loadWeaponWheelModels(s);
     const bool respawn = respawnRoute(s), netricsa = netricsaOpen(s);
     AcquireSRWLockExclusive(&controlsLock);
@@ -12232,7 +12678,7 @@ static void finishRoomscaleRevision(LocalRoomscaleAttempt& c,bool moved,bool set
             roomscaleFaulted.store(true);nativeInputFailed();
             current.generation=advanceEpochUnlocked();
             current.ui.trackingGeneration=current.generation;
-            current.ui.gameplay=0;current.menuView=false;
+            current.ui.gameplay=0;current.menuView=false;current.worldView=false;current.holdWorld=false;
         }
     }
     ReleaseSRWLockExclusive(&snapshotLock);
@@ -13149,6 +13595,8 @@ bool attach(bool headless) {
         // At the front end (startup) the front-end canvas's 16:9 applies instead
         // (bridge followCanvasResolution, set again as the main menu is created).
         setLevelUiAspect(settings.uiAspect);
+        setWidescreenFilms(settings.widescreenFilms);
+        setVrViewOnly(settings.vrViewOnly);
         installMainMenuLayout();
         auto *aspect = reinterpret_cast<float *>(reinterpret_cast<uintptr_t>(g) + 0x3f9de0);
         if (levelActive()) {
@@ -13243,6 +13691,8 @@ bool attach(bool headless) {
     primaryOperatorReturn = reinterpret_cast<uintptr_t>(g) + 0xa6e09;
     primaryHeldReturn = reinterpret_cast<uintptr_t>(g) + 0xf6f1f;
     sniperBaseStepReturn = reinterpret_cast<uintptr_t>(g)+0x172830;
+    weaponReacquireTarget[0] = reinterpret_cast<uintptr_t>(g)+0x49fa0;
+    weaponReacquireTarget[1] = reinterpret_cast<uintptr_t>(g)+0x49ae0;
     sawVtable = reinterpret_cast<uintptr_t>(g)+0x2cdd10;
     sawReleaseReturn = reinterpret_cast<uintptr_t>(g)+0x165498;
     weaponHeldReturn = reinterpret_cast<uintptr_t>(g)+0xf6f1f;
@@ -13712,6 +14162,13 @@ bool attach(bool headless) {
             const char *bloom = "?RenderEffect@CBloomRenderable@SeriousEngine@@UAEXPAVCEffectRenCmd@2@@Z";
             if (procRender && GetProcAddress(procRender, bloom)) H(procRender, bloom, bloomRenderEffect, originalBloomRender);
             else log("Bloom renderable not hooked (ProcRender.dll %s)", procRender ? "lacks the export" : "not loaded");
+            // Optional: [Render] LensFlareStrength dims the lens flares in VR.
+            const char *flare = "?RenderObject@CFlareRenderable@SeriousEngine@@UAEXPAVCObjRenCmd@2@@Z";
+            const char *fromHsv = "?colFromHSV@SeriousEngine@@YAKJJJ@Z";
+            if (GetProcAddress(e, flare) && GetProcAddress(e, fromHsv)) {
+                H(e, flare, lens_flares::render, lens_flares::originalRender);
+                H(e, fromHsv, lens_flares::fromHsv, lens_flares::originalFromHsv);
+            } else log("Lens flare strength not hooked (Engine.dll lacks the exports)");
         }
         H(e, "?GetControlValue@CKbdMouseInputDevice@SeriousEngine@@UAEMJ@Z", mouseControlValue, originalMouseControl);
         H(e, "?SubstituteCommands@CInputBindings@SeriousEngine@@QAE?AVCString@2@PBD@Z", substituteCommands,

@@ -79,8 +79,10 @@ struct WheelUi {
 };
 // Ui::gameplay: tracked play with controls (On); a ride transition, the host holding the
 // last world frame (Hold); a pause menu over a live level, the world rendered in stereo
-// behind the menu with every control off (MenuView).
-enum GameplayState : uint32_t { GameplayOff = 0, GameplayOn = 1, GameplayHold = 2, GameplayMenuView = 3 };
+// behind the menu with every control off (MenuView); the world rendered in stereo from the
+// head with every control off and no panel (View: a co-op client between VR leases, a
+// ride's mount animation), so the headset never falls back to the flat window.
+enum GameplayState : uint32_t { GameplayOff = 0, GameplayOn = 1, GameplayHold = 2, GameplayMenuView = 3, GameplayView = 4 };
 struct Ui {
     uint64_t tickMs = 0;
     uint32_t gameplay = 0, trackingGeneration = 0;

@@ -59,5 +59,25 @@ int main() {
         assert(water::neutralImageLevel(200, 0) == 0 && water::neutralImageLevel(200, -1) == 0 && water::neutralImageLevel(200, 9) == 255);
         assert(water::neutralImageLevel(200, std::nanf("")) == 0);
     }
+    {
+        // Lens flares in VR: by default only the glow at the light (the other parts
+        // follow the head), never more than the player's own quality, off stays off.
+        for (int configured = -2; configured <= 5; ++configured) {
+            const int own = configured < 0 ? 0 : configured > 3 ? 3 : configured;
+            assert(water::lensFlareQuality(configured, 0) == 0);
+            assert(water::lensFlareQuality(configured, 1) == (own ? 1 : 0));
+            assert(water::lensFlareQuality(configured, 2) == own);
+        }
+        assert(water::lensFlareQuality(3, -1) == 0 && water::lensFlareQuality(3, 7) == 3);
+    }
+    {
+        // Lens flare strength scales the HSV value handed to colFromHSV.
+        assert(water::lensFlareValue(255, 1) == 255 && water::lensFlareValue(255, 2) == 255);
+        assert(water::lensFlareValue(255, .5f) == 128 && water::lensFlareValue(200, .5f) == 100);
+        assert(water::lensFlareValue(255, 0) == 0 && water::lensFlareValue(255, -1) == 0);
+        assert(water::lensFlareValue(255, std::nanf("")) == 255); // An unset value: the game's own.
+        assert(water::lensFlareValue(0, .5f) == 0 && water::lensFlareValue(-3, .5f) == 0);
+        for (int v = 0; v <= 255; ++v) assert(water::lensFlareValue(v, .3f) <= v);
+    }
     std::puts("Water reflection checks passed");
 }
