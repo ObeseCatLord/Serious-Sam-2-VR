@@ -26,6 +26,9 @@ bool voiceSession();
 // client reported, relayed by the server; false when unknown (older builds on
 // either end, no Steam). Any thread.
 bool personaName(uint32_t avatar, char *out, size_t size);
+// The local player's own Steam persona name (sanitized UTF-8); false without
+// Steam. Game thread.
+bool localPersonaName(char *out, size_t size);
 // Game thread: the local player's packet (client: to the server, which relays
 // it; listen host: to every negotiated peer).
 bool sendVoice(void *localPlayer, network::VoicePacket packet);

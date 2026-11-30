@@ -6,6 +6,7 @@
 #include "common/math.hpp"
 #include "common/network.hpp"
 #include "common/settings.hpp"
+#include "common/wrist_panel.hpp"
 #include <cstdint>
 
 namespace ss2vr::game::voice {
@@ -37,6 +38,9 @@ void receive(uint32_t avatar, uint32_t incarnation, const network::VoicePacket &
 // Indicators (any thread).
 bool sending();
 bool talking(uint32_t avatar);
+// The local microphone as the audio thread last saw it (the wrist mic
+// indicator); Off before the thread runs.
+wrist_panel::Mic micState();
 Scene lastScene();
 
 } // namespace ss2vr::game::voice

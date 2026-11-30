@@ -37,7 +37,7 @@ enum OptionsItem : unsigned {
     OptVoiceReceive, OptMicrophone, OptMicDevice, OptMicSensitivity, OptMicGain, OptVoiceVolume, OptRadioVolume,
     OptVoiceRange, OptVoiceIndicators,
     // Interface
-    OptHud, OptHudSize, OptLasers, OptLaserRange, OptAmmoScreens, OptMenuDistance, OptMenuSize,
+    OptHud, OptHudSize, OptWristMic, OptWristPlayers, OptWristPanelOffset, OptLasers, OptLaserRange, OptAmmoScreens, OptMenuDistance, OptMenuSize,
     OptCount
 };
 inline constexpr unsigned OptionsPageCount = 5;
@@ -56,7 +56,8 @@ inline constexpr OptionKey OptionKeys[OptCount] = {
     {L"Voice", L"Receive"}, {L"Voice", L"Microphone"}, {L"Voice", L"InputDevice"}, {L"Voice", L"Sensitivity"},
     {L"Voice", L"InputGain"}, {L"Voice", L"Volume"}, {L"Voice", L"RadioVolume"}, {L"Voice", L"SpatialDistanceMeters"},
     {L"Voice", L"Indicators"},
-    {L"HUD", L"Mode"}, {L"HUD", L"WristScale"}, {L"Laser", L"Enabled"}, {L"Laser", L"MaxDistanceMeters"},
+    {L"HUD", L"Mode"}, {L"HUD", L"WristScale"}, {L"HUD", L"WristMic"}, {L"HUD", L"WristPlayerList"},
+    {L"HUD", L"WristPanelOffsetCm"},     {L"Laser", L"Enabled"}, {L"Laser", L"MaxDistanceMeters"},
     {L"Weapons", L"AmmoScreens"}, {L"Comfort", L"MenuDistanceMeters"}, {L"Comfort", L"MenuWidthMeters"}};
 inline unsigned pageItems(unsigned page) { return page < OptionsPageCount ? OptionsPageStart[page + 1] - OptionsPageStart[page] : 0; }
 struct OptionsContext {
@@ -189,6 +190,16 @@ inline OptionsRow vrOptionRow(unsigned item, const VrSettings &settings, const V
     case OptHudSize:
         return {L"Wrist HUD size", format(L"%.0f cm", double(std::lround(settings.hudWristScale * 100))),
                 L"The width the full HUD spans on a wrist.", L"", fraction(settings.hudWristScale, .2f, .6f), settings.hudMode != 1};
+    case OptWristMic:
+        return {L"Wrist microphone", onOff(settings.hudWristMic),
+                L"Your microphone's state on the left forearm in multiplayer: off, open, no mic, hand to mouth, or talking."};
+    case OptWristPlayers:
+        return {L"Wrist player list", onOff(settings.hudWristPlayerList),
+                L"The players in a multiplayer game on the left forearm, with who is talking. Turn the forearm toward you to read it."};
+    case OptWristPanelOffset:
+        return {L"Wrist list position", format(L"%+.0f cm", double(std::lround(settings.hudWristPanelOffset * 100))),
+                L"Moves the microphone and player list along the left forearm: + toward the elbow.", L"",
+                fraction(settings.hudWristPanelOffset * 100, -10, 15), !settings.hudWristMic && !settings.hudWristPlayerList};
     case OptLasers:
         return {L"Aim lasers", onOff(settings.lasers), L"A laser from each weapon shows where it aims."};
     case OptLaserRange:
@@ -296,6 +307,14 @@ inline bool changeOption(unsigned item, int direction, VrSettings &settings, con
     case OptVoiceIndicators: toggle(v.indicators); break;
     case OptHud: settings.hudMode = settings.hudMode == 1 ? 0 : 1; saveSetting(item, settings.hudMode); break;
     case OptHudSize: number(settings.hudWristScale, .02f, .2f, .6f); break;
+    case OptWristMic: toggle(settings.hudWristMic); break;
+    case OptWristPlayers: toggle(settings.hudWristPlayerList); break;
+    case OptWristPanelOffset: {
+        float centimetres = settings.hudWristPanelOffset * 100;
+        number(centimetres, 1, -10, 15); // Saved in centimetres ([HUD] WristPanelOffsetCm).
+        settings.hudWristPanelOffset = centimetres / 100;
+        break;
+    }
     case OptLasers: toggle(settings.lasers); break;
     case OptLaserRange: number(settings.laserDistance, 10, 10, 200); break;
     case OptAmmoScreens: toggle(settings.ammoScreens); break;

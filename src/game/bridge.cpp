@@ -4,6 +4,7 @@
 #include "common/foveation.hpp"
 #include "common/winpath.hpp"
 #include "common/frame_policy.hpp"
+#include "common/wrist_panel.hpp"
 #include "common/host_supervisor.hpp"
 #include "common/session_focus.hpp"
 #include "common/single_pass_math.hpp"
@@ -1453,11 +1454,7 @@ static bool flushHudLayer(IDirect3DDevice9 *d) noexcept {
             // away from you, the face tilted 35 degrees toward the eyes (mirrored per hand;
             // panel axes in the aim frame: left X=-Z Y=-X, right X=+Z Y=+X, normal +Y).
             if (!input.handValid[side] || !finite(input.hand[side])) continue;
-            const Pose aim{normalize(input.hand[side].q),input.hand[side].p};
-            const Quat face = side==0 ? Quat{-.5f,.5f,.5f,.5f} : Quat{-.5f,-.5f,-.5f,.5f};
-            const float half = Pi*35.f/360.f;
-            const Pose watch{normalize(multiply(multiply(aim.q,face),Quat{std::sin(half),0,0,std::cos(half)})),
-                             aim.p + rotate(aim.q,Vec3{0,.035f,.11f + hud_wrist::offset()})};
+            const Pose watch = wrist_panel::watchPose(input.hand[side],side,wrist_panel::WatchAlong + hud_wrist::offset());
             const auto project = [&](const float (&corner)[4][4],HudVertex (&out)[2][4]) {
                 for (unsigned i=0;i<2;++i) {
                     const Matrix34 panel = matrix(compose(inverse(uiFrame.request.eye[i]),watch));

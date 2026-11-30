@@ -92,6 +92,9 @@ inline VrSettings loadSettings(const std::wstring &filename) {
     settings.hudMode = int(number(L"HUD", L"Mode", 1, 0, 1) + .5f);
     settings.hudWristScale = number(L"HUD", L"WristScale", .31f, .1f, 1.f);
     settings.hudWristOffset = number(L"HUD", L"WristOffsetCm", 0, -10, 15) / 100;
+    settings.hudWristMic = number(L"HUD", L"WristMic", 1, 0, 1) >= .5f;
+    settings.hudWristPlayerList = number(L"HUD", L"WristPlayerList", 1, 0, 1) >= .5f;
+    settings.hudWristPanelOffset = number(L"HUD", L"WristPanelOffsetCm", 0, -10, 15) / 100;
     settings.nativeWeaponList = number(L"HUD", L"NativeWeaponList", 0, 0, 1) >= .5f;
     {
         auto &v = settings.voice;

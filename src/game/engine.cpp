@@ -756,6 +756,10 @@ static void pollSettingsFile() {
     settings.filmsSilenceMusic = fresh.filmsSilenceMusic;
     settings.hudMode = fresh.hudMode;
     settings.hudWristScale = fresh.hudWristScale;
+    settings.hudWristOffset = fresh.hudWristOffset;
+    settings.hudWristMic = fresh.hudWristMic;
+    settings.hudWristPlayerList = fresh.hudWristPlayerList;
+    settings.hudWristPanelOffset = fresh.hudWristPanelOffset;
     settings.voice = fresh.voice;
     settings.poseStreamHz = fresh.poseStreamHz;
     multiplayer::setPoseStreamHz(fresh.poseStreamHz);
@@ -2711,6 +2715,7 @@ static bool labPlacement(void *puppet, Pose &out);
 static uint64_t lastVoiceTick = 0;
 static voice::Scene lastVoiceListener;
 static void nametagTick(void *p);
+static void wristPanelTick(void *p);
 static void voiceTick(void *p, const Snapshot &s) {
     lastVoiceTick = GetTickCount64();
     voice::configure(settings.voice);
@@ -2762,6 +2767,7 @@ static void voiceTick(void *p, const Snapshot &s) {
     }
     voice::publish(scene);
     nametagTick(p);
+    wristPanelTick(p);
     network::VoicePacket packet;
     for (unsigned i = 0; i < 8 && voice::takeOutbound(packet); ++i)
         if (p) multiplayer::sendVoice(p, packet);
@@ -5998,6 +6004,7 @@ static void drawAmmoScreens();
 static bool drivenVehicle(void *ride);
 static void drawVoiceIndicators();
 static void drawNametags();
+static void drawWristPanel();
 static bool nametagsShown = false; // This eye drew name tags (their mic replaces the rings).
 static void drawSteeringWheel();
 static void drawWeaponWheels();
@@ -6038,6 +6045,7 @@ static void __fastcall viewExecute(void *command, void *) {
             drawAmmoScreens();
             drawNametags();
             drawVoiceIndicators();
+            drawWristPanel();
             notePerfSection(1, sectionStart);
             drawSteeringWheel();
             QueryPerformanceCounter(&sectionStart);
@@ -11459,6 +11467,20 @@ static void copyPlayerName(void *player, uint32_t handle, char (&out)[WheelTextM
     }
     std::snprintf(out, sizeof out, "%s", text.c_str());
 }
+// A microphone (a capsule head in a cradle on a stand) centred at (c, v), `s`
+// metres per text line; RGBA. Name tags and the wrist panel.
+static void micGlyph(uint32_t rgba, const WheelBillboard &b, float c, float v, float s) {
+    const auto at = [&](float u, float w) { return WheelBillboard{b.at(u, w), b.right, b.up}; };
+    wheelBatch.quad(rgba, b, c - .13f * s, v - .02f * s, c + .13f * s, v + .26f * s);
+    wheelBatch.ring(rgba, at(c, v + .26f * s), 0, .13f * s, 16);
+    wheelBatch.ring(rgba, at(c, v - .02f * s), 0, .13f * s, 16);
+    wheelBatch.quad(rgba, b, c - .25f * s, v - .05f * s, c - .2f * s, v + .14f * s);
+    wheelBatch.quad(rgba, b, c + .2f * s, v - .05f * s, c + .25f * s, v + .14f * s);
+    // The cradle's lower half: from 3 o'clock through 6 to 9 (arc sweeps from 12).
+    wheelBatch.arc(rgba, WheelBillboard{b.at(c, v - .05f * s), b.up * -1, b.right}, .2f * s, .25f * s, .5f, 16);
+    wheelBatch.quad(rgba, b, c - .025f * s, v - .38f * s, c + .025f * s, v - .25f * s);
+    wheelBatch.quad(rgba, b, c - .14f * s, v - .42f * s, c + .14f * s, v - .37f * s);
+}
 static void nametagTick(void *p) {
     std::array<Nametag, 18> next{};
     unsigned count = 0;
@@ -11548,18 +11570,7 @@ static void drawNametags() {
             wheelBatch.quad(green, b, u0, v0, u1, v0 + edge);
             wheelBatch.quad(green, b, u0, v0, u0 + edge, v1);
             wheelBatch.quad(green, b, u1 - edge, v0, u1, v1);
-            // Microphone: a capsule head in a cradle on a stand.
-            const float c = u0 + pad + .5f * mic, s = height;
-            const auto at = [&](float u, float v) { return WheelBillboard{b.at(u, v), b.right, b.up}; };
-            wheelBatch.quad(green, b, c - .13f * s, -.02f * s, c + .13f * s, .26f * s);
-            wheelBatch.ring(green, at(c, .26f * s), 0, .13f * s, 16);
-            wheelBatch.ring(green, at(c, -.02f * s), 0, .13f * s, 16);
-            wheelBatch.quad(green, b, c - .25f * s, -.05f * s, c - .2f * s, .14f * s);
-            wheelBatch.quad(green, b, c + .2f * s, -.05f * s, c + .25f * s, .14f * s);
-            // The cradle's lower half: from 3 o'clock through 6 to 9 (arc sweeps from 12).
-            wheelBatch.arc(green, WheelBillboard{b.at(c, -.05f * s), b.up * -1, b.right}, .2f * s, .25f * s, .5f, 16);
-            wheelBatch.quad(green, b, c - .025f * s, -.38f * s, c + .025f * s, -.25f * s);
-            wheelBatch.quad(green, b, c - .14f * s, -.42f * s, c + .14f * s, -.37f * s);
+            micGlyph(green, b, u0 + pad + .5f * mic, 0, height);
         }
         wheelBatch.flush();
         const float u = u0 + pad + mic, shadow = .06f * height;
@@ -11570,6 +11581,245 @@ static void drawNametags() {
     }
     wheelBatch.flush();
     (*unbindVertexBuffers)(); // Leave no client arrays bound to later native draws.
+    (*setBlendFunction)(priorSource, priorDestination);
+    if (wasBlend) (*enableBlend)();
+    else (*disableBlend)();
+    if (wasDepth) (*enableDepth)();
+    else (*disableDepth)();
+    if (wasWrite) (*enableDepthWrite)();
+    else (*disableDepthWrite)();
+    if (wasAlpha) (*enableAlpha)();
+    else (*disableAlpha)();
+    (*setDepthComparison)(priorComparison);
+    if (fogControl) {
+        if (wasFog) (*enableFog)();
+        else (*disableFog)();
+    }
+}
+// Left wrist voice panel ([HUD] WristMic, WristPlayerList; wrist_panel.hpp):
+// the microphone's state and, in multiplayer, one line per player, on the left
+// forearm just past the watch face toward the elbow. Drawn in each eye after
+// the root world like the name tags, in the watch frame of the left controller,
+// fading in only while the forearm faces the eyes (as you look at a watch), so
+// it never covers the view while aiming. Rows are collected on the game thread
+// (voiceTick). Lab: SS2VR_LAB_WRIST_PLAYERS=1 shows the panel in single player
+// with three made-up players (one talking every other second, one down).
+constexpr unsigned WristPanelPlayers = 8, WristNameLength = 16;
+struct WristRow {
+    uint32_t player = 0;
+    bool self = false, down = false;
+    int lab = 0; // Lab rows: 1 talking every other second, 2 down, 3 quiet.
+    char name[WristNameLength + 1]{};
+};
+static SRWLOCK wristPanelLock = SRWLOCK_INIT;
+static std::array<WristRow, WristPanelPlayers> wristRows{};
+static unsigned wristRowCount = 0;
+static bool wristMultiplayer = false; // The tick saw a multiplayer game.
+static const bool labWristPlayers = [] {
+    wchar_t v[2]{};
+    return GetEnvironmentVariableW(L"SS2VR_LAB_WRIST_PLAYERS", v, 2) == 1 && v[0] == L'1';
+}();
+static void wristPanelTick(void *p) {
+    std::array<WristRow, WristPanelPlayers> next{};
+    unsigned count = 0;
+    const bool multi = singlePlayer && !singlePlayer();
+    if (settings.hudWristPlayerList && (multi || labWristPlayers) && p && pointerHandle) {
+        const auto add = [&](void *player, bool self) {
+            if (count >= next.size()) return;
+            auto &row = next[count];
+            row.player = player ? pointerHandle(player) : 0;
+            row.self = self;
+            row.down = player && isAlive && !isAlive(player);
+            char name[WheelTextMaxLength]{};
+            char persona[MaxPersonaBytes + 1]{};
+            if (self && multiplayer::localPersonaName(persona, sizeof persona))
+                std::snprintf(name, sizeof name, "%s", tagText(sanitizePersona(persona), WheelTextMaxLength - 1).c_str());
+            if (!name[0] && player) copyPlayerName(player, row.player, name);
+            std::snprintf(row.name, sizeof row.name, "%s", name[0] ? name : "Player");
+            if (row.player || self) ++count;
+        };
+        add(p, true);
+        if (multi)
+            for (void *player : multiplayer::activePlayers())
+                if (player && player != p) add(player, false);
+        if (labWristPlayers && !multi)
+            for (int lab = 1; lab <= 3 && count < next.size(); ++lab) {
+                auto &row = next[count++];
+                row.lab = lab;
+                row.down = lab == 2;
+                std::snprintf(row.name, sizeof row.name, "%s", lab == 1 ? "Lab Talker" : lab == 2 ? "Lab Down" : "Lab Player");
+            }
+    }
+    AcquireSRWLockExclusive(&wristPanelLock);
+    wristRows = next;
+    wristRowCount = count;
+    wristMultiplayer = multi;
+    ReleaseSRWLockExclusive(&wristPanelLock);
+}
+// The microphone line shows in multiplayer (or the lab), else only while a
+// voice session runs (the voice lab's loopback); single player hides it.
+static bool wristMicShown(bool multi, wrist_panel::Mic mic) {
+    using wrist_panel::Mic;
+    return settings.hudWristMic && (multi || labWristPlayers || (mic != Mic::Off && mic != Mic::Idle));
+}
+static bool wristPanelWanted() {
+    return (settings.hudWristMic || settings.hudWristPlayerList) &&
+           ((singlePlayer && !singlePlayer()) || labWristPlayers || wristMicShown(false, voice::micState()));
+}
+static void drawWristPanel() {
+    using wrist_panel::Mic;
+    if (labWristPlayers) {
+        static uint64_t next = 0;
+        const uint64_t tick = GetTickCount64();
+        if (tick >= next) {
+            next = tick + 3000;
+            log("Lab wrist panel gates font=%d anchor=%d gameplay=%d handheld=%d tracked=%d rows=%u mic=%s", int(wheelFont.ready),
+                int(eyeAnchorReady), int(eyeSnapshot.ui.gameplay), int(eyeSnapshot.rider.handheld()),
+                int(controllerTracked(eyeRequest.input, 0)), wristRowCount, wrist_panel::micLabel(voice::micState()));
+        }
+    }
+    if ((!settings.hudWristMic && !settings.hudWristPlayerList) || !wheelFont.ready || !eyeAnchorReady || !nativeMainThread ||
+        !nativeMainThread() || !eyeSnapshot.ui.gameplay || !rootView || !currentCanvas ||
+        !*currentCanvas || !unbindVertexBuffers || !*unbindVertexBuffers || !bindVertexArray || !*bindVertexArray ||
+        !drawVertices || !*drawVertices || !useSimpleShader || !constantColor || !currentTexture || !nativeBlendType ||
+        !blendSource || !blendDestination || !setBlendFunction || !*setBlendFunction || !controllerTracked(eyeRequest.input, 0))
+        return;
+    std::array<WristRow, WristPanelPlayers> rows;
+    AcquireSRWLockShared(&wristPanelLock);
+    rows = wristRows;
+    const unsigned count = std::min<unsigned>(wristRowCount, WristPanelPlayers);
+    const bool multi = wristMultiplayer;
+    ReleaseSRWLockShared(&wristPanelLock);
+    const Mic mic = voice::micState();
+    const bool micShown = wristMicShown(multi, mic);
+    if (!micShown && !count) return;
+    const Pose head = worldHeadTracking(eyeAnchor, eyeSnapshot.origin, eyeSnapshot.turn, eyeRequest.input.head);
+    const Pose aim = worldHandTracking(eyeAnchor, eyeSnapshot.origin, eyeSnapshot.turn, eyeRequest.input.head,
+                                       eyeRequest.input.hand[0]);
+    if (!finite(head) || !finite(aim)) return;
+    // Layout in metres on the face: u along the forearm (+ toward the hand), v
+    // across it (+ away from you). About 1.3 degrees per line at arm's length.
+    const float line = .0105f, micLine = .012f, pitch = 1.45f * line, micPitch = 1.5f * micLine, pad = .004f;
+    const float icon = .9f * line, gap = .25f * line;
+    const char *micText = wrist_panel::micLabel(mic);
+    float width = 0, height = 0;
+    if (micShown) {
+        width = std::max(width, .9f * micLine + gap + wheelTextWidth(micText, micLine, WheelTextMaxLength));
+        height += micPitch;
+    }
+    float you = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        const auto &row = rows[i];
+        float w = icon + gap + wheelTextWidth(row.name, line, WristNameLength);
+        if (row.self) w += gap + (you = wheelTextWidth("(you)", .8f * line, WheelTextMaxLength));
+        if (row.down) w += gap + .7f * line;
+        width = std::max(width, w);
+        height += pitch;
+    }
+    if (!(width > 0) || !(height > 0)) return;
+    width += 2 * pad;
+    height += 2 * pad;
+    // The hand-side edge just past the native watch face; the panel runs toward the elbow.
+    const float edge = wrist_panel::panelEdge(settings.hudWristScale, settings.hudWristOffset, settings.hudWristPanelOffset);
+    const Pose watch = wrist_panel::watchPose(aim, 0, edge + .5f * width);
+    const float facing = wrist_panel::facing(watch, head.p), pointing = wrist_panel::pointing(aim, head.p);
+    const float fade = wrist_panel::watchFade(facing) * wrist_panel::aimFade(pointing);
+    if (labWristPlayers) {
+        static uint64_t next = 0;
+        const uint64_t tick = GetTickCount64();
+        if (tick >= next) {
+            next = tick + 1500;
+            const Vec3 n = rotate(watch.q, Vec3{0, 0, 1}), f = rotate(normalize(aim.q), Vec3{0, 0, -1});
+            log("Lab wrist panel mic=%s rows=%u facing=%.2f pointing=%.2f fade=%.2f size=%.3fx%.3f watch=%.2f,%.2f,%.2f normal=%.2f,%.2f,%.2f "
+                "head=%.2f,%.2f,%.2f aim=%.2f,%.2f,%.2f forward=%.2f,%.2f,%.2f", wrist_panel::micLabel(mic), count,
+                double(facing), double(pointing), double(fade), double(width), double(height), double(watch.p.x), double(watch.p.y),
+                double(watch.p.z), double(n.x), double(n.y), double(n.z), double(head.p.x), double(head.p.y), double(head.p.z),
+                double(aim.p.x), double(aim.p.y), double(aim.p.z), double(f.x), double(f.y), double(f.z));
+        }
+    }
+    if (!(fade > .02f)) return;
+    const WheelBillboard b{watch.p, rotate(watch.q, Vec3{1, 0, 0}), rotate(watch.q, Vec3{0, 1, 0})};
+    using wrist_panel::fadeArgb;
+    using wrist_panel::fadeRgba;
+    ortho();
+    activateView(rootView);
+    const bool wasDepth = *depthEnabled != 0, wasWrite = *depthWriting != 0;
+    const bool wasBlend = *blending != 0, wasAlpha = *alphaTesting != 0;
+    const bool fogControl = fogging && enableFog && disableFog && *enableFog && *disableFog,
+               wasFog = fogControl && *fogging != 0;
+    const int priorSource = *blendSource, priorDestination = *blendDestination, priorComparison = *depthComparison;
+    // Over the world like the watch faces (the HUD layer), unfogged.
+    (*disableDepth)();
+    (*disableDepthWrite)();
+    (*disableAlpha)();
+    if (fogControl) (*disableFog)();
+    nativeBlendType(501); // GFU_BT_TRANSLUCENT
+    (*unbindVertexBuffers)();
+    useSimpleShader(0);
+    constexpr uint32_t green = 0x3cdc5affu, grey = 0x8c96a0ffu, red = 0xe0463cffu, amber = 0xf0b43cffu; // RGBA
+    const float u0 = -.5f * width, u1 = .5f * width, v1 = .5f * height;
+    wheelBatch.quad(fadeRgba(0x0c1018b8u, fade), b, u0, -.5f * height, u1, v1);
+    const auto xMark = [&](uint32_t rgba, float c, float v, float r) {
+        // Two bars of an X centred at (c, v), `r` from the centre along each axis to a tip.
+        const float t = .18f * r * .70710678f; // Half the bar's thickness, across it.
+        for (float k : {1.f, -1.f}) {
+            const Vec3 a = b.at(c - r, v - k * r), e = b.at(c + r, v + k * r);
+            const Vec3 n = (b.right * -k + b.up) * t;
+            wheelBatch.triangle(rgba, a - n, a + n, e + n);
+            wheelBatch.triangle(rgba, a - n, e + n, e - n);
+        }
+    };
+    float top = v1 - pad;
+    struct Text { const char *text; float u, v, height; uint32_t argb; unsigned limit; };
+    std::array<Text, 2 * WristPanelPlayers + 1> texts{};
+    unsigned textCount = 0;
+    if (micShown) {
+        const float v = top - .5f * micPitch;
+        const bool sending = mic == Mic::Sending;
+        if (sending) {
+            // Transmitting: a green band with a bright edge.
+            const float e = .06f * micLine;
+            wheelBatch.quad(fadeRgba(0x1d6b34e0u, fade), b, u0, top - micPitch, u1, top);
+            wheelBatch.quad(fadeRgba(green, fade), b, u0, top - micPitch, u0 + 2 * e, top);
+            wheelBatch.quad(fadeRgba(green, fade), b, u1 - 2 * e, top - micPitch, u1, top);
+        }
+        const uint32_t ink = sending ? green : mic == Mic::Unavailable ? red : mic == Mic::Armed ? amber
+                             : mic == Mic::Off || mic == Mic::Idle ? grey : 0xf0f4f8ffu;
+        const float c = u0 + pad + .45f * micLine;
+        micGlyph(fadeRgba(ink, fade), b, c, v, micLine);
+        if (mic == Mic::Off || mic == Mic::Unavailable) xMark(fadeRgba(red, fade), c, v, .32f * micLine);
+        const uint32_t textArgb = sending ? 0xffb4ffc4u : mic == Mic::Unavailable ? 0xffff9a8cu : mic == Mic::Armed ? 0xffffd890u
+                                  : mic == Mic::Off || mic == Mic::Idle ? 0xffa0aab4u : 0xffffffffu;
+        texts[textCount++] = {micText, c + .45f * micLine + gap, v, micLine, fadeArgb(textArgb, fade), WheelTextMaxLength};
+        top -= micPitch;
+        if (count) wheelBatch.quad(fadeRgba(0x5a646e90u, fade), b, u0 + pad, top - .02f * line, u1 - pad, top + .02f * line);
+    }
+    const uint64_t now = GetTickCount64();
+    for (unsigned i = 0; i < count; ++i) {
+        const auto &row = rows[i];
+        const float v = top - .5f * pitch;
+        const bool talking = row.lab ? row.lab == 1 && (now / 1000) % 2 == 1
+                             : row.self ? mic == Mic::Sending
+                                        : voice::talking(row.player);
+        const float c = u0 + pad + .5f * icon;
+        if (talking && !row.down) micGlyph(fadeRgba(green, fade), b, c, v, line);
+        float u = u0 + pad + icon + gap;
+        const uint32_t nameArgb = row.down ? 0xff8c96a0u : talking ? 0xffb4ffc4u : row.self ? 0xffa8dcffu : 0xffffffffu;
+        texts[textCount++] = {row.name, u, v, line, fadeArgb(nameArgb, fade), WristNameLength};
+        u += wheelTextWidth(row.name, line, WristNameLength);
+        if (row.self) {
+            texts[textCount++] = {"(you)", u + gap, v - .1f * line, .8f * line, fadeArgb(0xff8c9aa8u, fade), WheelTextMaxLength};
+            u += gap + you;
+        }
+        if (row.down) xMark(fadeRgba(red, fade), u + gap + .35f * line, v, .3f * line);
+        top -= pitch;
+    }
+    wheelBatch.flush();
+    for (unsigned i = 0; i < textCount; ++i)
+        drawWheelText(texts[i].text, b, texts[i].u, texts[i].v, texts[i].height, texts[i].argb, texts[i].limit);
+    wheelBatch.flush();
+    (*unbindVertexBuffers)(); // Leave no client arrays bound to later native draws.
+    useSimpleShader(0);
     (*setBlendFunction)(priorSource, priorDestination);
     if (wasBlend) (*enableBlend)();
     else (*disableBlend)();
@@ -12367,8 +12617,9 @@ static void __fastcall poll(void *b, void *) {
                 s.input.primaryInputGeneration[slotController(s, h)], s.input.sequence);
     updateSteeringWheel(s); // Before controlsLock: may load a native texture.
     loadWeaponWheelTextures(s);
-    if (settings.nametags && singlePlayer && !singlePlayer() && nativeMainThread && nativeMainThread())
-        loadWheelFont(); // Name tags (once).
+    if (((settings.nametags && singlePlayer && !singlePlayer()) || wristPanelWanted()) && nativeMainThread &&
+        nativeMainThread())
+        loadWheelFont(); // Name tags and the wrist panel (once).
     loadWeaponWheelModels(s);
     const bool respawn = respawnRoute(s), netricsa = netricsaOpen(s);
     AcquireSRWLockExclusive(&controlsLock);

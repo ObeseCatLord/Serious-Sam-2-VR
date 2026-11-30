@@ -1638,6 +1638,24 @@ bool initialize(HMODULE engine, HMODULE core, HMODULE sam, HookInstaller install
 #undef H
     return ok;
 }
+bool localPersonaName(char *out, size_t size) {
+    if (!out || !size) return false;
+    out[0] = 0;
+    // Asked once a minute at most (a Steam call); the name rarely changes.
+    static std::string cached;
+    static uint64_t askedAt = 0;
+    const uint64_t now = GetTickCount64();
+    if (!askedAt || now - askedAt > 60000) {
+        askedAt = now;
+        network::Identity identity{};
+        if (localSteamIdentity(identity)) cached = std::string(identity.view());
+    }
+    if (cached.empty()) return false;
+    const size_t n = cached.size() < size ? cached.size() : size - 1;
+    std::memcpy(out, cached.data(), n);
+    out[n] = 0;
+    return true;
+}
 bool personaName(uint32_t avatar, char *out, size_t size) {
     if (!out || !size || !avatar || !hooksReady.load(std::memory_order_acquire)) return false;
     out[0] = 0;

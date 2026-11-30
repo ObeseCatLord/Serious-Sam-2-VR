@@ -39,6 +39,7 @@ std::deque<network::VoicePacket> outbound;
 struct Inbound { uint32_t avatar, incarnation; network::VoicePacket packet; uint64_t tick; };
 std::deque<Inbound> inbound;
 std::atomic<bool> sendingNow{false};
+std::atomic<uint8_t> micNow{uint8_t(wrist_panel::Mic::Off)}; // wrist_panel::Mic, published each loop.
 unsigned outboundDropped = 0, inboundDropped = 0; // Queue overflows (under lock), for the status log.
 struct Talker { uint32_t avatar; uint64_t until; };
 std::array<Talker, 18> talkers{};
@@ -548,6 +549,11 @@ struct Worker {
             }
             if (labSynthetic && session && !capture.device && settings.microphone != 0) labSynthesize(now);
             if (packer.talking && (!session || settings.microphone == 0)) endSpurt();
+            // The wrist indicator: the lab's synthetic talker counts as an open microphone.
+            micNow.store(uint8_t(wrist_panel::micState(settings.microphone, session,
+                                                       capture.device != nullptr || labSynthetic, view.pushToTalk,
+                                                       sendingNow.load(std::memory_order_relaxed))),
+                         std::memory_order_relaxed);
             // Playback while a session (or a stream) is live.
             const bool wantPlayback = settings.receive && devices;
             if (wantPlayback && !playback.device && now >= playback.retryAt) playback.open(wake, now);
@@ -632,6 +638,7 @@ void receive(uint32_t avatar, uint32_t incarnation, const network::VoicePacket &
     inbound.push_back({avatar, incarnation, packet, GetTickCount64()});
 }
 bool sending() { return sendingNow.load(std::memory_order_relaxed); }
+wrist_panel::Mic micState() { return wrist_panel::Mic(micNow.load(std::memory_order_relaxed)); }
 Scene lastScene() {
     std::lock_guard guard(lock);
     return scene;

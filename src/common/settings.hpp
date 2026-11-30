@@ -87,6 +87,16 @@ struct VrSettings {
     // [HUD] WristOffsetCm: the wrist watch faces (and the microphone's sending
     // ring at the left hand) moved this far along the forearm, + toward the elbow.
     float hudWristOffset = 0;
+    // [HUD] WristMic: your microphone's state (off, idle, open, no mic, hand to
+    // mouth, talking) on the left forearm, past the watch face toward the elbow,
+    // in multiplayer (single player: only while a voice session runs, i.e. the
+    // voice lab's loopback). [HUD] WristPlayerList: the players
+    // in a multiplayer game under it (Steam names, who is talking, who is down).
+    // Both read like a watch: shown while the forearm faces you.
+    // WristPanelOffsetCm moves them along the forearm, + toward the elbow.
+    bool hudWristMic = true;
+    bool hudWristPlayerList = true;
+    float hudWristPanelOffset = 0;
     // [HUD] NativeWeaponList: the game's own weapon list (the row of weapon icons
     // along the top of the view) while VR input is live; off by default (the VR
     // weapon wheel replaces it, and in multiplayer it never timed out).
