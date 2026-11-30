@@ -8,6 +8,7 @@
 #include <array>
 #include <atomic>
 #include <bcrypt.h>
+#include <cstdio>
 #include <cstring>
 #include <vector>
 namespace ss2vr::game::multiplayer {
@@ -116,6 +117,16 @@ static std::atomic<unsigned> seenHello{0}, seenPose{0}, seenVoice{0}, seenAck{0}
     sentHello{0}, sentPose{0}, sentVoice{0};
 static network::PosePacket lastRelayPose{};
 static uint32_t lastRelayAvatar = 0;
+// Voice path diagnostics (reportVoice): where packets go or are dropped.
+// Client: relays heard, refused by nonce (capability changed since the server
+// sent it), unmapped speakers, relays for another local brain; own packets
+// sent, held for no capability, failed in transport. Server, per slot: voice
+// accepted, refused by nonce, over budget or duplicate, relays sent and their
+// failures, and accepted packets that had nobody to go to.
+static std::atomic<unsigned> voiceRelayHeard{0}, voiceRelayNonce{0}, voiceRelayUnmapped{0}, voiceRelayForeign{0},
+    voiceSendHeld{0}, voiceSendFailed{0};
+struct SlotVoiceStats { std::atomic<unsigned> accepted{0}, nonce{0}, budget{0}, relayed{0}, relayFailed{0}, alone{0}; };
+static std::array<SlotVoiceStats, 18> slotVoice;
 static uint64_t tickSerial = 0;
 static bool tickPrepared = false;
 struct Local {
@@ -352,7 +363,9 @@ static void relayVoice(const network::VoicePacket &voice, uint32_t speaker, uint
         forwarded.voiceRelay = {voice, speaker, incarnation};
         forwarded.voiceRelay.voice.clientNonce = to[i].clientNonce;
         forwarded.voiceRelay.voice.serverNonce = to[i].serverNonce;
-        send(to[i].brain, forwarded, false, to[i].slot); // Unreliable: a loss is concealed.
+        const bool sent = send(to[i].brain, forwarded, false, to[i].slot); // Unreliable: a loss is concealed.
+        if (to[i].slot >= 0 && to[i].slot < int(slotVoice.size()))
+            ++(sent ? slotVoice[size_t(to[i].slot)].relayed : slotVoice[size_t(to[i].slot)].relayFailed);
     }
 }
 static bool receiveServer(void *server, void *rpc, bool reliableTransport) {
@@ -445,7 +458,13 @@ static bool receiveServer(void *server, void *rpc, bool reliableTransport) {
             if (voiceAdmitted) {
                 voiceSpeaker = peer.avatar;
                 voiceCount = voiceRecipients(peer.avatar, voiceTo);
+                ++slotVoice[size_t(slot)].accepted;
+                if (!voiceCount && !voiceSink) ++slotVoice[size_t(slot)].alone;
+            } else {
+                ++slotVoice[size_t(slot)].budget;
             }
+        } else if (message.kind == network::Kind::Voice) {
+            ++slotVoice[size_t(slot)].nonce; // Not (or no longer) this slot's capability.
         }
         if (message.kind == network::Kind::Hello)
             ack.ack = {peer.validation.clientNonce, peer.validation.serverNonce, 0};
@@ -555,6 +574,9 @@ static void executeClientBody(void *unusedThis, int h, uint32_t brain, int j, in
                     int(client == local.net), unsigned(brain), unsigned(local.brain), unsigned(avatarFor(brain)),
                     unsigned(local.avatar));
         }
+        if (message.kind == network::Kind::VoiceRelay &&
+            !(client == local.net && brain == local.brain && avatarFor(brain) == local.avatar))
+            ++voiceRelayForeign; // Arrived while this client's brain/avatar binding did not match.
         if (client == local.net && brain == local.brain && avatarFor(brain) == local.avatar) {
             if (message.kind == network::Kind::Ack) {
                 ++seenAck;
@@ -586,8 +608,14 @@ static void executeClientBody(void *unusedThis, int h, uint32_t brain, int j, in
                 auto mapper = reinterpret_cast<MapEntity>(table[0xc8 / 4]);
                 uint32_t mapped[3]{};
                 if (mapper(client, message.voiceRelay.subjectAvatar, mapped) >= 0 && resolve(mapped[1]) &&
-                    mapped[1] != local.avatar)
+                    mapped[1] != local.avatar) {
+                    ++voiceRelayHeard;
                     voiceSink(mapped[1], message.voiceRelay.subjectIncarnation, message.voiceRelay.voice);
+                } else {
+                    ++voiceRelayUnmapped;
+                }
+            } else if (message.kind == network::Kind::VoiceRelay) {
+                ++voiceRelayNonce;
             }
             if (message.kind == network::Kind::Relay) {
                 ++seenRelay;
@@ -729,12 +757,13 @@ bool sendVoice(void *localPlayer, network::VoicePacket voice) {
                     voice.serverNonce = local.serverNonce;
                 }
             });
-            if (!brain) return;
+            if (!brain) { ++voiceSendHeld; return; } // No capability (yet) for this player.
             network::Message message{};
             message.kind = network::Kind::Voice;
             ++sentVoice;
             message.voice = voice;
             sent = send(brain, message, false);
+            if (!sent) ++voiceSendFailed;
         } else if (isServer && isServer()) {
             // The listen host: straight to every negotiated peer.
             const uint32_t speaker = handleOf(localPlayer);
@@ -1095,6 +1124,35 @@ std::array<void *, 18> activePlayers() {
                 result[slot] = resolve(avatar);
     return result;
 }
+// Voice path summary, logged with the 5 s diagnostics only when it changed.
+static void reportVoice(bool isSrv) noexcept {
+    char line[768];
+    int n = 0;
+    if (isSrv) {
+        n = std::snprintf(line, sizeof line, "Multiplayer voice server:");
+        bool any = false;
+        for (size_t slot = 0; slot < slotVoice.size() && n > 0 && n < int(sizeof line) - 96; ++slot) {
+            const auto &v = slotVoice[slot];
+            const unsigned a = v.accepted, no = v.nonce, b = v.budget, r = v.relayed, f = v.relayFailed, al = v.alone;
+            if (!(a | no | b | r | f | al)) continue;
+            any = true;
+            n += std::snprintf(line + n, sizeof line - size_t(n), " slot%u accepted=%u nonce=%u budget=%u alone=%u relayedTo=%u relayFailed=%u",
+                               unsigned(slot), a, no, b, al, r, f);
+        }
+        if (!any) return;
+    } else {
+        n = std::snprintf(line, sizeof line,
+                          "Multiplayer voice client: sent=%u held=%u failed=%u relays heard=%u nonce=%u unmapped=%u foreign=%u",
+                          sentVoice.load(), voiceSendHeld.load(), voiceSendFailed.load(), voiceRelayHeard.load(),
+                          voiceRelayNonce.load(), voiceRelayUnmapped.load(), voiceRelayForeign.load());
+        if (!(sentVoice.load() | voiceSendHeld.load() | voiceSendFailed.load() | seenVoiceRelay.load())) return;
+    }
+    if (n <= 0) return;
+    static char last[768];
+    if (!std::strcmp(last, line)) return;
+    std::memcpy(last, line, sizeof last);
+    log("%s", line);
+}
 void reportDiagnostics() noexcept {
     static uint64_t next = 0;
     const uint64_t now = GetTickCount64();
@@ -1111,6 +1169,7 @@ void reportDiagnostics() noexcept {
         seenVoiceRelay.load(), sentHello.load(), sentPose.load(), sentVoice.load(), negotiated, int(local.serverNonce != 0),
         lastRelayAvatar, double(r.head.p.x), double(r.head.p.y), double(r.head.p.z), double(r.grip[0].p.x),
         double(r.grip[0].p.y), double(r.grip[0].p.z), double(r.grip[1].p.x), double(r.grip[1].p.y), double(r.grip[1].p.z));
+    reportVoice(isSrv);
 }
 bool beginTick() {
     if (!hooksReady.load(std::memory_order_acquire) || !isServer || !isServer())

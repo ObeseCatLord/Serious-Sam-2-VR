@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <cwchar>
 #include <deque>
 #include <mutex>
@@ -27,6 +28,7 @@ using ss2vr::voice::Jitter;
 using ss2vr::voice::Packer;
 constexpr unsigned Frame = ss2vr::voice::FrameSamples, Rate = ss2vr::voice::SampleRate;
 constexpr unsigned CaptureBuffers = 8, PlaybackBuffers = 6, PlaybackAhead = 3, OutboundQueue = 4;
+constexpr uint64_t DeviceGraceMs = 5000; // Devices stay open this long after a session blinks out.
 
 std::mutex lock; // Scene, settings, queues and indicator state.
 VrSettings::Voice config;
@@ -37,6 +39,7 @@ std::deque<network::VoicePacket> outbound;
 struct Inbound { uint32_t avatar, incarnation; network::VoicePacket packet; uint64_t tick; };
 std::deque<Inbound> inbound;
 std::atomic<bool> sendingNow{false};
+unsigned outboundDropped = 0, inboundDropped = 0; // Queue overflows (under lock), for the status log.
 struct Talker { uint32_t avatar; uint64_t until; };
 std::array<Talker, 18> talkers{};
 
@@ -96,7 +99,9 @@ struct Capture {
     HWAVEIN device = nullptr;
     std::array<WAVEHDR, CaptureBuffers> headers{};
     std::vector<int16_t> memory;
-    uint64_t retryAt = 0;
+    uint64_t retryAt = 0, openedAt = 0, lastData = 0;
+    unsigned silentRun = 0; // Consecutive frames of digital silence.
+    bool warnedSilent = false;
     std::wstring opened;
     bool open(const wchar_t *wanted, HANDLE event, uint64_t now) {
         close();
@@ -107,19 +112,38 @@ struct Capture {
             WAVEINCAPSW caps{};
             if (waveInGetDevCapsW(i, &caps, sizeof caps) != MMSYSERR_NOERROR) continue;
             if (!listed) log("Voice capture device %u: %ls", i, caps.szPname);
-            if (wanted && *wanted && !std::wcsncmp(caps.szPname, wanted, 31)) id = i;
+            if (wanted && *wanted && id == WAVE_MAPPER && !std::wcsncmp(caps.szPname, wanted, 31)) id = i;
         }
         listed = true;
-        if (wanted && *wanted && id == WAVE_MAPPER) {
-            log("Voice capture device \"%ls\" not found; the microphone stays off", wanted);
+        if (!count) {
+            log("Voice capture: no microphone found (no capture devices); the microphone stays off, retrying in 10 s");
             retryAt = now + 10000;
             return false;
         }
+        // Which device "system default" is: the one Windows records from for
+        // ordinary apps. Voice apps often use the default communications device
+        // instead; a headset mic set only as that one is not used here unless
+        // it is chosen in the VR options (Voice chat > Microphone device).
+        const std::wstring preferred = mapperDevice(0x2015 /* DRVM_MAPPER_PREFERRED_GET */);
+        const std::wstring communications = mapperDevice(0x2017 /* DRVM_MAPPER_CONSOLEVOICECOM_GET */);
+        if (wanted && *wanted && id == WAVE_MAPPER)
+            log("Voice capture device \"%ls\" not found; using the system default (%ls) instead", wanted,
+                preferred.empty() ? L"unknown" : preferred.c_str());
         WAVEFORMATEX format{WAVE_FORMAT_PCM, 1, Rate, Rate * 2, 2, 16, 0};
-        const MMRESULT result = waveInOpen(&device, id, &format, DWORD_PTR(event), 0, CALLBACK_EVENT);
+        MMRESULT result = waveInOpen(&device, id, &format, DWORD_PTR(event), 0, CALLBACK_EVENT);
+        if (result != MMSYSERR_NOERROR && id != WAVE_MAPPER) {
+            // The device itself may not record 48 kHz mono: let the mapper convert.
+            log("Voice capture: device %u refused 48 kHz mono (error %u); trying it through the sound mapper", id,
+                unsigned(result));
+            device = nullptr;
+            result = waveInOpen(&device, id, &format, DWORD_PTR(event), 0, CALLBACK_EVENT | WAVE_MAPPED);
+        }
         if (result != MMSYSERR_NOERROR) {
             device = nullptr;
-            log("Voice capture could not open (error %u); retrying in 10 s", unsigned(result));
+            log("Voice capture could not open %ls (error %u%ls); retrying in 10 s",
+                id == WAVE_MAPPER ? L"the system default microphone" : L"the chosen microphone", unsigned(result),
+                result == MMSYSERR_ALLOCATED ? L": in use by another program" :
+                result == MMSYSERR_BADDEVICEID || result == MMSYSERR_NODRIVER ? L": no such device" : L"");
             retryAt = now + 10000;
             return false;
         }
@@ -133,9 +157,25 @@ struct Capture {
             waveInAddBuffer(device, &h, sizeof h);
         }
         waveInStart(device);
-        opened = wanted && *wanted ? wanted : L"system default";
-        log("Voice capture opened (%ls), 48 kHz mono", opened.c_str());
+        if (id == WAVE_MAPPER) opened = preferred.empty() ? L"system default" : L"system default: " + preferred;
+        else opened = wanted;
+        openedAt = lastData = now;
+        silentRun = 0;
+        warnedSilent = false;
+        log("Voice capture opened (%ls), 48 kHz mono; default communications device: %ls", opened.c_str(),
+            communications.empty() ? L"unknown" : communications.c_str());
         return true;
+    }
+    // The capture device the sound mapper resolves for a DRVM_MAPPER query; empty when unknown.
+    static std::wstring mapperDevice(UINT message) {
+        DWORD id = DWORD(-1), flags = 0;
+        if (waveInMessage(reinterpret_cast<HWAVEIN>(uintptr_t(WAVE_MAPPER)), message, DWORD_PTR(&id), DWORD_PTR(&flags)) !=
+                MMSYSERR_NOERROR ||
+            id == DWORD(-1))
+            return {};
+        WAVEINCAPSW caps{};
+        if (waveInGetDevCapsW(id, &caps, sizeof caps) != MMSYSERR_NOERROR) return {};
+        return std::wstring(caps.szPname, wcsnlen(caps.szPname, 32));
     }
     void close() {
         if (!device) return;
@@ -201,6 +241,15 @@ struct Worker {
     VrSettings::Voice settings;
     Scene view;
     bool session = false;
+    uint64_t sessionSeen = 0; // Last time a session was live: devices stay open through short gaps.
+    // Status (logged every 10 s when it changed; see report()).
+    struct Stats {
+        unsigned captured = 0, silent = 0, shortReads = 0, gateOpens = 0, spurts = 0, packets = 0, encodeFailed = 0;
+        unsigned heardPackets = 0, frames = 0, rejected = 0, noStream = 0, played = 0, concealed = 0, mixed = 0;
+        float peak = 0; // Loudest captured frame energy (mean absolute sample) since the last report.
+    } stats;
+    uint64_t nextReport = 0;
+    char lastReport[640]{};
 
     void queue(const network::VoicePacket &packet) {
         std::lock_guard guard(lock);
@@ -211,7 +260,7 @@ struct Worker {
             inbound.push_back({LabSpeaker, 1, looped, GetTickCount64()});
             return;
         }
-        if (outbound.size() >= OutboundQueue) outbound.pop_front(); // The freshest are kept.
+        if (outbound.size() >= OutboundQueue) { outbound.pop_front(); ++outboundDropped; } // The freshest are kept.
         outbound.push_back(packet);
     }
     uint64_t labNextFrame = 0, labFrameIndex = 0;
@@ -265,16 +314,22 @@ struct Worker {
         uint8_t bytes[ss2vr::voice::EncodedFrameLimit];
         const int length = encoder ? opus_encode(encoder, pcm, int(Frame), bytes, int(sizeof bytes)) : -1;
         network::VoicePacket packet{};
-        if (length > 0 && packer.add(bytes, unsigned(length), packet)) queue(packet);
+        if (length <= 0) ++stats.encodeFailed;
+        if (length > 0 && packer.add(bytes, unsigned(length), packet)) { queue(packet); ++stats.packets; }
     }
     // One captured 20 ms frame.
     void captured(int16_t *pcm) {
         const float gain = settings.inputGain;
         if (gain != 1)
             for (unsigned i = 0; i < Frame; ++i) pcm[i] = int16_t(std::clamp(std::lround(pcm[i] * gain), -32768l, 32767l));
-        const bool voiced = gate.step(Activity::energy(pcm, Frame), settings.sensitivity);
+        const float energy = Activity::energy(pcm, Frame);
+        stats.peak = std::max(stats.peak, energy);
+        const bool wasOpen = gate.open;
+        const bool voiced = gate.step(energy, settings.sensitivity);
+        if (voiced && !wasOpen) ++stats.gateOpens;
         const bool want = session && (settings.microphone == 1 ? voiced : settings.microphone == 2 && view.pushToTalk);
         if (want && !packer.talking) {
+            ++stats.spurts;
             if (encoder) opus_encoder_ctl(encoder, OPUS_RESET_STATE);
             packer.start();
             sendingNow = true;
@@ -295,8 +350,26 @@ struct Worker {
         if (!capture.device) return;
         for (auto &h : capture.headers) {
             if (!(h.dwFlags & WHDR_DONE)) continue;
-            if (h.dwBytesRecorded == Frame * 2) { ++labCount.captured; captured(reinterpret_cast<int16_t *>(h.lpData)); }
-            else if (packer.talking) endSpurt(); // A short read is a discontinuity.
+            if (h.dwBytesRecorded == Frame * 2) {
+                ++labCount.captured;
+                ++stats.captured;
+                capture.lastData = now;
+                const auto *samples = reinterpret_cast<const int16_t *>(h.lpData);
+                bool silent = true;
+                for (unsigned i = 0; i < Frame && silent; ++i) silent = samples[i] == 0;
+                if (silent) { ++stats.silent; ++capture.silentRun; } else capture.silentRun = 0;
+                if (capture.silentRun == 250 && !capture.warnedSilent) {
+                    capture.warnedSilent = true;
+                    log("Voice capture from %ls records only silence (5 s of zeros): the wrong microphone, a muted one, or "
+                        "Windows blocking microphone access (Settings > Privacy > Microphone > let desktop apps use it). "
+                        "Pick the headset's microphone in the VR options (Voice chat > Microphone device)",
+                        capture.opened.c_str());
+                }
+                captured(reinterpret_cast<int16_t *>(h.lpData));
+            } else {
+                ++stats.shortReads;
+                if (packer.talking) endSpurt(); // A short read is a discontinuity.
+            }
             h.dwFlags &= ~WHDR_DONE;
             h.dwBytesRecorded = 0;
             if (waveInAddBuffer(capture.device, &h, sizeof h) != MMSYSERR_NOERROR) {
@@ -316,12 +389,15 @@ struct Worker {
         }
         if (!settings.receive) return;
         for (const auto &in : packets) {
+            ++stats.heardPackets;
             Stream *s = stream(in.avatar, in.incarnation, now);
-            if (!s) continue;
+            if (!s) { ++stats.noStream; continue; }
             const auto &v = in.packet;
             labCount.received += v.frameCount;
-            for (unsigned i = 0; i < v.frameCount; ++i)
-                s->jitter.insert(v.talkspurt, v.firstFrame + i, v.frames[i], v.frameBytes[i], in.tick);
+            for (unsigned i = 0; i < v.frameCount; ++i) {
+                ++stats.frames;
+                if (!s->jitter.insert(v.talkspurt, v.firstFrame + i, v.frames[i], v.frameBytes[i], in.tick)) ++stats.rejected;
+            }
             if (v.flags & network::VoiceEnd) s->jitter.end(v.talkspurt, v.firstFrame + v.frameCount, in.tick);
         }
     }
@@ -339,6 +415,7 @@ struct Worker {
             else if (pulled == Jitter::Pull::Conceal) samples = opus_decode(s.decoder, nullptr, 0, pcm.data(), int(Frame), 0);
             if (samples != int(Frame)) continue;
             ++(pulled == Jitter::Pull::Frame ? labCount.played : labCount.concealed);
+            ++(pulled == Jitter::Pull::Frame ? stats.played : stats.concealed);
             Speaker where{};
             for (const auto &sp : view.speakers)
                 if (sp.avatar == s.avatar) { where = sp; break; }
@@ -364,6 +441,7 @@ struct Worker {
         auto *out = reinterpret_cast<int16_t *>(h.lpData);
         for (unsigned i = 0; i < Frame * 2; ++i) out[i] = int16_t(std::clamp(sum[i], -1.f, 1.f) * 32767.f);
         ++labCount.mixed;
+        ++stats.mixed;
         if (labSynthetic && (labLoopback || labCount.received)) labWrite(out);
         if (!playback.device) return; // Lab: the virtual playback clock.
         h.dwFlags &= ~WHDR_DONE;
@@ -372,6 +450,43 @@ struct Worker {
             playback.close();
             playback.retryAt = now + 10000;
         }
+    }
+    // Every 10 s while a session (or its grace) lasts, when anything changed:
+    // what the microphone records and sends, and what is heard and played.
+    void report(uint64_t now, bool devices) {
+        if (now < nextReport) return;
+        nextReport = now + 10000;
+        unsigned dropped = 0, overflow = 0;
+        {
+            std::lock_guard guard(lock);
+            dropped = outboundDropped;
+            overflow = inboundDropped;
+        }
+        unsigned streamsLive = 0;
+        for (const auto &st : streams) streamsLive += st.avatar && st.jitter.active();
+        const char *mic = settings.microphone == 0 ? "off" : capture.device ? "open" : devices ? "unavailable" : "idle";
+        char line[sizeof lastReport];
+        std::snprintf(line, sizeof line,
+                      "Voice status: session=%d mic=%s(%s) device=\"%ls\" captured=%u silent=%u short=%u level=%.0f "
+                      "noise=%.0f gateOpens=%u spurts=%u packets=%u encodeFailed=%u queueDropped=%u | heard packets=%u "
+                      "frames=%u late=%u noStream=%u inboundDropped=%u played=%u concealed=%u mixed=%u playback=%d streams=%u",
+                      int(session), mic,
+                      settings.microphone == 1 ? "open mic" : settings.microphone == 2 ? "hand to mouth" : "-",
+                      capture.device ? capture.opened.c_str() : settings.device[0] ? settings.device : L"system default",
+                      stats.captured, stats.silent, stats.shortReads, double(stats.peak), double(gate.noise), stats.gateOpens,
+                      stats.spurts, stats.packets, stats.encodeFailed, dropped, stats.heardPackets, stats.frames,
+                      stats.rejected, stats.noStream, overflow, stats.played, stats.concealed, stats.mixed,
+                      int(playback.device != nullptr), streamsLive);
+        // Counters are cumulative, but the level is per interval; compare without it.
+        stats.peak = 0;
+        if (!devices && !session && !std::strcmp(lastReport, "")) return;
+        char key[sizeof lastReport];
+        std::snprintf(key, sizeof key, "%d %d %d %u %u %u %u %u", int(session), int(capture.device != nullptr),
+                      int(playback.device != nullptr), stats.captured, stats.packets, stats.heardPackets, stats.played,
+                      settings.microphone);
+        if (!std::strcmp(lastReport, key)) return;
+        std::memcpy(lastReport, key, sizeof lastReport);
+        log("%s", line);
     }
     void run() {
         int error = 0;
@@ -394,6 +509,10 @@ struct Worker {
                 view = scene;
                 session = configured && (labLoopback || (view.session && now - sceneTick < 1000));
             }
+            if (session) sessionSeen = now;
+            // Devices stay open through a short gap (a renegotiation, a load);
+            // only a live session sends.
+            const bool devices = session || (sessionSeen && now - sessionSeen < DeviceGraceMs);
             if (labSynthetic) {
                 static uint64_t nextReport = 0;
                 if (now >= nextReport) {
@@ -407,7 +526,7 @@ struct Worker {
                 }
             }
             // Capture only while there is someone to talk to and the microphone is on.
-            const bool wantCapture = session && settings.microphone != 0 && !labSynthetic; // Lab: synthetic only.
+            const bool wantCapture = devices && settings.microphone != 0 && !labSynthetic; // Lab: synthetic only.
             if (wantCapture && (!capture.device || device != settings.device) && now >= capture.retryAt) {
                 device = settings.device;
                 capture.open(settings.device, wake, now);
@@ -418,10 +537,19 @@ struct Worker {
                 gate = {};
             }
             takeCapture(now);
+            if (capture.device && now - capture.lastData > 3000) {
+                // A device that records nothing (unplugged, or held by the system).
+                static unsigned stalls = 0;
+                if (stalls < 3)
+                    log("Voice capture from %ls delivers no audio (nothing for 3 s); reopening it", capture.opened.c_str());
+                if (packer.talking) endSpurt();
+                capture.close();
+                capture.retryAt = now + (++stalls < 3 ? 1000 : 10000);
+            }
             if (labSynthetic && session && !capture.device && settings.microphone != 0) labSynthesize(now);
             if (packer.talking && (!session || settings.microphone == 0)) endSpurt();
             // Playback while a session (or a stream) is live.
-            const bool wantPlayback = settings.receive && session;
+            const bool wantPlayback = settings.receive && devices;
             if (wantPlayback && !playback.device && now >= playback.retryAt) playback.open(wake, now);
             else if (!wantPlayback && playback.device) {
                 playback.close();
@@ -431,6 +559,7 @@ struct Worker {
             if (playback.device)
                 for (auto &h : playback.headers)
                     if ((h.dwFlags & WHDR_DONE) && playback.queued() < PlaybackAhead && playback.device) mix(h, now);
+            report(now, devices);
             if (labSynthetic && !playback.device && (labLoopback || labCount.received)) {
                 // Lab: no output device (the lab's ALSA device is the game's alone):
                 // mix on a virtual 20 ms clock into the WAV.
@@ -499,7 +628,7 @@ bool takeOutbound(network::VoicePacket &packet) {
 void receive(uint32_t avatar, uint32_t incarnation, const network::VoicePacket &packet) {
     if (!avatar || !running) return;
     std::lock_guard guard(lock);
-    if (inbound.size() >= 64) inbound.pop_front();
+    if (inbound.size() >= 64) { inbound.pop_front(); ++inboundDropped; }
     inbound.push_back({avatar, incarnation, packet, GetTickCount64()});
 }
 bool sending() { return sendingNow.load(std::memory_order_relaxed); }
