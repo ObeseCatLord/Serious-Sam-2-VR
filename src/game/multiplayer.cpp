@@ -174,6 +174,8 @@ struct Local {
     uint64_t identityServerNonce = 0, lastIdentity = 0; // Identity sent under this capability.
 };
 static Local local;
+// Server: [Monke] AllowOnServer, sent on every Ack. Client: the newest Ack's.
+static std::atomic<bool> monkeServerAllows{true}, monkeAckAllows{false};
 // Existing Local/Pending owners only. Preserve all native consumption tokens;
 // unusable coordinates revoke intent, never manufacture a release or an ACK.
 static void rejectLocalCapture() {
@@ -395,6 +397,7 @@ static bool sendPeerAck(void *server, int slot, uint32_t brain, uint32_t incarna
         }
     }) || !current)
         return false;
+    ack.flags = monkeServerAllows.load(std::memory_order_relaxed) ? network::AckAllowMonke : 0;
     network::Message message{};
     message.kind = network::Kind::Ack;
     message.ack = ack;
@@ -666,6 +669,9 @@ static void executeClientBody(void *unusedThis, int h, uint32_t brain, int j, in
                         (local.lastAck == now || network::leaseLive(now, local.lastAck, local.lastSeen))) {
                         local.lastAck = now;
                         installIntentEpochs(a.intentEpoch, now);
+                        const bool allows = (a.flags & network::AckAllowMonke) != 0;
+                        if (monkeAckAllows.exchange(allows, std::memory_order_relaxed) != allows)
+                            log("Multiplayer server %s Monke", allows ? "allows" : "does not allow");
                     }
                 }
             }
@@ -812,7 +818,8 @@ bool negotiatedLocal() {
     });
     return result;
 }
-bool monkeAllowed() { return false; }
+void setMonkeAllowedOnServer(bool allowed) { monkeServerAllows.store(allowed, std::memory_order_relaxed); }
+bool monkeAllowed() { return monkeAckAllows.load(std::memory_order_relaxed) && negotiatedLocal(); }
 void setVoiceSink(VoiceSink sink) { voiceSink = sink; }
 void setPoseStreamHz(unsigned hz) {
     poseStreamHz = hz; // Clamped and fitted to the upload limit by inputStreamHz.

@@ -9,8 +9,11 @@ bool initialize(HMODULE engine, HMODULE core, HMODULE sam, HookInstaller install
 bool remoteClient();
 bool server();
 bool negotiatedLocal();
-// Client: the server allows Monke arm locomotion ([Monke] AllowOnServer, sent at join).
+// Client: the server allows Monke arm locomotion ([Monke] AllowOnServer, on
+// every Ack) and the VR lease is live.
 bool monkeAllowed();
+// Server: whether its Acks allow Monke.
+void setMonkeAllowedOnServer(bool allowed);
 // A 5 s log summary of VR session traffic (client or server; otherwise nothing).
 void reportDiagnostics() noexcept;
 // Voice chat (game/voice.hpp). The sink receives every voice packet for the

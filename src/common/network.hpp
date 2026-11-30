@@ -16,13 +16,13 @@ namespace ss2vr::network {
 
 constexpr std::string_view CarrierTag = "~SS2VR1~";
 constexpr size_t MaxCarrierAscii = 512;
-constexpr uint8_t WireVersion = 8;
+constexpr uint8_t WireVersion = 9;
 constexpr uint8_t HandMask = 0x03;
 constexpr uint8_t PoseValidMask = 0x07; // bit 0: head, bits 1/2: left/right grip.
 // Presentation and gesture freshness: a remote body or a gesture observation
 // older than this is stale.
 constexpr uint64_t MaxPoseAgeMs = 200;
-// Input transport (wire 8). A client streams its newest Pose (head, hands and
+// Input transport (wire 8; wire 9 adds Monke). A client streams its newest Pose (head, hands and
 // every button level) unreliably at a fixed rate; the server applies the newest
 // by sequence. Presses and releases need no acknowledgement: each Pose carries
 // cumulative per-hand press counters (pressSerial, gesturePressSerial) that the
@@ -59,7 +59,7 @@ constexpr uint64_t MaxForgivenStallMs = 2000;
 constexpr unsigned InputStreamDefaultHz = 60, InputStreamMinHz = 20, InputStreamMaxHz = 90;
 // Upload reserved beside the stream (controls, voice) and one Pose on the wire
 // (carrier ASCII, length prefix, RPC framing).
-constexpr unsigned StreamReserveBytesPerSecond = 9000, InputPoseWireBytes = 240;
+constexpr unsigned StreamReserveBytesPerSecond = 9000, InputPoseWireBytes = 280;
 // The server accepts at most this many Poses per second from one client (the
 // stream plus Poses sent at once on a button edge).
 constexpr unsigned MaxPosesPerSecond = 2 * InputStreamMaxHz;
@@ -112,7 +112,18 @@ struct Ack {
     uint64_t serverNonce = 0;
     uint32_t acceptedSequence = 0;
     uint32_t intentEpoch[2]{};
+    uint8_t flags = 0; // AckFlags: what this server allows (wire 9).
 };
+enum AckFlags : uint8_t { AckAllowMonke = 1 };
+// Monke arm locomotion (wire 9). The client runs the hand solver against its
+// own world and predicted body; it sends the body velocity it set, which the
+// server sets on the authority body each tick while the client's newest Pose
+// is fresh, capped. A release fling is counted (monkeFlingSerial) and carried
+// for a while, so a lost Pose neither drops nor repeats it.
+enum MonkeMask : uint8_t { MonkeHold = 1, MonkeFling = 2 };
+constexpr float MonkeWireMaxSpeed = 20;    // m/s: anything faster is malformed.
+constexpr uint64_t MonkeHoldAgeMs = 100;   // A hold older than this is not applied.
+constexpr uint64_t MonkeFlingCarryMs = 300; // A client repeats its newest fling this long.
 // All positions are metres relative to the player's body.  Grip orientations are
 // runtime aim orientations; their positions are the calibrated physical grips.
 struct PosePacket {
@@ -156,7 +167,16 @@ struct PosePacket {
     // Cumulative admitted presses per slot since the capability began: fire
     // (fireMask rising edges) and gesture (gestureDownMask rising edges).
     uint16_t pressSerial[2]{}, gesturePressSerial[2]{};
+    // Monke (MonkeMask): the body velocity to hold while planted, and the
+    // newest release fling with its count.
+    uint8_t monkeMask = 0;
+    uint16_t monkeFlingSerial = 0;
+    Vec3 monkeVelocity{}, monkeFling{};
 };
+inline bool monkeSpeedValid(Vec3 v) {
+    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z) &&
+           v.x * v.x + v.y * v.y + v.z * v.z <= MonkeWireMaxSpeed * MonkeWireMaxSpeed;
+}
 inline uint8_t intervalZoomMask(const PosePacket &pose) {
     // An UNZOOMED historical shot must override a newer zoomed held level too.
     return uint8_t((pose.zoomMask & ~pose.pulseMask) | pose.pulseZoomMask);
@@ -354,6 +374,11 @@ inline bool validatePose(PosePacket &p) {
         (p.zoomMask & ~(p.zoomPhysicalDownMask & p.zoomSampleEligibleMask)))
         return false;
     if (!validatePoseCoordinates(p))
+        return false;
+    if ((p.monkeMask & ~(MonkeHold | MonkeFling)) ||
+        ((p.monkeMask & MonkeHold) ? !monkeSpeedValid(p.monkeVelocity) : (p.monkeVelocity.x || p.monkeVelocity.y || p.monkeVelocity.z)) ||
+        ((p.monkeMask & MonkeFling) ? !monkeSpeedValid(p.monkeFling) || !p.monkeFlingSerial
+                                    : (p.monkeFling.x || p.monkeFling.y || p.monkeFling.z)))
         return false;
     for (unsigned hand = 0; hand != 2; ++hand) {
         if (!validGestureHand(p, hand)) return false;
@@ -695,7 +720,9 @@ class Reader {
 // validatePose); every 2-bit mask packed into one word; epochs, serials and
 // generations; int8 weapon ids; the 16-bit press counters; then, only for a
 // hand whose gesture is eligible, its gesture stamps (all zero otherwise, as
-// validGestureHand requires). About 150 bytes before base64 (wire 7: 247).
+// validGestureHand requires); wire 9 then adds the Monke mask and fling count,
+// and the hold and fling velocities only when present. About 150 bytes before
+// base64 (wire 7: 247), 27 more while Monke holds and flings.
 constexpr uint16_t WireNonfiniteQuat = 0x8000;
 inline void putQuatComponent(std::vector<uint8_t> &out, float v) {
     if (!std::isfinite(v)) { put16(out, WireNonfiniteQuat); return; }
@@ -753,6 +780,10 @@ inline bool readPosePacket(Reader &r, PosePacket &p) {
             !(r.u32(p.gestureGeneration[hand]) && r.u64(p.gestureSequence[hand]) && r.u64(p.gestureTickMs[hand]) &&
               r.u64(p.gestureQuietSequence[hand]) && r.u64(p.gestureQuietTickMs[hand])))
             return false;
+    if (!r.u8(p.monkeMask) || !r.u16(p.monkeFlingSerial)) return false;
+    const auto vector = [&](Vec3 &v) { return r.number(v.x) && r.number(v.y) && r.number(v.z); };
+    if ((p.monkeMask & MonkeHold) && !vector(p.monkeVelocity)) return false;
+    if ((p.monkeMask & MonkeFling) && !vector(p.monkeFling)) return false;
     return true;
 }
 inline void writePosePacket(std::vector<uint8_t> &out, const PosePacket &p) {
@@ -796,6 +827,10 @@ inline void writePosePacket(std::vector<uint8_t> &out, const PosePacket &p) {
             put64(out, p.gestureSequence[hand]); put64(out, p.gestureTickMs[hand]);
             put64(out, p.gestureQuietSequence[hand]); put64(out, p.gestureQuietTickMs[hand]);
         }
+    put8(out, p.monkeMask);
+    put16(out, p.monkeFlingSerial);
+    if (p.monkeMask & MonkeHold) { putFloat(out, p.monkeVelocity.x); putFloat(out, p.monkeVelocity.y); putFloat(out, p.monkeVelocity.z); }
+    if (p.monkeMask & MonkeFling) { putFloat(out, p.monkeFling.x); putFloat(out, p.monkeFling.y); putFloat(out, p.monkeFling.z); }
 }
 inline const char Base64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 inline int base64Value(char c) {
@@ -921,6 +956,7 @@ inline bool encode(const Message &message, std::string &carrier) {
         detail::put32(bytes, copy.ack.acceptedSequence);
         detail::put32(bytes, copy.ack.intentEpoch[0]);
         detail::put32(bytes, copy.ack.intentEpoch[1]);
+        detail::put8(bytes, copy.ack.flags);
         break;
     case Kind::Pose:
         if (!validatePose(copy.pose))
@@ -993,7 +1029,8 @@ inline ParseResult parse(std::string_view carrier, Message &message) {
         parsed.kind = Kind::Ack;
         if (!r.u64(parsed.ack.clientNonce) || !r.u64(parsed.ack.serverNonce) ||
             !r.u32(parsed.ack.acceptedSequence) || !r.u32(parsed.ack.intentEpoch[0]) ||
-            !r.u32(parsed.ack.intentEpoch[1]) || !parsed.ack.clientNonce || !parsed.ack.serverNonce)
+            !r.u32(parsed.ack.intentEpoch[1]) || !r.u8(parsed.ack.flags) || (parsed.ack.flags & ~AckAllowMonke) ||
+            !parsed.ack.clientNonce || !parsed.ack.serverNonce)
             return ParseResult::Malformed;
         break;
     case Kind::Pose:

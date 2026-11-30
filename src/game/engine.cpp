@@ -747,6 +747,12 @@ static void pollSettingsFile() {
     settings.scopeAlwaysLive = fresh.scopeAlwaysLive;
     settings.scopeIdleMagnification = fresh.scopeIdleMagnification;
     settings.immersiveSwimming = fresh.immersiveSwimming;
+    settings.monke = fresh.monke;
+    settings.monkeAllowOnServer = fresh.monkeAllowOnServer;
+    multiplayer::setMonkeAllowedOnServer(fresh.monkeAllowOnServer);
+    settings.monkeStickSpeed = fresh.monkeStickSpeed;
+    settings.monkeRigLower = fresh.monkeRigLower;
+    settings.monkeConfig = fresh.monkeConfig;
     settings.instantRides = fresh.instantRides;
     settings.vrViewOnly = fresh.vrViewOnly;
     settings.widescreenFilms = fresh.widescreenFilms;
@@ -2805,6 +2811,7 @@ static bool worldViewEligible(void *p, const Snapshot &s, const Input &input, co
 static uint64_t lastUpdateTick = 0; // Main thread: the simulation's last snapshot update.
 static bool scopeEyeAligned(unsigned hand, uint32_t weapon, uint64_t now); // Scope by eye (below).
 static bool monkeAllowedHere();
+static void fillMonkePose(network::PosePacket &packet);
 static void update(void *p) {
     validateLabOnlineIsolation(false);
     if (rigMutationActive || !hooksReady.load(std::memory_order_acquire) || !channel.shared || !local(p))
@@ -3919,6 +3926,7 @@ static void update(void *p) {
                     packet.trackingGeneration != lastNetworkPose.trackingGeneration ||
                     packet.requestedWeapon[0] != lastNetworkPose.requestedWeapon[0] ||
                     packet.requestedWeapon[1] != lastNetworkPose.requestedWeapon[1];
+        fillMonkePose(packet);
         if (multiplayer::submit(p, packet, edge, capture))
             lastNetworkPose = packet;
         for (unsigned h = 0; h < 2; ++h) {
@@ -5724,6 +5732,8 @@ static Vec3 *(__thiscall *monkeGetVelocity)(void *, Vec3 *) = nullptr; // CMecha
 static void(__thiscall *monkeSetVelocity)(void *, const Vec3 &) = nullptr; // CMechanism::SetVelocity
 static Vec3 *(__cdecl *monkeHitNormal)(Vec3 *) = nullptr;               // cldGetHitNormal
 static Vec3 *(__thiscall *monkeWorldGravity)(void *, Vec3 *) = nullptr; // CWorld::GetGravity
+// CPuppetEntity::GetMechanism, bound on dedicated servers too (getMechanism is client-only).
+static void *(__thiscall *monkeMechanism)(void *) = nullptr;
 static uint32_t monkeCategory = 0;                                      // "player"
 // A velocity the body is never given (m/s): a planted push faster than this is clipped.
 constexpr float MonkeMaxPushSpeed = 12;
@@ -5737,6 +5747,28 @@ struct MonkeLocal {
     unsigned casts = 0;
 };
 static MonkeLocal monkeLocal; // Game thread only.
+// A co-op client's newest Monke move for its input stream (network.hpp
+// MonkeMask): the velocity it holds while planted, and its newest fling.
+struct MonkeWire {
+    bool hold = false;
+    Vec3 velocity{}, fling{};
+    uint16_t flingSerial = 0;
+    uint64_t flingMs = 0;
+};
+static MonkeWire monkeWire; // Game thread only.
+static void fillMonkePose(network::PosePacket &packet) {
+    if (!multiplayer::remoteClient()) return;
+    const auto &w = monkeWire;
+    if (w.hold && network::monkeSpeedValid(w.velocity)) {
+        packet.monkeMask |= network::MonkeHold;
+        packet.monkeVelocity = w.velocity;
+    }
+    if (w.flingSerial && GetTickCount64() - w.flingMs <= network::MonkeFlingCarryMs && network::monkeSpeedValid(w.fling)) {
+        packet.monkeMask |= network::MonkeFling;
+        packet.monkeFling = w.fling;
+    }
+    packet.monkeFlingSerial = w.flingSerial;
+}
 static bool labEnvironment(const wchar_t *name) {
     wchar_t v[2]{};
     return GetEnvironmentVariableW(name, v, 2) == 1 && v[0] == L'1';
@@ -5795,6 +5827,7 @@ static void monkeLocalStep(void *p) {
         m.solver.reset();
         m.lastSim = 0;
         monkeActive.store(false, std::memory_order_relaxed);
+        monkeWire.hold = false;
     };
     if (!eligible) { reset(); return; }
     void *mechanism = getMechanism(p);
@@ -5871,7 +5904,18 @@ static void monkeLocalStep(void *p) {
         applied = out.flingVelocity;
         set = true;
     }
-    if (set && finite(Pose{{}, applied})) monkeSetVelocity(mechanism, applied);
+    if (set && !finite(Pose{{}, applied})) set = false;
+    if (set) monkeSetVelocity(mechanism, applied);
+    // A co-op client predicts its own body this way and sends the same move to
+    // the server, which sets it on the authority body (monkeServerStep).
+    monkeWire.hold = set && !out.fling;
+    monkeWire.velocity = monkeWire.hold ? applied : Vec3{};
+    if (set && out.fling) {
+        monkeWire.fling = applied;
+        monkeWire.flingSerial = uint16_t(monkeWire.flingSerial + 1);
+        if (!monkeWire.flingSerial) monkeWire.flingSerial = 1; // 0 means none.
+        monkeWire.flingMs = GetTickCount64();
+    }
     if (trace)
         log("Lab monke dt=%.4f body=%.3f,%.3f,%.3f head=%.3f,%.3f,%.3f hand=%.3f,%.3f,%.3f|%.3f,%.3f,%.3f touch=%d,%d "
             "contact=%.3f,%.3f,%.3f|%.3f,%.3f,%.3f move=%.3f,%.3f,%.3f velocity=%.3f,%.3f,%.3f set=%d applied=%.3f,%.3f,%.3f "
@@ -5882,8 +5926,88 @@ static void monkeLocalStep(void *p) {
             out.move.x, out.move.y, out.move.z, before.x, before.y, before.z, int(set), applied.x, applied.y, applied.z,
             int(out.fling), int(out.teleported), m.casts);
 }
+// Server: a co-op client's Monke move, set on its authority body each tick
+// while its newest Pose is fresh. The client already checked the move against
+// the world; the server keeps native collision (it only sets a velocity) and
+// caps the speed. A fling is set once per count.
+struct MonkeRemote {
+    uint32_t avatar = 0, incarnation = 0;
+    uint16_t flingSerial = 0;
+    unsigned holds = 0, flings = 0;
+    uint64_t reportedMs = 0;
+    Vec3 last{};
+};
+static std::array<MonkeRemote, 18> monkeRemotes; // Simulation thread only.
+static void monkeServerStep(void *p) {
+    if (!settings.monkeAllowOnServer || !monkeSetVelocity || !monkeMechanism || !multiplayer::server() || local(p)) return;
+    const auto sample = multiplayer::authority(p);
+    const auto &pose = sample.pose;
+    static const bool trace = labEnvironment(L"SS2VR_LAB_MONKE_TRACE");
+    // Lab A/B: SS2VR_LAB_MONKE_SERVER_APPLY=0 leaves the authority body alone.
+    static const bool apply = [] { wchar_t v[2]{}; return !(GetEnvironmentVariableW(L"SS2VR_LAB_MONKE_SERVER_APPLY", v, 2) == 1 && v[0] == L'0'); }();
+    if (trace && sample.avatar) {
+        Pose body{};
+        if (nativeBodyPlacement) nativeBodyPlacement(p, &body);
+        int64_t sim = 0;
+        if (nativeSimNow) nativeSimNow(&sim);
+        log("Lab monke remote sim=%.3f avatar=%08x valid=%d,%d mask=%u serial=%u body=%.3f,%.3f,%.3f hold=%.3f,%.3f,%.3f apply=%d",
+            double(sim) / 4294967296.0, unsigned(sample.avatar), int(sample.negotiated), int(sample.valid),
+            unsigned(pose.monkeMask), unsigned(pose.monkeFlingSerial), body.p.x, body.p.y, body.p.z,
+            pose.monkeVelocity.x, pose.monkeVelocity.y, pose.monkeVelocity.z, int(apply));
+    }
+    if (!sample.negotiated || !sample.valid || !sample.avatar || !apply) return;
+    MonkeRemote *r = nullptr;
+    for (auto &entry : monkeRemotes)
+        if (entry.avatar == sample.avatar && entry.incarnation == sample.incarnation) { r = &entry; break; }
+    if (!r) {
+        if (!pose.monkeMask) return;
+        for (auto &entry : monkeRemotes)
+            if (!entry.avatar || !resolve(entry.avatar)) { entry = {sample.avatar, sample.incarnation, pose.monkeFlingSerial}; r = &entry; break; }
+        if (!r) return;
+    }
+    RiderIdentity rider;
+    void *mechanism = monkeMechanism(p);
+    if (!mechanism || !readNativeRider(p, rider) || !rider.handheld() || !isAlive(p)) return;
+    const uint64_t now = GetTickCount64();
+    const uint64_t age = now >= sample.receivedMs ? now - sample.receivedMs : 0;
+    const auto capped = [](Vec3 v, float cap) {
+        const float speed = std::sqrt(dot(v, v));
+        return speed > cap ? v * (cap / speed) : v;
+    };
+    bool set = false;
+    Vec3 velocity{};
+    if ((pose.monkeMask & network::MonkeFling) && pose.monkeFlingSerial != r->flingSerial) {
+        r->flingSerial = pose.monkeFlingSerial;
+        velocity = capped(pose.monkeFling, settings.monkeConfig.maxJumpSpeed * 1.05f);
+        set = true;
+        ++r->flings;
+    } else if ((pose.monkeMask & network::MonkeHold) && age <= network::MonkeHoldAgeMs) {
+        velocity = capped(pose.monkeVelocity, MonkeMaxPushSpeed + 1);
+        set = true;
+        ++r->holds;
+    }
+    r->flingSerial = pose.monkeFlingSerial;
+    if (!set || !finite(Pose{{}, velocity})) return;
+    monkeSetVelocity(mechanism, velocity);
+    r->last = velocity;
+    if (now - r->reportedMs >= 5000) {
+        r->reportedMs = now;
+        Pose body{};
+        if (nativeBodyPlacement) nativeBodyPlacement(p, &body);
+        log("Monke server avatar=%08x holds=%u flings=%u velocity=%.2f,%.2f,%.2f body=%.2f,%.2f,%.2f", unsigned(sample.avatar),
+            r->holds, r->flings, velocity.x, velocity.y, velocity.z, body.p.x, body.p.y, body.p.z);
+    }
+    if (trace) {
+        Pose body{};
+        if (nativeBodyPlacement) nativeBodyPlacement(p, &body);
+        log("Lab monke server avatar=%08x age=%llu mask=%u serial=%u body=%.3f,%.3f,%.3f set=%.3f,%.3f,%.3f",
+            unsigned(sample.avatar), static_cast<unsigned long long>(age), unsigned(pose.monkeMask),
+            unsigned(pose.monkeFlingSerial), body.p.x, body.p.y, body.p.z, velocity.x, velocity.y, velocity.z);
+    }
+}
 static void monkeAfterStep(void *p) {
     monkeLocalStep(p);
+    monkeServerStep(p);
 }
 static void __fastcall step(void *p, void *) {
     if (!hooksReady.load(std::memory_order_acquire)) {
@@ -14248,6 +14372,7 @@ bool attach(bool headless) {
         if (!headless) desktop_options::start(settingsFile, settings);
     }
     multiplayer::setPoseStreamHz(settings.poseStreamHz);
+    multiplayer::setMonkeAllowedOnServer(settings.monkeAllowOnServer);
     setDesktopWorld(settings.desktopWorld);
     setEyeReplay(settings.eyeReplay);
     setSinglePass(settings.singlePass);
@@ -14488,6 +14613,7 @@ bool attach(bool headless) {
     symbol(e, "?GetVelocity@CMechanism@SeriousEngine@@QAE?AVVector3f@2@XZ", monkeGetVelocity);
     symbol(e, "?cldGetHitNormal@SeriousEngine@@YA?AVVector3f@1@XZ", monkeHitNormal);
     symbol(e, "?GetGravity@CWorld@SeriousEngine@@QAE?AVVector3f@2@XZ", monkeWorldGravity);
+    symbol(g, "?GetMechanism@CPuppetEntity@SeriousEngine@@UAEPAVCMechanism@2@XZ", monkeMechanism);
     if (!headless) {
         S(e, "?GetModelInstance@CModelRenderable@SeriousEngine@@QAEPAVCModelInstance@2@XZ", laserModelInstance);
         S(e, "?mdlGetAttachmentAbsolutePlacement@SeriousEngine@@YAHPAVCModelInstance@1@VIDENT@1@AAVMatrix34f@1@@Z", laserAttachment);

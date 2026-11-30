@@ -450,7 +450,7 @@ static void captureBootstrapChecks() {
     }
 }
 static void rawCaptureChecks() {
-    static_assert(WireVersion == 8);
+    static_assert(WireVersion == 9);
     for (unsigned active = 0; active < 2; ++active) {
         auto packet = validPose();
         packet.validMask = uint8_t(1u | (2u << active));
@@ -676,7 +676,7 @@ static void streamChecks() {
     check(inputStreamHz(60, 48000) == 60, "the raised upload limit carries 60 Hz");
     check(inputStreamHz(60, 7500) == InputStreamMinHz && inputStreamHz(0, 48000) == InputStreamMinHz,
           "the stream is never off: the minimum rate at the stock limit or 0");
-    check(inputStreamHz(200, 1000000) == InputStreamMaxHz && inputStreamHz(60, 20000) == 45, "clamped and fitted");
+    check(inputStreamHz(200, 1000000) == InputStreamMaxHz && inputStreamHz(60, 20000) == 39, "clamped and fitted");
     // Size.
     auto full = validPose();
     full.nativeWeaponId[0] = 13;
@@ -726,6 +726,45 @@ int main() {
     check(encode(ackMessage, wire) && parse(wire, decoded) == ParseResult::Valid &&
               decoded.ack.intentEpoch[0] == 3 && decoded.ack.intentEpoch[1] == 9,
           "ack epochs round trip without changing its credit token");
+    {
+        // Wire 9: the server's Monke permission rides on every Ack.
+        Ack allow{11, 22, 7, {3, 9}, AckAllowMonke};
+        ackMessage.ack = allow;
+        check(encode(ackMessage, wire) && parse(wire, decoded) == ParseResult::Valid &&
+                  decoded.ack.flags == AckAllowMonke,
+              "ack carries the Monke permission");
+        std::vector<uint8_t> raw;
+        check(detail::unbase64(std::string_view(wire).substr(CarrierTag.size()), raw), "ack payload");
+        raw.back() = 0x80;
+        check(parse(std::string(CarrierTag) + detail::base64(raw), decoded) == ParseResult::Malformed,
+              "unknown ack flags are refused");
+        // Monke hold and fling round trip; absent ones cost three bytes.
+        auto m = validPose();
+        const auto plain = encodePose(m);
+        m.monkeMask = MonkeHold | MonkeFling;
+        m.monkeVelocity = {1.5f, .5f, -2};
+        m.monkeFling = {0, 6.5f, -1};
+        m.monkeFlingSerial = 3;
+        const auto monke = encodePose(m);
+        check(parse(monke, decoded) == ParseResult::Valid && decoded.pose.monkeMask == (MonkeHold | MonkeFling) &&
+                  decoded.pose.monkeVelocity.z == -2 && decoded.pose.monkeFling.y == 6.5f &&
+                  decoded.pose.monkeFlingSerial == 3,
+              "monke hold and fling round trip");
+        check(monke.size() > plain.size() && monke.size() + 2 + 30 <= InputPoseWireBytes,
+              "a holding and flinging Pose still fits the stream budget");
+        auto bad = m;
+        bad.monkeVelocity = {30, 0, 0};
+        check(!validatePose(bad), "a monke speed over the wire cap is refused");
+        bad = m;
+        bad.monkeMask = MonkeHold;
+        check(!validatePose(bad), "a fling velocity without its flag is refused");
+        bad = m;
+        bad.monkeFlingSerial = 0;
+        check(!validatePose(bad), "a fling without a count is refused");
+        bad = m;
+        bad.monkeMask = 4;
+        check(!validatePose(bad), "unknown monke bits are refused");
+    }
     Relay relay{p, 99, 7};
     Message relayMessage{};
     relayMessage.kind = Kind::Relay;
