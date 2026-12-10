@@ -18,8 +18,7 @@ Serious Sam 2 VR is an OpenXR mod for the Steam version of Serious Sam 2, for PC
 - Vehicles and turrets with a virtual steering wheel and grabbable handles
 - Menus, cutscenes, and movies on a floating screen; wrist or head HUD
 - Co-op with VR and desktop players together, voice chat, and level cutscenes for everyone
-- Windows and Linux (Proton), and the Steam Frame standalone with eye-tracked foveated
-  rendering at a steady 72 fps
+- Steam Frame support
 
 ## Installation
 
@@ -28,7 +27,7 @@ Download the installer for your system from
 
 - **Windows:** `ss2vr-installer-windows-x86_64.exe`
 - **Linux:** `ss2vr-installer-linux-x86_64` (`chmod +x` it first)
-- **Steam Frame:** `ss2vr-installer-linux-arm64` (see [Steam Frame](#steam-frame-standalone))
+- **Steam Frame:** `ss2vr-installer-linux-arm64`
 
 It finds Serious Sam 2 through Steam and installs the mod. Run it again to update
 (your settings are kept) or to uninstall. On Linux it also sets the game's Steam
@@ -42,36 +41,7 @@ On Linux the installer sets the game's Steam launch options to (or add them your
 ```
 WINEDLLOVERRIDES="d3d9=n,b" PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1 %command%
 ```
-
-**Windows performance:** on Windows the game's Direct3D device is created as Direct3D 9Ex
-so its eye images go to the headset directly, without copies through the CPU. If the game
-looks wrong on your PC, add `D3D9Ex=0` under `[Render]` in `Bin/SS2VR/SS2VR.user.ini`
-(create the file if it does not exist) and please send `Bin/SS2VR.log`. With `D3D9Ex=0`
-the images are copied through the CPU and the eyes render at 0.7 of the headset's
-recommended size. Linux (Proton) always shares them directly.
-
-### Steam Frame (standalone)
-
-The game runs on the Frame itself (Proton for ARM64 with x86 emulation), no PC needed.
-
-1. Install Serious Sam 2 from Steam on the Frame.
-2. In Desktop Mode, download `ss2vr-installer-linux-arm64` from
-   [Releases](https://github.com/ObeseCatLord/Serious-Sam-2-VR/releases/latest),
-   allow it to run as a program (file properties) and open it. It installs the mod and
-   sets everything up: the launch options (Steam restarts briefly) and SteamVR's
-   72 Hz refresh rate for the game.
-3. Start Serious Sam 2 from Steam.
-
-On the Frame the mod uses its low-spec profile: eye-tracked foveated rendering
-(sharp where you look), 0.75 render scale, and the game's costliest effects off
-(dynamic shadows, refraction, offset mapping, cube reflections; thinner, closer
-grass). The launch options also make the x86 emulation faster
-(`STEAM_COMPAT_FEX_CONFIG=TSOEnabled:0,Multiblock:1`). Measured on a Steam Frame:
-a steady 72 fps in Jungle, City Metropolis, Land of Giants and Snow Base. Your own
-SS2VR.user.ini values ([Render] Scale, LowSpec...) override the profile; a higher
-refresh rate can be chosen in SteamVR's settings for the game.
-
-The full launch options there:
+On the Steam Frame I recommend:
 
 ```
 STEAM_COMPAT_FEX_CONFIG=TSOEnabled:0,Multiblock:1 WINEDLLOVERRIDES="d3d9=n,b" PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1 %command%
@@ -82,16 +52,6 @@ STEAM_COMPAT_FEX_CONFIG=TSOEnabled:0,Multiblock:1 WINEDLLOVERRIDES="d3d9=n,b" PR
 Every player and the server need the same mod version. Desktop players can join VR
 players. Run the dedicated server with `+mod SS2VR`. Turn on **USE COMBO WEAPONS**
 in the co-op settings for independent dual weapons.
-
-Joining a server that has a password (`+pass` on the server) asks for it. What you
-type is saved per server in `Bin/SS2VR/SS2VR.passwords.ini` (plain text) and sent on
-later joins, so the next join from the server list needs nothing typed
-(`[Menu] SavePasswords=0` keeps it for the session only).
-
-Text fields in VR (the password, chat, names) open a headset keyboard by themselves:
-SteamVR's keyboard on SteamVR, WayVR's keyboard on Monado/WiVRn when a current WayVR
-is running, otherwise the game's own on-screen keys (`[Menu] VrKeyboard` in
-`SS2VR.ini`).
 
 ## Settings
 
