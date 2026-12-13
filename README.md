@@ -1,0 +1,150 @@
+# Serious Sam 2 VR
+
+Serious Sam 2 VR is an OpenXR mod for the Steam version of Serious Sam 2, for PC VR
+(Windows or Linux) and the **Steam Frame standalone**.
+
+[Install](#installation) · [Install on Steam Frame (standalone)](#steam-frame-standalone)
+<p>
+  <img src="docs/media/vr-combat.gif" width="360" height="360" alt="VR combat with tracked dual weapons">
+  <img src="docs/media/vr-outdoors.gif" width="360" height="360" alt="VR gameplay outdoors">
+</p>
+
+## Features
+
+- OpenXR head and controller tracking with stereo rendering of the original game
+- Tracked weapons, dual wielding, and a weapon wheel on each hand
+- Throwable grenades, grabbing and throwing objects, and arm-stroke swimming
+- Sniper scopes you look through; the scoped shot is live while your eye is behind the scope
+- Vehicles and turrets with a virtual steering wheel and grabbable handles
+- Aircraft cockpits from the aircraft's own model, a grabbable flight stick and a fighter-helmet style see-through window
+- Menus, cutscenes, and movies on a floating screen; wrist or head HUD
+- Co-op with VR and desktop players together, voice chat, and level cutscenes for everyone
+- Steam Frame support
+
+## Installation
+
+Download the installer for your system from
+[Releases](https://github.com/ObeseCatLord/Serious-Sam-2-VR/releases/latest) and run it:
+
+- **Windows:** `ss2vr-installer-windows-x86_64.exe`
+- **Linux:** `ss2vr-installer-linux-x86_64` (`chmod +x` it first)
+- **Steam Frame:** `ss2vr-installer-linux-arm64`
+
+It finds Serious Sam 2 through Steam and installs the mod. Run it again to update
+(your settings are kept) or to uninstall. On Linux it also sets the game's Steam
+launch options (keeping any you have; Steam closes and restarts briefly for it).
+
+Run the game **windowed** with MSAA off, and start your OpenXR runtime (SteamVR,
+Monado, WiVRn...) before the game.
+
+On Linux the installer sets the game's Steam launch options to (or add them yourself):
+
+```
+WINEDLLOVERRIDES="d3d9=n,b" PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1 %command%
+```
+On the Steam Frame I recommend:
+
+```
+STEAM_COMPAT_FEX_CONFIG=TSOEnabled:0,Multiblock:1 WINEDLLOVERRIDES="d3d9=n,b" PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1 %command%
+```
+
+## Co-op
+
+Every player and the server need the same mod version. Desktop players can join VR
+players. Run the dedicated server with `+mod SS2VR`. Turn on **USE COMBO WEAPONS**
+in the co-op settings for independent dual weapons.
+
+## Settings
+
+In VR, open **VR options** from the weapon wheel's options bubble or the button under
+the game's menus. Settings are also in
+`Bin/SS2VR/SS2VR.ini` in the game folder.
+
+### VR controllers
+
+Every control is its own named action, and nothing is tied to a button in the
+mod: SteamVR's controller binding screen (Serious Sam 2 VR) can move any of
+them, and your binding wins. The tables below are only the suggested defaults.
+No action triggers another. Actions for different situations (play, aircraft,
+menus) may share a button by default, and each acts only in its own situation.
+The grip only grabs.
+
+| Action (SteamVR name) | What it does | Index default |
+| --- | --- | --- |
+| Fire | Fire that hand's weapon; click in menus | Trigger |
+| Move | Move (relative to where you look); navigate menus | Left stick |
+| Turn | Smooth or snap turn; steer and aim rides | Right stick |
+| Grab, Grab (analog) | Objects (and throw them), a second weapon hand, the steering wheel, the flight stick | Grip |
+| Weapon wheel (hold), (press, analog) | That hand's weapon wheel | Trackpad press |
+| Jump | Jump | Right A |
+| Use | Use, enter/leave vehicles and turrets | Right B |
+| Pause menu | Pause menu | Left B |
+| Reload | Reload | Left A |
+| Sprint (toggle) | Sprint | Left stick click |
+| Grenade | Take or put away a grenade | Right stick click |
+| Sniper zoom | Zoom the sniper in that hand (or look through its scope) | Either stick click |
+| Recenter | Recenter; held 2 s also levels the view | None (wheel bubble) |
+| Netricsa | Open or close Netricsa | None (wheel bubble) |
+| Aircraft: climb | Climb (helicopter, air fighter) | Right A |
+| Aircraft: descend | Descend | Left trigger |
+| Aircraft: see-through window | Toggle the see-through cockpit window | Left A |
+| Menus: select (A), back (B) | The game's menus, the VR options panel, Netricsa | Right A, right B |
+| Menus: X function, Y function | The menus' X and Y prompts; Y also turns Netricsa's page | Left A, left B |
+
+The sniper zoom shares a button with other actions by default: a hand holding a
+sniper takes that button's press for zoom, and only then. On the Air Fighter, ground hover-bike and saucer, squeeze to take the handles, then
+tilt your hands or push one forward and pull the other back. The position at
+grab is neutral. Push the left hand forward to turn right. Squeeze again to
+release. The thumbstick still turns and looking up or down aims vertically.
+On a steering wheel, hold both sides of the rim to use push-pull steering.
+You can still rotate the rim with one or both hands. The rolling ball keeps its
+existing head-relative movement and thumbstick controls.
+
+The Air Fighter, ground hover-bike and saucer show vehicle hull health on
+their existing consoles. Vehicles without a recognized display use a small
+gauge below the view. The gauge uses the vehicle's health only.
+
+In the helicopter, grip the flight stick to strafe with sideways tilt and
+turn with twist. Tilt forward or back to move. The Move and Turn thumbsticks
+stay active while holding the stick. The helicopter uses a fitted Tripo interior.
+The mod loads the aircraft models and material atlases from the installed game.
+From left to right the panels show vehicle ammo and rockets, hull health,
+and speed in km/h with world altitude in metres. Dashes indicate unavailable
+vehicle data. The helicopter compass below the health display points to the
+registered boss in orange, with the aircraft nose at the top. Set
+`BossRadar=0` to hide it. The hover-bike retains its native handles.
+
+When you open a weapon wheel while moving, the held movement stick keeps driving
+your movement. Point to select, or centre the stick and push it again to select.
+
+The canopy is always clear from the pilot seat. The optional oval cutout
+through the airframe follows the headset and defaults to off. The crosshair works
+with or without the cutout and shares the
+aircraft laser's world-space endpoint. It shows the initial line of flight.
+Guided rounds may turn after launch. Set `SeeThroughCrosshair=0` to hide it.
+The marker shows viewing direction and does not predict projectile impact.
+The right trigger fires. The weapon wheel's bubbles open
+Netricsa, the game menu, VR options, quick save/load and recenter.
+
+Other controllers (defaults):
+
+| Profile | Jump, climb, select | Use, back | Weapon wheel (left / right) | Pause | Reload, see-through, menu X | Menu Y | Recenter |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Valve Index | Right A | Right B | Trackpad press | Left B | Left A | Left B | Wheel bubble |
+| Steam Frame | Right A | Right B | Left D-pad left / right Y | Left view, right menu | Left D-pad down, right X | Left D-pad left, right Y | Left D-pad up |
+| Oculus Touch and alike (Rift, Rift S, Quest, Pico 4, HP Reverb G2, Vive Cosmos / Focus 3) | Right A | Right B | Left Y / right stick click | Left menu | Left X | Left Y | Wheel bubble |
+| HTC Vive | Right menu | Left menu | Trackpad click | Wheel bubble | — | — | Wheel bubble |
+| Windows Mixed Reality (and Samsung Odyssey) | Right menu | Left menu | Trackpad click | Wheel bubble | — | — | Wheel bubble |
+
+On every controller the left trigger descends in an aircraft, the left stick
+moves and the right stick turns. Sprint is the left stick click, grenade the right
+stick click (Touch: none by default), and the sniper zoom either stick click (Touch:
+the left one only; Vive: the left pad click and the right menu button). The menu prompts show the button
+each menu action is bound to, and the game's "Press ..." prompts name the bound
+button.
+
+## License
+
+GNU General Public License version 3 (GPL-3.0-only); see [LICENSE](LICENSE).
+Third-party components are listed in [THIRD_PARTY.md](THIRD_PARTY.md). Serious Sam 2
+and its assets belong to their rights holders and are not included.
