@@ -1956,15 +1956,17 @@ static void observeDamage(DamageProbe &probe, void *self, uint32_t damage) {
     static unsigned hits[2]{}, kills[2]{};
     static long long total[2]{};
     const unsigned who = vr ? 1u : 0u;
-    ++hits[who];
-    total[who] += probe.health ? (before - after) : amount;
-    kills[who] += unsigned(destroyed != 0);
+    if (probe.health && before > 0 && after < before) {
+        ++hits[who];
+        total[who] += static_cast<long long>(before) - std::max<int32_t>(0, after);
+    }
+    kills[who] += unsigned(probe.health && before > 0 && after <= 0);
     const uint64_t now = GetTickCount64();
     if (!summaryAt) summaryAt = now + 5000;
     if (now >= summaryAt) {
         summaryAt = now + 5000;
-        log("Co-op damage summary role=%s vr: hits=%u damage=%lld broken/killed=%u; others: hits=%u damage=%lld "
-            "broken/killed=%u", role, hits[1], total[1], kills[1], hits[0], total[0], kills[0]);
+        log("Co-op damage summary role=%s vr: hits=%u damage=%lld lethalTransitions=%u; others: hits=%u damage=%lld "
+            "lethalTransitions=%u", role, hits[1], total[1], kills[1], hits[0], total[0], kills[0]);
         hits[0] = hits[1] = kills[0] = kills[1] = 0;
         total[0] = total[1] = 0;
     }
@@ -6164,7 +6166,12 @@ static void monkeServerStep(void *p) {
     if (!sample.negotiated || !sample.valid || !sample.avatar || !apply) return;
     MonkeRemote *r = nullptr;
     for (auto &entry : monkeRemotes)
-        if (entry.avatar == sample.avatar && entry.incarnation == sample.incarnation) { r = &entry; break; }
+        if (entry.avatar == sample.avatar) {
+            if (entry.incarnation != sample.incarnation)
+                entry = {sample.avatar, sample.incarnation, pose.monkeFlingSerial};
+            r = &entry;
+            break;
+        }
     if (!r) {
         if (!pose.monkeMask) return;
         for (auto &entry : monkeRemotes)
@@ -6176,6 +6183,11 @@ static void monkeServerStep(void *p) {
     if (!mechanism || !readNativeRider(p, rider) || !rider.handheld() || !isAlive(p)) return;
     const uint64_t now = GetTickCount64();
     const uint64_t age = now >= sample.receivedMs ? now - sample.receivedMs : 0;
+    if (!network::monkeInputLive(pose, age)) {
+        r->flingSerial = pose.monkeFlingSerial;
+        r->lastSim = 0;
+        return;
+    }
     const auto capped = [](Vec3 v, float cap) {
         const float speed = std::sqrt(dot(v, v));
         return speed > cap ? v * (cap / speed) : v;
@@ -6187,7 +6199,7 @@ static void monkeServerStep(void *p) {
         velocity = capped(pose.monkeFling, settings.monkeConfig.maxJumpSpeed * 1.05f);
         set = true;
         ++r->flings;
-    } else if ((pose.monkeMask & network::MonkeHold) && age <= network::MonkeHoldAgeMs) {
+    } else if (pose.monkeMask & network::MonkeHold) {
         // Steer to where the client's predicted body is, over one of this
         // server's own steps (a dedicated server under emulation steps a
         // remote player only every 45-130 ms; replaying the client's 60 Hz
@@ -6241,7 +6253,7 @@ static void monkeServerStep(void *p) {
 struct CarryRemote {
     uint32_t avatar = 0, incarnation = 0;
     uint16_t serial = 0;
-    bool took = false;
+    uint32_t takenHandle = 0;
     uint64_t lastTakeMs = 0;
 };
 static std::array<CarryRemote, 18> carryRemotes; // Simulation thread only.
@@ -6249,40 +6261,48 @@ static std::array<CarryRemote, 18> carryRemotes; // Simulation thread only.
 // the request is checked against the player's body (the arm's length on top) and
 // only the takeable prop (the game's own carry flag, nobody else carrying it)
 // whose centre lies at the requested point is taken: one prop per player, as the
-// stock carry, and a new take at most every CarryRequestMinMs.
+// stock carry, and a new take at most every 250 ms.
 static constexpr float CarryRequestReach = GripPointReach + 1.f, CarryRequestMatch = 1.f;
-static constexpr uint64_t CarryRequestMinMs = 250;
 static void carryServerStep(void *p) {
     if (!multiplayer::server() || local(p) || !hullsInRange || !hullOwner || !hullBody || !deleteArray ||
         !preDeleteArray || !postDeleteArray)
         return;
     const auto sample = multiplayer::authority(p);
     const auto &pose = sample.pose;
-    if (!sample.negotiated || !sample.avatar) return;
+    if (!sample.negotiated || !sample.avatar || !network::carryInputLive(pose, sample.valid)) return;
     CarryRemote *r = nullptr;
     for (auto &entry : carryRemotes)
-        if (entry.avatar == sample.avatar && entry.incarnation == sample.incarnation) { r = &entry; break; }
+        if (entry.avatar == sample.avatar) {
+            // A renewed transport can keep the same native avatar and prop.
+            if (entry.incarnation != sample.incarnation) {
+                entry.incarnation = sample.incarnation;
+                entry.serial = entry.takenHandle ? pose.carrySerial : uint16_t(pose.carrySerial - 1);
+            }
+            r = &entry;
+            break;
+        }
     if (!r) {
         if (!pose.carryMask) return;
         for (auto &entry : carryRemotes)
-            if (!entry.avatar || !resolve(entry.avatar)) { entry = {sample.avatar, sample.incarnation, 0, false}; r = &entry; break; }
+            if (!entry.avatar || !resolve(entry.avatar)) { entry = {sample.avatar, sample.incarnation, uint16_t(pose.carrySerial - 1)}; r = &entry; break; }
         if (!r) return;
     }
     const uint32_t carriedHandle = primaryField(p, 0x564);
     const bool carrying = carriedHandle && resolve(carriedHandle);
-    if (r->took && !carrying) {
+    if (r->takenHandle && (!carrying || carriedHandle != r->takenHandle)) {
         log("Grip carry (server): avatar=%08x carry ended natively", unsigned(sample.avatar));
-        r->took = false;
+        r->takenHandle = 0;
     }
-    if (pose.carryMask && pose.carrySerial != r->serial) {
+    const uint64_t nowMs = GetTickCount64();
+    const auto action = network::carryStep(pose, r->serial, carrying, r->takenHandle != 0, nowMs, r->lastTakeMs);
+    if (action == network::CarryStep::Take) {
         r->serial = pose.carrySerial;
         RiderIdentity rider;
         Pose body{};
         if (nativeBodyPlacement) nativeBodyPlacement(p, &body);
         const Vec3 reach = pose.carryTarget - body.p;
-        const uint64_t nowMs = GetTickCount64();
-        if (carrying || !isAlive(p) || !readNativeRider(p, rider) || !rider.handheld() || !finite(body) ||
-            dot(reach, reach) > CarryRequestReach * CarryRequestReach || nowMs - r->lastTakeMs < CarryRequestMinMs) {
+        if (!isAlive(p) || !readNativeRider(p, rider) || !rider.handheld() || !finite(body) ||
+            dot(reach, reach) > CarryRequestReach * CarryRequestReach) {
             log("Grip carry (server): avatar=%08x request %u refused carrying=%d alive=%d distance=%.2f",
                 unsigned(sample.avatar), unsigned(pose.carrySerial), int(carrying), int(isAlive(p) != 0),
                 finite(body) ? std::sqrt(dot(reach, reach)) : -1.f);
@@ -6300,21 +6320,22 @@ static void carryServerStep(void *p) {
             return;
         }
         const Vec3 off = grab.p - pose.carryTarget;
-        if (dot(off, off) > CarryRequestMatch * CarryRequestMatch) {
+        if (dot(grab.p - body.p, grab.p - body.p) > CarryRequestReach * CarryRequestReach ||
+            dot(off, off) > CarryRequestMatch * CarryRequestMatch) {
             log("Grip carry (server): avatar=%08x request %u: nearest prop %.2f m from the requested point, refused",
                 unsigned(sample.avatar), unsigned(pose.carrySerial), std::sqrt(dot(off, off)));
             return;
         }
         r->lastTakeMs = nowMs;
         virtualCall<void>(p, 0x290, hull, grab); // TakeObject(hull, world grab pose), as the hand carry.
-        r->took = primaryField(p, 0x564) != 0;
+        r->takenHandle = primaryField(p, 0x564);
         log("Grip carry (server): avatar=%08x request %u %s object=%u at %.2f,%.2f,%.2f", unsigned(sample.avatar),
-            unsigned(pose.carrySerial), r->took ? "taken" : "not taken", primaryField(p, 0x564), grab.p.x, grab.p.y,
+            unsigned(pose.carrySerial), r->takenHandle ? "taken" : "not taken", primaryField(p, 0x564), grab.p.x, grab.p.y,
             grab.p.z);
         return;
     }
-    if (!pose.carryMask && r->took) {
-        r->took = false;
+    if (action == network::CarryStep::Drop) {
+        r->takenHandle = 0;
         if (carrying) {
             virtualCall<void>(p, 0x29c); // DropObject: stock ObjectThrown events and weapon restore.
             log("Grip carry (server): avatar=%08x grip released, dropped", unsigned(sample.avatar));
@@ -6322,6 +6343,15 @@ static void carryServerStep(void *p) {
     }
 }
 static void monkeAfterStep(void *p) {
+    static void *remoteWorld = nullptr;
+    void *world = currentWorld ? currentWorld() : nullptr;
+    if (world != remoteWorld) {
+        remoteWorld = world;
+        monkeRemotes = {};
+        carryRemotes = {};
+        clientCarry = {};
+        monkeWire = {};
+    }
     monkeLocalStep(p);
     monkeServerStep(p);
     carryServerStep(p);
@@ -7810,7 +7840,7 @@ static void reportAuthorityShots() noexcept {
     const unsigned shots = authorityShots.load();
     if (shots == reported) return;
     reported = shots;
-    log("Multiplayer authority shots=%u handAimed=%u nativeAim: ineligible=%u stale=%u worstPoseAge=%llums",
+    log("Multiplayer authority aimQueries=%u handAimed=%u nativeAim: ineligible=%u stale=%u worstPoseAge=%llums",
         shots, authorityHandAimed.load(), authorityIneligible.load(), authorityStale.load(),
         (unsigned long long)authorityWorstAgeMs.exchange(0));
 }

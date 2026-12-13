@@ -502,6 +502,23 @@ inline bool composeLocalPose(PosePacket &pose, const LocalPoseCapture &capture, 
     pose = composed;
     return true;
 }
+// Ignore a missing tracking sample without treating it as a release.
+inline bool carryInputLive(const PosePacket &p, bool fresh) {
+    return fresh && (p.validMask & 1) && (!p.carryMask || ((p.validMask >> 1) & p.carryMask));
+}
+enum class CarryStep { Wait, Drop, Take };
+inline CarryStep carryStep(const PosePacket &p, uint16_t serial, bool carrying, bool ownsProp,
+                           uint64_t now, uint64_t lastTake) {
+    // A new request also proves the previous grip was released, even if
+    // the intermediate neutral pose was coalesced by the transport.
+    if (ownsProp && (!p.carryMask || p.carrySerial != serial)) return CarryStep::Drop;
+    if (!p.carryMask || p.carrySerial == serial || carrying ||
+        (lastTake && (now < lastTake || now - lastTake < 250))) return CarryStep::Wait;
+    return CarryStep::Take;
+}
+inline bool monkeInputLive(const PosePacket &p, uint64_t age) {
+    return (p.validMask & 1) && (p.validMask & 6) && age <= MonkeHoldAgeMs;
+}
 // Coordinate rejection does not reject the connection. An inactive snapshot
 // still carries native capability/retirement metadata, never an invented release.
 inline bool prepareLocalPose(PosePacket &pose, const LocalPoseCapture &capture,
@@ -1161,7 +1178,10 @@ struct PeerState {
         intentEpoch[0] = intentEpoch[1] = 1;
         return true;
     }
+    uint8_t lastHeld = 0;
+    uint16_t lastHeldPress[2]{};
     void invalidateTracking() {
+        lastHeld = 0;
         // Sequence is connection-wide, not a tracking-generation counter. Retain
         // it across tracking loss so an old generation cannot revive old input.
         lastPoseLocalTick = 0;
@@ -1222,8 +1242,21 @@ struct PeerState {
         if (trackingGeneration && pose.trackingGeneration != trackingGeneration &&
             !newer(pose.trackingGeneration, trackingGeneration))
             return false;
-        if (trackingGeneration != pose.trackingGeneration || (hasPose && !fresh(localTick)))
+        if (trackingGeneration != pose.trackingGeneration || (hasPose && !fresh(localTick))) {
+            // Expired samples still cannot drive a tick. A fresh, continuous
+            // physical hold can resume inside the same capability lease.
+            bool resume[2]{};
+            if (hasPose && trackingGeneration == pose.trackingGeneration && localTick >= lastPoseLocalTick &&
+                localTick - lastPoseLocalTick <= CapabilityLeaseMs) {
+                for (unsigned h = 0; h < 2; ++h)
+                    resume[h] = physicalReleaseObserved[h] && (lastHeld & pose.fireMask & pose.physicalDownMask & (1u << h)) &&
+                        pose.primaryInputGeneration[h] == observedPrimaryInputGeneration[h] &&
+                        pose.pressSerial[h] == lastHeldPress[h] && pose.releasedSerial[h] == observedReleasedSerial[h] &&
+                        pose.intentEpoch[h] == intentEpoch[h];
+            }
             invalidateTracking();
+            for (unsigned h = 0; h < 2; ++h) physicalReleaseObserved[h] = resume[h];
+        }
         trackingGeneration = pose.trackingGeneration;
         // Stale/zero epochs cannot advance either raw release baseline.
         for (unsigned hand = 0; hand != 2; ++hand)
@@ -1241,6 +1274,8 @@ struct PeerState {
                 invalidateGestureIntents(pose, uint8_t(1u << hand));
         }
         filterWeaponIntents(pose);
+        lastHeld = pose.fireMask & pose.physicalDownMask;
+        for (unsigned h = 0; h < 2; ++h) lastHeldPress[h] = pose.pressSerial[h];
         return true;
     }
     bool fresh(uint64_t localTick) const {

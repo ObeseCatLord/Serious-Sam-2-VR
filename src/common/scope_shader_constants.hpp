@@ -2,6 +2,14 @@
 #include "scope_uv.hpp"
 
 namespace ss2vr {
+// A clockwise sector starting at twelve o'clock is the set of directions
+// within half its sweep of its bisector. No eye-dependent lookup or atan2.
+inline std::array<float,4> scopeChargeSector(float charge) noexcept {
+    if (!(charge > 0)) return {0,1,0,2};
+    if (charge >= .99f) return {0,-1,0,-2};
+    const float half = 3.141592653589793f * charge;
+    return {std::sin(half),std::cos(half),0,std::cos(half)};
+}
 struct ScopeShaderConstants {
     // Exact c0..c6 interface of shaders/scope_image.hlsl. This owns values only.
     std::array<std::array<float, 4>, 7> rows{};

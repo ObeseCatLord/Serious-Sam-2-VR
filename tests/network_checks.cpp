@@ -684,7 +684,75 @@ static void streamChecks() {
     check(bytes.size() + 2 + 30 <= InputPoseWireBytes && bytes.size() <= 220,
           "a stream Pose is about 200 ASCII bytes (wire 7: 332)");
 }
+// Eight independent streams, 60-ish Hz with varying latency, a burst
+// outage on one slot, dropped frames and out-of-order delivery.
+static void interruptedStreamChecks() {
+    PeerInput peers[8]{};
+    ClientCounter clients[8]{};
+    PosePacket packets[8][100]{};
+    for (unsigned i=0; i<8; ++i) {
+        peers[i].validation.bindCapability(11,22);
+        for (unsigned n=0; n<100; ++n) {
+            auto &p = packets[i][n];
+            p = streamPose(n+1,n >= 3 && i%2 == 0,1);
+            clients[i].stamp(p);
+        }
+    }
+    for (unsigned t=0; t<100; ++t) {
+        for (unsigned i=0; i<8; ++i) {
+            const uint64_t now = 1000+17*t;
+            for (unsigned n=0; n<=t; ++n) {
+                if (n > 4 && (n%9 == 0 || (!i && n>=15 && n<52))) continue;
+                const unsigned delay = n<5 ? 0 : 1+((n*7+i)%5);
+                if (n+delay == t) peers[i].receive(packets[i][n],now);
+            }
+            PosePacket out{};
+            bool fresh = peers[i].freeze(now,out);
+            check(!out.pulseMask,"delayed poses cannot duplicate a continuous press");
+            check(bool(out.fireMask)==(fresh && t>=3 && i%2==0),"independent held state under loss");
+            if (!i && t==51) check(!fresh,"burst expires only the affected stream");
+            if (i || t>=57) check(fresh,"unaffected peers and recovered stream remain live");
+        }
+    }
+}
 int main() {
+    interruptedStreamChecks();
+    for (unsigned gap : {499u, 500u, 501u, 580u, 990u, 1001u, 4579u}) {
+        PeerInput peer;
+        peer.validation.bindCapability(11,22);
+        ClientCounter client;
+        PosePacket out{};
+        auto tick = [&](unsigned seq, bool held, unsigned time) {
+            auto p = streamPose(seq, held, 1);
+            client.stamp(p);
+            check(peer.receive(p,time) && peer.freeze(time,out), "accepted fresh input");
+        };
+        tick(1,false,1000);
+        tick(2,true,1020);
+        if (gap > AuthorityPoseAgeMs)
+            check(!peer.freeze(1521,out) && !out.fireMask, "no stale fire");
+        tick(8,true,1020+gap);
+        check(bool(out.fireMask) == (gap <= CapabilityLeaseMs) && !out.pulseMask, "continuous hold only inside lease");
+        auto old = streamPose(4,false,2);
+        check(!peer.receive(old,1021+gap), "late release cannot overwrite current input");
+        out.carryMask = 1;
+        check(!carryInputLive(out,false), "stale carry");
+        out.validMask = 5;
+        check(!carryInputLive(out,true), "untracked carry hand");
+        out.validMask = 7;
+        check(carryInputLive(out,true), "tracked carry");
+        out.carrySerial = 2;
+        check(carryStep(out,1,true,true,1100,1000)==CarryStep::Drop, "coalesced release drops own prop");
+        check(carryStep(out,1,true,false,1100,1000)==CarryStep::Wait, "never release another prop");
+        check(carryStep(out,1,false,false,1249,1000)==CarryStep::Wait, "cooldown defers regrab");
+        check(carryStep(out,1,false,false,1250,1000)==CarryStep::Take, "unchanged serial retries");
+        check(carryStep(out,2,true,true,1300,1000)==CarryStep::Wait, "renegotiated carry remains held");
+        out.carryMask = 0;
+        check(carryStep(out,2,true,true,1300,1000)==CarryStep::Drop, "renegotiated release");
+        check(monkeInputLive(out,100) && !monkeInputLive(out,101), "movement age bound");
+        out.validMask = 0;
+        check(!monkeInputLive(out,0), "invalid capture cannot apply movement");
+    }
     streamChecks();
     identityChecks();
     mixedGameplayOwnershipChecks();
@@ -991,7 +1059,7 @@ int main() {
         auto stalled = validPose(4);
         stalled.releasedSerial[0] = 6;
         manualDown(stalled, 1);
-        check(held.acceptPose(stalled, 1401 + AuthorityPoseAgeMs) && !(stalled.fireMask & 1) &&
+        check(held.acceptPose(stalled, 1401 + CapabilityLeaseMs) && !(stalled.fireMask & 1) &&
                   !held.physicalFireAllowed(0),
               "a stall beyond the lease still needs a new release");
     }

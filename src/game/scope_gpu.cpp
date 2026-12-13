@@ -96,6 +96,7 @@ struct ProbeOwner {
     IDirect3DPixelShader9 *imageShader = nullptr;
     ScopeSourceView sourceView;
     ScopeShaderConstants imageConstants;
+    std::array<std::array<float,4>,7> dial{};
     ScopeShaderConstants eyeConstants[2]; // Single pass: each eye's lens constants.
     bool stereoImage = false;
     size_t programWords = 0;
@@ -938,6 +939,10 @@ static bool prepareImage(IDirect3DDevice9 *d) {
     if (!scopeOpticalFrame(probe.cap,probe.raster.pose.affine,optic) ||
         !scopeImageCoordinates(probe.cap,probe.raster.pose.affine,ScopeUvTransform{probe.uvRows},coordinates))
         return false;
+    // Map native lens UV into a unit ellipse BEFORE scene reprojection.
+    for (unsigned axis = 0; axis < 2; ++axis)
+        for (unsigned j = 0; j < 3; ++j)
+            probe.dial[axis][j] = coordinates.rows[axis][j] / (axis ? optic.radiusY : optic.radiusX);
     const auto &source = probe.sourceView.pose.opticalFrame;
     Vec3 target;
     const bool aimed = scopeImageTarget(probe.raster.hand,target);
@@ -984,6 +989,34 @@ static bool prepareImage(IDirect3DDevice9 *d) {
     return imageCurrent(d) && d->TestCooperativeLevel() == D3D_OK;
 }
 static IDirect3DPixelShader9 *handleGlowShader(IDirect3DDevice9 *d) noexcept;
+// Same RGB-only additive pass as the charged glow. ps_2_0, no sampler,
+// no depth output. c0/c1 project the cap, c2 is the sweep, c3 bounds
+// squared radius, c4/c5 are lit/unlit rim markings, c6 glow.
+static IDirect3DPixelShader9 *chargeDialShader(IDirect3DDevice9 *d) noexcept {
+    static IDirect3DPixelShader9 *shader = nullptr;
+    static IDirect3DDevice9 *device = nullptr;
+    if (device != d) { release(shader); device = d; }
+    if (!shader) {
+        constexpr DWORD r0=0x80e40000, r1=r0+1, c=0xa0e40000;
+        constexpr DWORD x=0x80000000, y=0x80550000, z=0x80aa0000;
+        constexpr DWORD X=0x80010000, Y=0x80020000, Z=0x80040000, R=0x800f0000;
+        constexpr DWORD cx=0xa0000000, cy=0xa0550000, cw=0xa0ff0000, neg=0x01000000;
+        constexpr DWORD mov=0x02000001, dp3=0x03000008, add=0x03000002, cmp=0x04000058;
+        static const DWORD program[]{
+            0xffff0200,0x0200001f,0x80000000,0xb0030003, // dcl t3.xy
+            mov,R,c+3, mov,0x80030000,0xb0e40003, // r0.xyz = (u,v,1)
+            dp3,X+1,r0,c, dp3,Y+1,r0,c+1, mov,Z+1,cw+3,
+            dp3,X+2,r1,r1, dp3,Y+2,r1,c+2, // radius squared and alignment
+            0x02000007,Z+2,x+2, // rsq
+            0x04000004,Y+2,y+2,z+2,neg|(cw+2), // normalized alignment - threshold
+            mov,R,c+5, cmp,R+1,y+2,c+4,r0,
+            add,Y+2,x+2,neg|(cx+3), add,Z+2,cy+3,neg|(x+2),
+            mov,R,cw+3, cmp,R+3,y+2,r1,r0, cmp,R+1,z+2,r0+3,r0,
+            add,R,r1,c+6, mov,0x800f0800,r0,0x0000ffff};
+        if (FAILED(d->CreatePixelShader(program,&shader))) return nullptr;
+    }
+    return shader;
+}
 static unsigned imageDraws = 0;
 static std::array<float,4> lastEyeInOptic{};
 unsigned scopeImageDraws() noexcept { return imageDraws; }
@@ -1004,24 +1037,31 @@ static bool drawImage(IDirect3DDevice9 *d,D3DPRIMITIVETYPE type,INT base,UINT mi
             single_pass::setEyePixelConstants(0,7,probe.eyeConstants[0].rows[0].data(),probe.eyeConstants[1].rows[0].data());
         ok = SUCCEEDED(forward(d,type,base,minimum,vertices,start+range.firstIndex,range.triangles));
         single_pass::setEyePixelConstants(0,0,nullptr,nullptr);
-        // A charged shot (the sniper's zoom charge full, when the game sounds it):
-        // the lens image glows faintly, the same lens triangles added once more in
-        // a soft amber over the image (depth EQUAL, RGB only, as the image).
+        // The rim fills continuously. Keep the soft pulse at the native charge cue.
         const float charge = sniperZoomCharge(probe.raster.hand);
         static bool chargedBefore = false;
-        if (charge >= .99f != chargedBefore) {
+        if ((charge >= .99f) != chargedBefore) {
             chargedBefore = charge >= .99f;
             static unsigned noted = 0;
             if (noted < 16 && ++noted) log("Scope lens charge glow %s (hand %u, charge %.2f)", chargedBefore ? "on" : "off",
                                            probe.raster.hand, charge);
         }
-        IDirect3DPixelShader9 *glow = ok && charge >= .99f ? handleGlowShader(d) : nullptr;
+        IDirect3DPixelShader9 *glow = ok ? chargeDialShader(d) : nullptr;
+        const bool dial = glow != nullptr;
+        if (!dial && ok && charge >= .99f) glow = handleGlowShader(d);
         DWORD blend = 0, src = 0, dst = 0;
         if (glow && SUCCEEDED(d->GetRenderState(D3DRS_ALPHABLENDENABLE,&blend)) &&
             SUCCEEDED(d->GetRenderState(D3DRS_SRCBLEND,&src)) && SUCCEEDED(d->GetRenderState(D3DRS_DESTBLEND,&dst))) {
             const float pulse = .8f + .2f*std::sin(float(GetTickCount64() % 100000)*.004f);
-            const float colour[4]{.11f*pulse,.075f*pulse,.015f*pulse,0};
-            ok = SUCCEEDED(d->SetPixelShader(glow)) && SUCCEEDED(d->SetPixelShaderConstantF(0,colour,1)) &&
+            auto &rows = probe.dial;
+            rows[2] = scopeChargeSector(charge);
+            rows[3] = {.86f*.86f,.94f*.94f,1,0};
+            rows[4] = {.56f,.33f,.065f,0};
+            rows[5] = {.07f,.055f,.035f,0};
+            const float strength = charge >= .99f ? pulse : 0.f;
+            rows[6] = {.11f*strength,.075f*strength,.015f*strength,0};
+            ok = SUCCEEDED(d->SetPixelShader(glow)) &&
+                SUCCEEDED(d->SetPixelShaderConstantF(0,rows[dial ? 0 : 6].data(),dial ? 7 : 1)) &&
                 SUCCEEDED(d->SetRenderState(D3DRS_ALPHABLENDENABLE,TRUE)) && SUCCEEDED(d->SetRenderState(D3DRS_SRCBLEND,D3DBLEND_ONE)) &&
                 SUCCEEDED(d->SetRenderState(D3DRS_DESTBLEND,D3DBLEND_ONE)) && ok;
             if (ok && imageCurrent(d))

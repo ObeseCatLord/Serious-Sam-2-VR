@@ -92,7 +92,10 @@ The grip only grabs.
 | Menus: X function, Y function | The menus' X and Y prompts; Y also turns Netricsa's page | Left A, left B |
 
 The sniper zoom shares a button with other actions by default: a hand holding a
-sniper takes that button's press for zoom, and only then. On the Air Fighter, ground hover-bike and saucer, squeeze to take the handles, then
+sniper takes that button's press for zoom, and only then. A translucent amber ring fills clockwise around the scope as the
+shot charges. The lens pulses gently at full charge.
+
+On the Air Fighter, ground hover-bike and saucer, squeeze to take the handles, then
 tilt your hands or push one forward and pull the other back. The position at
 grab is neutral. Push the left hand forward to turn right. Squeeze again to
 release. The thumbstick still turns and looking up or down aims vertically.

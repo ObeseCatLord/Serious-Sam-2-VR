@@ -4,6 +4,14 @@
 using namespace ss2vr;
 static bool close(float a, float b) { return std::abs(a-b) < 2e-5f; }
 int main() {
+    for (int percent = 0; percent <= 100; ++percent) {
+        auto sector = scopeChargeSector(percent / 100.f);
+        for (int i = 0; i < 100; ++i) {
+            float a = (i+.5f)*.062831853f;
+            bool lit = std::sin(a)*sector[0]+std::cos(a)*sector[1] >= sector[3];
+            assert(lit == (i < percent || percent >= 99));
+        }
+    }
     ScopeOpticalFrame frame;
     frame.camera = frame.inverseCamera = matrix({});
     frame.radiusX = frame.radiusY = .02f;
