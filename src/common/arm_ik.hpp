@@ -35,7 +35,8 @@ inline Matrix34 rotationPart(const Matrix34 &m) {
     r.m[3] = r.m[7] = r.m[11] = 0;
     return r;
 }
-inline bool solveArm(const ArmPose &arm, Vec3 target, const Matrix34 *handTarget, ArmDeltas &out) {
+inline bool solveArm(const ArmPose &arm, Vec3 target, const Matrix34 *handTarget, ArmDeltas &out,
+                     const Vec3 *bendDirection = nullptr) {
     const Vec3 s = matrixTranslation(arm.upper), e = matrixTranslation(arm.lower), w = matrixTranslation(arm.hand);
     const auto length = [](Vec3 v) { return std::sqrt(dot(v, v)); };
     const float a = length(e - s), b = length(w - e);
@@ -49,7 +50,8 @@ inline bool solveArm(const ArmPose &arm, Vec3 target, const Matrix34 *handTarget
     const Vec3 reach = s + d * dl;
     // Bend plane: the animation's elbow, else down.
     // (Each fallback is that direction less its part along d.)
-    Vec3 pole = (e - s) - d * dot(d, e - s);
+    const Vec3 bend = bendDirection ? *bendDirection : e - s;
+    Vec3 pole = bend - d * dot(d, bend);
     if (length(pole) < 1e-4f) pole = Vec3{0, -1, 0} + d * d.y;
     if (length(pole) < 1e-4f) pole = Vec3{1, 0, 0} - d * d.x;
     pole = pole * (1 / length(pole));

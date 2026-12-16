@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common/protocol.hpp"
+#include "common/local_avatar.hpp"
 #include "common/scope_pose.hpp"
 #include "common/idle_weapon_trace.hpp"
 #include "common/ride_render_observation.hpp"
@@ -22,6 +23,8 @@ bool initialize(HMODULE engine, HMODULE core, HMODULE sam, HookInstallerRva inst
 // in the world the model is placed in; set before the model renders, cleared
 // with instance 0.
 void setSplitModel(uintptr_t instance, const Pose &left, Quat right, bool valid) noexcept;
+void beginLocalBody(void *instance,const LocalAvatar &pose) noexcept;
+bool endLocalBody() noexcept;
 void noteSimulationThread();
 bool checkNativeThread();
 // Passive observers decline foreign/unknown ownership without poisoning it.

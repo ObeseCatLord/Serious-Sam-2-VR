@@ -7,6 +7,7 @@ struct ScopeDrawBinding {
     uint32_t ownerHandle = 0, weaponHandle = 0, modelHandle = 0, generation = 0;
     unsigned hand = 2;
 };
+bool currentColtReload(ScopeDrawBinding &out);
 bool currentScopeDraw(ScopeDrawBinding &out);
 bool weaponModelDrawActive() noexcept;
 struct ScopeRasterObservation {

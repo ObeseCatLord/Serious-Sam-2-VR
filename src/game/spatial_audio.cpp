@@ -203,7 +203,7 @@ bool endsWith(const char *text, const char *tail) {
     const size_t n = std::strlen(text), m = std::strlen(tail);
     return n >= m && !_stricmp(text + n - m, tail);
 }
-bool noteSoundFile(void *sound, unsigned long flags, const char *via) {
+unsigned noteSoundFile(void *sound, unsigned long flags, const char *via) {
     if (!sound || !resourceFileOf || !fileNameOf || !readableMemory(sound, 8)) return false;
     void *file = resourceFileOf(sound, nullptr);
     const char *name = file && readableMemory(file, 8) ? fileNameOf(file, nullptr) : nullptr;
@@ -221,7 +221,10 @@ bool noteSoundFile(void *sound, unsigned long flags, const char *via) {
     if (fresh) seen[count++] = hash;
     ReleaseSRWLockExclusive(&namesLock);
     if (fresh) log("Sound file %s via %s flags=%lx", copy, via, flags);
-    return endsWith(copy, "Weapons/CircularSaw/Saw_Engine.wav");
+    if(endsWith(copy,"Weapons/CircularSaw/Saw_Engine.wav"))return 1;
+    if(endsWith(copy,"Weapons/Minigun/Minigun_Spin.wav") ||
+       endsWith(copy,"Weapons/Minigun/Minigun_FireLoop04.wav"))return 2;
+    return 0;
 }
 // The circular saw's engine loop left playing with no saw in hand (a constant
 // motor-like hum at the player, restored by saves too): channels that start it
@@ -244,22 +247,22 @@ ChannelDestroy originalChannelDestroy = nullptr;
 // The CSoundSource that started it (CSoundSource::Play forwards to its own channel
 // at source+0x50; ~CSoundSource runs ~CSoundChannel first, so a noted source lives
 // as long as its slot), or null for a channel played directly.
-struct SawChannel { void *channel = nullptr, *sound = nullptr, *source = nullptr; uint64_t unheldSince = 0; };
+struct LoopChannel { void *channel = nullptr, *sound = nullptr, *source = nullptr; uint64_t unheldSince = 0; bool minigun=false; };
 thread_local void *playingSource = nullptr; // Inside CSoundSource::Play.
-SawChannel sawChannels[8];
+LoopChannel loopChannels[64];
 void __fastcall channelDestroy(void *self, void *edx) {
     AcquireSRWLockExclusive(&namesLock);
-    for (auto &c : sawChannels) if (c.channel == self) c = {};
+    for (auto &c : loopChannels) if (c.channel == self) c = {};
     ReleaseSRWLockExclusive(&namesLock);
     originalChannelDestroy(self, edx);
 }
-void noteSawChannel(void *channel, void *sound, void *source) {
+void noteLoopChannel(void *channel, void *sound, void *source,bool minigun) {
     if (!originalChannelDestroy) return; // Its lifetime could not be followed.
     AcquireSRWLockExclusive(&namesLock);
-    SawChannel *slot = nullptr;
-    for (auto &c : sawChannels) if (c.channel == channel) slot = &c;
-    for (auto &c : sawChannels) if (!slot && !c.channel) slot = &c;
-    if (slot) *slot = {channel, sound, source, 0};
+    LoopChannel *slot = nullptr;
+    for (auto &c : loopChannels) if (c.channel == channel) slot = &c;
+    for (auto &c : loopChannels) if (!slot && !c.channel) slot = &c;
+    if (slot) *slot = {channel, sound, source, 0,minigun};
     ReleaseSRWLockExclusive(&namesLock);
 }
 void __fastcall sourceSoundPlay(void *self, void *edx, void *sound, unsigned long flags) {
@@ -270,11 +273,11 @@ void __fastcall sourceSoundPlay(void *self, void *edx, void *sound, unsigned lon
     playingSource = outer;
 }
 void __fastcall channelSoundPlay(void *self, void *edx, void *sound, unsigned long flags) {
-    const bool saw = noteSoundFile(sound, flags, "channel");
+    const unsigned loop = noteSoundFile(sound, flags, "channel");
     originalChannelSoundPlay(self, edx, sound, flags);
     void *source = playingSource && readableMemory(playingSource, 0x54) &&
                    *reinterpret_cast<void *const *>(static_cast<uint8_t *>(playingSource) + 0x50) == self ? playingSource : nullptr;
-    if (saw && (flags & 1)) noteSawChannel(self, sound, source); // A looping saw engine.
+    if (loop && (flags & 1)) noteLoopChannel(self,sound,source,loop==2);
 }
 // Level music held silent (holdMusic): CSoundChannel::Update(float) is how the
 // engine sets each channel's volume every mixer update (Engine 1A1090, thiscall):
@@ -535,26 +538,26 @@ void holdMusic(bool hold) {
 void guardSawEngine(bool active, SawStray stray) {
     if (!channelPlaying || !channelSound || !channelStop) return;
     const uint64_t now = GetTickCount64();
-    SawChannel pending[8];
+    LoopChannel pending[64];
     AcquireSRWLockExclusive(&namesLock);
-    std::copy(std::begin(sawChannels), std::end(sawChannels), pending);
+    std::copy(std::begin(loopChannels), std::end(loopChannels), pending);
     ReleaseSRWLockExclusive(&namesLock);
     for (auto &c : pending) {
         if (!c.channel) continue;
         bool drop = !readableMemory(c.channel, 0x20) || !channelPlaying(c.channel, nullptr) ||
                     channelSound(c.channel, nullptr) != c.sound;
-        if (!drop && active && stray && stray(c.source)) {
+        if (!drop && active && stray && stray(c.source,c.minigun)) {
             if (!c.unheldSince) c.unheldSince = now;
-            else if (now - c.unheldSince > 1000) {
+            else if (now - c.unheldSince > (c.minigun ? 350u : 1000u)) {
                 channelStop(c.channel, nullptr);
                 static unsigned logged = 0;
-                if (logged++ < 8) log("Saw engine loop stopped: no saw in hand (source %p)", c.source);
+                if (logged++ < 8) log("%s loop stopped after release (source %p)",c.minigun?"Minigun":"Saw engine", c.source);
                 drop = true;
             }
         } else c.unheldSince = 0;
         AcquireSRWLockExclusive(&namesLock);
-        for (auto &live : sawChannels)
-            if (live.channel == c.channel && live.sound == c.sound) live = drop ? SawChannel{} : c;
+        for (auto &live : loopChannels)
+            if (live.channel == c.channel && live.sound == c.sound) live = drop ? LoopChannel{} : c;
         ReleaseSRWLockExclusive(&namesLock);
     }
 }

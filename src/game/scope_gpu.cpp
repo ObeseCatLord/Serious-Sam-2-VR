@@ -1146,6 +1146,7 @@ static HRESULT drawRideHandlesTurned(IDirect3DDevice9 *d,D3DPRIMITIVETYPE type,I
         d->SetVertexShaderConstantF(UINT(row),rows[size_t(row)].data(),3);
     };
     drawHandles();
+    if(held && SUCCEEDED(result))recordVehicleGrips(draw.identity.ride,rig.grip.data(),angle);
     if(held && SUCCEEDED(result)) {
         // Held: the handles again, added faintly in the laser's blue over themselves.
         IDirect3DPixelShader9 *shader=handleGlowShader(d),*previous=nullptr;

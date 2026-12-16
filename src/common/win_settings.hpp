@@ -188,6 +188,8 @@ inline VrSettings loadSettings(const std::wstring &filename) {
         f.twistDegrees = number(L"Vehicles", L"FlightStickTwistDegrees", 30, 5, 90);
         f.invertPitch = number(L"Vehicles", L"FlightStickInvertPitch", 0, 0, 1) >= .5f;
         f.pitchRateDegrees = number(L"Vehicles", L"FlightStickPitchRateDegrees", 60, 10, 180);
+        settings.fullBody = number(L"Comfort", L"FullBody", 0, 0, 1) >= .5f;
+        settings.emptyHands = number(L"Vehicles", L"EmptyHands", 1, 0, 1) >= .5f;
         settings.vehicleHands = number(L"Vehicles", L"VehicleHands", 1, 0, 1) >= .5f;
         settings.vehicleEyeAim = number(L"Vehicles", L"EyeAim", 1, 0, 1) >= .5f;
         settings.fingerTracking = number(L"Vehicles", L"FingerTracking", 1, 0, 1) >= .5f;

@@ -42,6 +42,7 @@ int main() {
     }
     RideHandleRig rig;
     assert(fitRideHandleRig(g, rig) && rig.valid);
+    assert(near(rig.grip[0],{-.2f,1.35f,-.19f}) && near(rig.grip[1],{.2f,1.35f,-.19f}));
     assert(rig.axis[0].z == -1 && std::abs(rig.pivot[0].x) < 1e-4f && std::abs(rig.pivot[1].y - 1.35f) < .01f);
     // A right turn lowers the right handle (+X) and raises the left one.
     const Matrix34 identity{{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0}};

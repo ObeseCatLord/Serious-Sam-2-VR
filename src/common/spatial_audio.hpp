@@ -14,6 +14,13 @@
 
 namespace ss2vr::spatial_audio {
 
+constexpr bool minigunRunning(uint32_t handle,int id,int rounds,bool fire,bool coupledFire) {
+    return handle && id==5 && rounds!=0 && (fire || coupledFire);
+}
+constexpr bool staleMinigunLoop(bool solo,bool localOwner,bool active) {
+    return (solo || localOwner) && !active;
+}
+
 constexpr unsigned MaxSources = 96, TracesPerFrame = 8;
 constexpr uint64_t TraceIntervalMs = 200;
 constexpr float SmoothingSeconds = .075f;

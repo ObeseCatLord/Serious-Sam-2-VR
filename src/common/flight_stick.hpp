@@ -133,6 +133,13 @@ struct FlightStickGrasp {
         keyed = false; tilt = {}; twist = 0; sequence = 0; holder = -1;
     }
     bool held() const { return hands[0].held || hands[1].held; }
+    bool contactPose(const FlightStickSettings &s, unsigned h, Pose &out) const {
+        // The last grab owns the short grip. Never stack two gloves on it.
+        if (h >= 2 || holder != int(h) || !hands[h].held) return false;
+        out = flightStickPose(s,tilt,twist);
+        out.p = flightStickGrip(s,tilt);
+        return true;
+    }
     bool active() const { return held() || tilt.x != 0 || tilt.y != 0 || twist != 0; }
     StickTilt command(const FlightStickSettings &s) const { return flightStickCommand(s, tilt); }
     float turnCommand(const FlightStickSettings &s) const { return flightStickTwistCommand(s, twist); }

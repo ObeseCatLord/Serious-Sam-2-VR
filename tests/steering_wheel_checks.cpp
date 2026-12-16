@@ -1,4 +1,5 @@
 #include "common/steering_wheel.hpp"
+#include "common/vehicle_hands.hpp"
 #include <cassert>
 #include <cmath>
 #ifdef NDEBUG
@@ -48,6 +49,16 @@ void pushPull() {
     assert(near(depth(.1f,.1f),0));
     assert(near(depth(0,.01f),0));
     assert(near(depth(-.09f,.09f),1));
+    // Both hands move with the wheel even though the controllers only changed depth.
+    for (unsigned h=0;h<2;++h) {
+        auto contact=r.grasp.contactPose(settings,h);
+        auto glove=gloveOnControl(contact,HandHold::Rim,h);
+        Vec3 point=glove.p+rotate(glove.q,gloveContact(HandHold::Rim,h));
+        auto delta=point-rimPoint((h?0.f:Pi)+r.grasp.angle);
+        assert(dot(delta,delta)<1e-9f);
+        auto tangent=rotate(contact.q,Vec3{0,1,0});
+        assert(near(dot(tangent,point-settings.offset),0));
+    }
     assert(r.step(false) && near(r.grasp.steer(settings),1));
     assert(near(depth(0,0),0));
     assert(near(depth(.09f,-.09f),-1));

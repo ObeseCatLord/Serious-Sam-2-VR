@@ -21,7 +21,7 @@ def machine(path):
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
-def package(output=None):
+def package(output=None, stable=False):
     payload = {
         'Bin/d3d9.dll': ROOT/'build-game/d3d9.dll',
         'Bin/SS2VRServer.dll': ROOT/'build-game/SS2VRServer.dll',
@@ -33,6 +33,8 @@ def package(output=None):
         'host': payload['Bin/SS2VR/ss2vr_host.exe'],
     })
     version = development_version(contract)
+    if stable:
+        version = version.split("-dev.", 1)[0]
     output = Path(output).resolve() if output is not None else ROOT/'dist'/('ss2vr-' + version)
     if any(output.is_relative_to(ROOT/directory) for directory in
            ['src','tests','cmake','tools','licenses','config']):
@@ -86,8 +88,8 @@ def package(output=None):
                 'game_fingerprints': json.loads((ROOT/'tools/data/installed-build.json').read_text()),
                 'ipc_abi': contract['ipc_abi'], 'multiplayer_wire_version': contract['multiplayer_wire_version'],
                 'build_contract': contract,
-                'scope': 'incomplete-development-checkpoint',
-                'runtime_verified': False}
+                'scope': 'stable' if stable else 'incomplete-development-checkpoint',
+                'runtime_verified': stable}
     (output/'manifest.json').write_text(json.dumps(manifest, indent=2)+'\n')
     with zipfile.ZipFile(Path(str(output)+'.zip'), 'x', compression=zipfile.ZIP_DEFLATED) as archive:
         for path in sorted(output.rglob('*')):
@@ -98,4 +100,6 @@ def package(output=None):
 if __name__ == '__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, help='Fresh directory; default includes the source fingerprint')
-    package(parser.parse_args().output)
+    parser.add_argument('--stable', action='store_true', help='Package a headset-verified stable release at the project version')
+    args=parser.parse_args()
+    package(args.output, stable=args.stable)

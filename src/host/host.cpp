@@ -714,9 +714,9 @@ struct Actions {
                 info.type == BindType::Boolean ? XR_ACTION_TYPE_BOOLEAN_INPUT :
                 info.type == BindType::Float ? XR_ACTION_TYPE_FLOAT_INPUT : XR_ACTION_TYPE_VECTOR2F_INPUT);
         }
-        thumbTouch = createAction(api, "thumb_touch", "Vehicle hands: thumb on the controller", XR_ACTION_TYPE_BOOLEAN_INPUT);
-        triggerTouch = createAction(api, "trigger_touch", "Vehicle hands: finger on the trigger", XR_ACTION_TYPE_BOOLEAN_INPUT);
-        gripCurl = createAction(api, "grip_curl", "Vehicle hands: grip curl", XR_ACTION_TYPE_FLOAT_INPUT);
+        thumbTouch = createAction(api, "thumb_touch", "Hands: thumb on the controller", XR_ACTION_TYPE_BOOLEAN_INPUT);
+        triggerTouch = createAction(api, "trigger_touch", "Hands: finger on the trigger", XR_ACTION_TYPE_BOOLEAN_INPUT);
+        gripCurl = createAction(api, "grip_curl", "Hands: grip curl", XR_ACTION_TYPE_FLOAT_INPUT);
         // Optional queries for what each action is bound to (core 1.0, but a failure
         // only means the suggested defaults stand in).
         PFN_xrVoidFunction fn = nullptr;
@@ -1812,8 +1812,8 @@ struct Host {
         refreshExtension = settings.refreshRate > 0 && std::any_of(extensions.begin(), extensions.end(),
             [](const auto &e) { return !std::strcmp(e.extensionName, XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME); });
         if (refreshExtension) enabled.push_back(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
-        // Finger tracking for the vehicle hands: tracked joints where the runtime offers them.
-        handTrackingExtension = settings.vehicleHands && settings.fingerTracking &&
+        // Finger tracking for free hands and vehicle hands: tracked joints where the runtime offers them.
+        handTrackingExtension = settings.fingerTracking &&
             std::any_of(extensions.begin(), extensions.end(),
                         [](const auto &e) { return !std::strcmp(e.extensionName, XR_EXT_HAND_TRACKING_EXTENSION_NAME); });
         if (handTrackingExtension) enabled.push_back(XR_EXT_HAND_TRACKING_EXTENSION_NAME);
@@ -3535,7 +3535,7 @@ struct Host {
         uint64_t sequence = 0;
         uint32_t width = 0, height = 0;
         uint32_t menuGeneration = 0;
-        bool fresh = false;
+        bool fresh = false, keyPending=false;
         {
             Mutex lock(channel, 1);
             if (lock) {
@@ -3548,15 +3548,17 @@ struct Host {
                     height = menu.height;
                     sequence = menu.sequence;
                     menuGeneration = menu.interactionGeneration;
-                    if (sequence != menuSequence || menuChain.width != width || menuChain.height != height) {
+                    if (sequence != menuSequence || menuChain.width != width || menuChain.height != height + menuStripRows) {
                         menuSourcePixels.resize(size_t(width) * height * 4);
                         std::memcpy(menuSourcePixels.data(), pixels.buffer(MenuPixelBuffer), menuSourcePixels.size());
-                        if (menuKeyed) keyEdgeBlack(menuSourcePixels.data(), width, height);
+                        keyPending=menuKeyed;
                     }
                     fresh = true;
                 }
             }
         }
+        // Work on the private copy after releasing the shared frame/input mutex.
+        if(keyPending)keyEdgeBlack(menuSourcePixels.data(),width,height);
         if (fresh) labMenuCapture(width, height);
         // The IPC busy for a moment or the pixel sections being replaced (a canvas
         // resize): the last panel image stays up. Leaving the panel out showed a
@@ -3564,7 +3566,9 @@ struct Host {
         if (!fresh) {
             if (!menuSequence || !menuChain.width || !menuChain.height) return;
             width = menuChain.width;
-            height = menuChain.height;
+            if(menuChain.height<=menuStripRows)return;
+            height = menuChain.height-menuStripRows;
+            if(menuSourcePixels.size()!=size_t(width)*height*4)return;
             sequence = menuSequence;
             menuGeneration = shownMenuGeneration;
         }
@@ -3579,7 +3583,7 @@ struct Host {
         const uint32_t imageHeight = height + stripRows;
         if (menuChain.width != width || menuChain.height != imageHeight) {
             const auto &limits = systemProperties.graphicsProperties;
-            if (width > limits.maxSwapchainImageWidth || height > limits.maxSwapchainImageHeight)
+            if (width > limits.maxSwapchainImageWidth || imageHeight > limits.maxSwapchainImageHeight)
                 return;
             // A busy GPU (Windows: each eye uploaded from the CPU) may not drain in
             // time: no menu layer this frame, tried again next frame; never end VR.
@@ -3621,7 +3625,8 @@ struct Host {
         const bool redraw = sequence != menuSequence || stripRows != menuStripRows || (strip && stripButton.hover != menuStripHover);
         const uint8_t *image = menuSourcePixels.data();
         if (redraw && stripRows) {
-            menuComposite.assign(size_t(width) * imageHeight * 4, 0);
+            menuComposite.resize(size_t(width) * imageHeight * 4);
+            std::fill(menuComposite.begin()+size_t(width)*height*4,menuComposite.end(),0);
             std::memcpy(menuComposite.data(), menuSourcePixels.data(), size_t(width) * height * 4);
             if (!menuKeyed && !menuAlpha)
                 for (size_t i = 0; i < size_t(width) * height; ++i) menuComposite[i * 4 + 3] = 255;

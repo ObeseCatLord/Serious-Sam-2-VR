@@ -759,6 +759,10 @@ static void pollSettingsFile() {
     if (!settingsWritten(written) || !CompareFileTime(&written, &settingsSeen)) return;
     settingsSeen = written;
     const VrSettings fresh = loadSettings(settingsFile);
+    settings.fullBody = fresh.fullBody;
+    settings.emptyHands = fresh.emptyHands;
+    settings.vehicleHands = fresh.vehicleHands;
+    settings.fingerTracking = fresh.fingerTracking;
     settings.lasers = fresh.lasers;
     settings.laserDistance = fresh.laserDistance;
     settings.ammoScreens = fresh.ammoScreens;
@@ -8286,6 +8290,13 @@ static bool genericVehicleLaserSource(const Snapshot &s, VehicleLaserSource &out
 }
 static bool auditedVehicleLaserSource(const Snapshot &s, VehicleLaserSource &out);
 static bool attachedVehicleLaserSource(const Snapshot &s, VehicleLaserSource &out, bool turretOnly);
+// Positive identification from the rendered console, since the saucer
+// shares the fighter's hovercraft class. Expire after leaving the ride.
+static std::atomic<uint32_t> hoverConsoleRide{0};
+static std::atomic<uint64_t> hoverConsoleTick{0};
+static bool hoverBeam(uint32_t ride) {
+    return ride && hoverConsoleRide.load()==ride && GetTickCount64()-hoverConsoleTick.load()<500;
+}
 static bool readVehicleLaserSource(const Snapshot &s, VehicleLaserSource &out) {
     if (!s.rider.seated() || !nativeMainThread() || !nativeRiderCurrent(s.player, s.rider))
         return false;
@@ -8293,6 +8304,7 @@ static bool readVehicleLaserSource(const Snapshot &s, VehicleLaserSource &out) {
     // has its firing attachment (the beam then leaves the gun's muzzle, where
     // the old eye-level beam was hidden by the vehicle's own dashboard); else
     // generic.
+    if (hoverBeam(s.rider.ride)) return genericVehicleLaserSource(s,out);
     if (auditedVehicleLaserSource(s, out)) return true;
     VehicleLaserSource attached;
     if (attachedVehicleLaserSource(s, attached, false) && laserModelScratchIdle()) {
@@ -8610,6 +8622,7 @@ static void trackedRayInitBody(uintptr_t caller, bool outermost) {
     { LARGE_INTEGER sectionStart{}; QueryPerformanceCounter(&sectionStart); traceWaterSurroundings(); notePerfSection(4, sectionStart); }
     auto s = copySnapshot();
     const bool aircraftRay = s.rider.seated() && resolve && aimedAircraft(resolve(s.rider.ride));
+    const bool fixedAim=aircraftRay || (s.rider.seated() && hoverBeam(s.rider.ride));
     if ((!settings.lasers && !(aircraftRay && settings.cockpit.crosshair) && !s.zoom[0] && !s.zoom[1]) ||
         !vrSession(s) || !fresh(s.input) || !s.ui.gameplay || !livePlayer(s)) {
         laserTraceValue(LaserTraceStage::Query,"snapshot-rejected",s,2,0,2);return;
@@ -8659,18 +8672,18 @@ static void trackedRayInitBody(uintptr_t caller, bool outermost) {
         const unsigned m = s.rider.handheld() ? mountHand(s, h) : h;
         // The weapon hides when its grip pose is lost; the aim pose can stay valid
         // (last pose, untracked) and drew a stale, skewed beam.
-        if ((!aircraftRay && ((!settings.lasers && !(s.rider.handheld() && s.zoom[h])) || !s.input.handValid[m])) ||
+        if ((!fixedAim && ((!settings.lasers && !(s.rider.handheld() && s.zoom[h])) || !s.input.handValid[m])) ||
             (!s.rider.seated() && !s.input.gripValid[m]))
             { laserTraceValue(LaserTraceStage::Sample,"rejected",s,h,queryRequest.sequence,1);continue; }
-        // A Colt's laser is off while it reloads (the gun spins and opens).
+        // A Colt's laser is off while the cylinder is open.
         if (!s.rider.seated()) {
             void *held = s.handle[h] && resolve ? resolve(s.handle[h]) : nullptr;
             if (held && weapon_reload::reloading(held) && primaryField(held, 0xb4) == 12)
                 { laserTraceValue(LaserTraceStage::Sample,"rejected",s,h,queryRequest.sequence,1);continue; }
         }
-        // Driven vehicles (hoverbike, UFO, cars) show no beam; turrets,
+        // Other driven vehicles (UFO, cars) show no beam; turrets,
         // hand-aimed creatures and aircraft keep theirs.
-        if (s.rider.seated() && drivenVehicle(resolve(s.rider.ride)) && !aimedAircraft(resolve(s.rider.ride))) {
+        if (s.rider.seated() && drivenVehicle(resolve(s.rider.ride)) && !fixedAim) {
             static uintptr_t noted[4]{};
             void *ride = resolve(s.rider.ride);
             const uintptr_t table = ride && readableMemory(ride, 4) ? *static_cast<uintptr_t *>(ride) : 0;
@@ -8771,7 +8784,7 @@ static void trackedRayInitBody(uintptr_t caller, bool outermost) {
                 }
             }
         }
-        if (!laserSampleCurrent(s, queryRequest) || (!aircraftRay && !trackedHandCurrent(s.input, copySnapshot().input, m)))
+        if (!laserSampleCurrent(s, queryRequest) || (!fixedAim && !trackedHandCurrent(s.input, copySnapshot().input, m)))
             { transient[h] = true; laserTraceValue(LaserTraceStage::Sample,"rejected",s,h,queryRequest.sequence,6);continue; }
         const auto &old = existing[h];
         const uint64_t now = GetTickCount64();
@@ -8801,7 +8814,7 @@ static void trackedRayInitBody(uintptr_t caller, bool outermost) {
         const float distance = hit ? hitDistance() : settings.laserDistance;
         originalRayInit(); // Retire the native query on success and every rejection below.
         if (!std::isfinite(distance) || distance < 0 || distance > settings.laserDistance ||
-            !laserSampleCurrent(s, queryRequest) || (!aircraftRay && !trackedHandCurrent(s.input, copySnapshot().input, m)) ||
+            !laserSampleCurrent(s, queryRequest) || (!fixedAim && !trackedHandCurrent(s.input, copySnapshot().input, m)) ||
             (mounted && !vehicleLaserCurrent(s, queryRequest, vehicle)))
             { transient[h] = !mounted; laserTraceValue(LaserTraceStage::Sample,"rejected",s,h,queryRequest.sequence,7);continue; }
         sampled[h] = {muzzle, body, ray.origin + ray.direction * distance, s.playerHandle, sourceHandle,
@@ -8849,7 +8862,7 @@ static void trackedRayInitBody(uintptr_t caller, bool outermost) {
         transient[0] = transient[1] = true;
     }
     for (unsigned h = 0; h != 2; ++h)
-        if (sampled[h].valid && ((!aircraftRay && !trackedHandCurrent(s.input, live.input, s.rider.handheld() ? mountHand(s, h) : h)) ||
+        if (sampled[h].valid && ((!fixedAim && !trackedHandCurrent(s.input, live.input, s.rider.handheld() ? mountHand(s, h) : h)) ||
             (sampled[h].kind == LaserSourceKind::Vehicle &&
              !vehicleLaserCurrent(s, queryRequest, sampled[h].vehicle)))) {
             transient[h] = sampled[h].kind == LaserSourceKind::Handheld;
@@ -8901,7 +8914,7 @@ static void freezeLasers(const Request &request) {
         // Handheld beams are drawn from this request's grip pose, like the weapon
         // model, so only this request's tracking matters (a one-sample flicker of
         // the latest input no longer hides a drawn weapon's beam).
-        frame.handValid[h] = frame.kind == LaserSourceKind::Vehicle ? (aimedAircraft(resolve(eyeSnapshot.rider.ride)) || trackedHandCurrent(request.input, live.input, m))
+        frame.handValid[h] = frame.kind == LaserSourceKind::Vehicle ? (hoverBeam(eyeSnapshot.rider.ride) || aimedAircraft(resolve(eyeSnapshot.rider.ride)) || trackedHandCurrent(request.input, live.input, m))
             : m < 2 && request.input.handValid[m] && finite(request.input.hand[m]) && request.input.gripValid[m];
         frame.wheel[h] = eyeSnapshot.ui.wheel[m].open != 0;
         frame.selecting[h] = eyeSnapshot.selecting[h];
@@ -9338,6 +9351,10 @@ static bool currentWeaponDraw(ScopeDrawBinding &out,int wantedId) {
     out = {instance, eyeRequest.sequence, eyeRequest.input.sequence,
            eyeSnapshot.playerHandle, handle, modelHandle, eyeSnapshot.generation, hand};
     return true;
+}
+bool currentColtReload(ScopeDrawBinding &out) {
+    return physicalWeapon && weapon_reload::reloading(physicalWeapon->weapon) &&
+           currentWeaponDraw(out,12);
 }
 bool currentScopeDraw(ScopeDrawBinding &out) {return currentWeaponDraw(out,13);}
 // Cheap pre-check for the per-draw probe: scope and idle observations need the
@@ -11890,7 +11907,7 @@ struct CockpitRuntime {
     float length=0;
     bool aircraft=false,preview=false,cockpitShown=false,stickShown=false,handsShown=false,lengthKnown=false;
     void *textures[ModTextureCount]{};
-    bool texturesTried=false;
+    bool texturesTried=false, onFootHands=false, bodyShown=false;
     FingerCurl curl[2];
     SeeThroughToggle seeThrough;
     bool seeOn=false;
@@ -11910,16 +11927,34 @@ struct NativeConsole {
     uint64_t sequence=0,session=0;
     RideHandleProfile profile=RideHandleProfile::Unknown;
     Matrix34 model{};
+    Pose grips[2]{};
+    bool gripping=false;
 };
 static thread_local NativeConsole consolePose;
 void recordVehicleConsole(uint32_t ride,RideHandleProfile profile,const Matrix34 &model) noexcept {
     if(eyeIndex<0 || !ride || ride!=eyeSnapshot.rider.ride || !eyeSnapshot.rider.seated())return;
     for(float f:model.m)if(!std::isfinite(f))return;
     consolePose={ride,eyeRequest.sequence,eyeRequest.session,profile,model};
+    if(profile==RideHandleProfile::Fighter) {
+        hoverConsoleTick.store(GetTickCount64());
+        hoverConsoleRide.store(ride);
+    } else hoverConsoleRide.store(0);
 }
 static bool currentConsole() {
     return consolePose.ride && consolePose.ride==eyeSnapshot.rider.ride &&
         consolePose.sequence==eyeRequest.sequence && consolePose.session==eyeRequest.session;
+}
+void recordVehicleGrips(uint32_t ride,const Vec3 *centres,float angle) noexcept {
+    if(!currentConsole() || ride!=consolePose.ride || !matrixPose)return;
+    Pose base{};
+    matrixPose(&base,consolePose.model);
+    if(!finite(base))return;
+    const Vec3 pivot=(centres[0]+centres[1])*.5f;
+    const Quat roll{0,0,-std::sin(angle*.5f),std::cos(angle*.5f)};
+    for(unsigned h=0;h<2;++h)
+        consolePose.grips[h]={normalize(multiply(base.q,roll)),
+            matrixApply(consolePose.model,pivot+rotate(roll,centres[h]-pivot))};
+    consolePose.gripping=true;
 }
 static void drawVehicleHull();
 
@@ -12129,6 +12164,43 @@ static FlightStickSettings stickSettings() {
     f.pivot=f.pivot+settings.cockpit.offset+cockpitState.boardingHead; // Identical rendered and grabbable position.
     return f;
 }
+static bool wheelModelConfigurationReady(void *);
+static bool bodyView(const Snapshot &s) {
+    return s.ui.gameplay && vrSession(s) && livePlayer(s) && local(s.player) && isAlive && isAlive(s.player) &&
+        fresh(s.input) && !recenterHeld(s.input) && !cinematicCameraActive() && (s.rider.handheld() || s.rider.seated());
+}
+static int weaponOnController(const Snapshot &s,unsigned h) {
+    if(s.rider.handheld())for(unsigned n=0;n<2;++n)
+        if(s.handle[n] && mountHand(s,n)==h)return s.ui.currentWeapon[n];
+    return -1;
+}
+static void updateLocalSam(const Snapshot &,uint64_t);
+static void drawLocalSam(unsigned);
+static unsigned handsOnFoot(const Snapshot &s) {
+    if(!s.rider.handheld() || !bodyView(s))return 0;
+    const unsigned wheels = (s.ui.wheel[0].open ? 1u : 0u) | (s.ui.wheel[1].open ? 2u : 0u);
+    if(s.ui.currentWeapon[0]==11 || s.ui.currentWeapon[1]==11)return 0;
+    const int grenade=grenadeShownHand.load(std::memory_order_relaxed);
+    unsigned mask=(settings.emptyHands || settings.fullBody) ?
+        freeControllerMask(s.handle[0]!=0,s.handle[1]!=0,mountHand(s,s.handle[0]?0u:1u),false,wheels,grenade) : 0;
+    for(unsigned n=0;n<2;++n) {
+        const unsigned h=mountHand(s,n);
+        const int id=s.ui.currentWeapon[n];
+        if(!s.handle[n] || (wheels & (1u<<h)) || grenade==int(h) || !needsGripGlove(id,1))continue;
+        int meshes=1;
+        if(!needsGripGlove(id,2) && modelMeshCount) {
+            WeaponAlignmentBinding binding{};
+            void *weapon=resolve(s.handle[n]);
+            if(weapon && captureWeaponModelBinding(s.player,weapon,n,false,binding)) {
+                auto *config=reinterpret_cast<void*>(binding.configuration);
+                if(wheelModelConfigurationReady(config))meshes=modelMeshCount(config);
+            }
+        }
+        if(needsGripGlove(id,meshes))mask|=1u<<h;
+        if(id==3 && meshes>=3)mask&=~(1u<<(1-h)); // Renovation includes a support arm.
+    }
+    return mask;
+}
 static void updateCockpit(const Snapshot &s) {
     auto &c=cockpitState;
     if(!nativeMainThread || !nativeMainThread())return;
@@ -12169,7 +12241,10 @@ static void updateCockpit(const Snapshot &s) {
     c.stickShown=settings.flightStick.enabled && c.aircraft;
     // Empty hands: the mod's rigged gloved hand wearing the game's glove texture (loaded by
     // path); without that texture, the game's own Colt fist.
-    const bool handContext=settings.vehicleHands && ((seated && drivenVehicle(ride)) || c.preview);
+    c.bodyShown=settings.fullBody && !c.preview && bodyView(s);
+    if(c.bodyShown)updateLocalSam(s,now);
+    c.onFootHands=!c.preview && s.rider.handheld() && (c.bodyShown || handsOnFoot(s)!=0);
+    const bool handContext=c.onFootHands || (c.bodyShown && seated) || (settings.vehicleHands && ((seated && drivenVehicle(ride)) || c.preview));
     if(handContext)loadCockpitTextures();
     c.handsShown=handContext && ((riggedHandReady() && labHandsMode()!=1) || loadVehicleHand());
     if(c.cockpitShown || c.stickShown || c.handsShown)loadCockpitTextures();
@@ -12256,11 +12331,32 @@ static void updateCockpit(const Snapshot &s) {
         log("Flight stick tilt=%.3f,%.3f twist=%.3f command strafe=%.2f forward=%.2f turn=%.2f",c.stick.tilt.x,c.stick.tilt.y,
             c.stick.twist,command.x,command.y,c.stick.turnCommand(stickSettings()));
     }
+}
+// Both rendering paths use the very same control transform as the mesh.
+static HandHold controlContact(unsigned h,Pose &contact) {
+    const auto &c=cockpitState;
+    if(c.onFootHands || h>=2)return HandHold::None;
+    if(c.stickShown && c.stick.contactPose(stickSettings(),h,contact))return HandHold::Stick;
+    const auto &w=steeringWheel;
+    if(w.visible && !w.preview && w.ride==c.ride && w.grasp.hands[h].held) {
+        contact=w.grasp.contactPose(settings.steeringWheel,h);
+        return HandHold::Rim;
+    }
+    return HandHold::None;
+}
+static void updateHandCurls(const Snapshot &s,float dt) {
+    auto &c=cockpitState;
     for(unsigned h=0;h!=2;++h) {
-        const HandHold hold=c.stick.hands[h].held ? HandHold::Stick :
-            steeringWheel.grasp.hands[h].held || rideHandles.held.load() ? HandHold::Wheel : HandHold::None;
-        const auto target=vehicleHandTarget(fingerSignals(s.input,h,settings.fingerTracking),hold);
-        c.curl[h]=vehicleHandStep(c.curl[h],target,dt);
+        Pose contact{};
+        auto hold=controlContact(h,contact);
+        if(hold==HandHold::None && !c.onFootHands && !c.stickShown && rideHandles.held.load() &&
+           rideHandles.shownRide.load()==c.ride)hold=HandHold::Wheel;
+        const auto signals=fingerSignals(s.input,h,settings.fingerTracking);
+        auto target=vehicleHandTarget(signals,hold);
+        if(c.onFootHands && weaponOnController(s,h)>=0) {
+            target=weaponGlovePose(weaponOnController(s,h),signals.trigger);
+        }
+        c.curl[h]=(hold!=HandHold::None || weaponOnController(s,h)>=0) ? target : vehicleHandStep(c.curl[h],target,dt);
     }
 }
 // Aircraft with the stick held or springing back: twisting the grip turns the
@@ -12311,6 +12407,7 @@ static void drawModMesh(const ModMesh &mesh,const Pose &pose,const Pose *bones,b
     static std::vector<Vec3> position;
     static std::vector<std::array<float,2>> uv;
     static std::vector<uint32_t> color;
+    const float displayScale=(&mesh==&HandRight) ? weaponModelScale(settings,12) : 1.f;
     const Vec3 light=rotate(eyeAnchor.q,Vec3{.3f,.85f,.45f}*(1/std::sqrt(.3f*.3f+.85f*.85f+.45f*.45f)));
     for(uint32_t part=0;part!=mesh.partCount;++part) {
         const auto &range=mesh.parts[part];
@@ -12324,7 +12421,7 @@ static void drawModMesh(const ModMesh &mesh,const Pose &pose,const Pose *bones,b
                 const auto &v=mesh.vertices[range.first+i+k];
                 Vec3 p{mirror ? -v.x : v.x,v.y,v.z},n{mirror ? -v.nx : v.nx,v.ny,v.nz};
                 modSkinApply(bones,mesh.boneCount,v.bone,mirror,p,n); // Joints reflected across X when mirrored.
-                const Vec3 world=pose.p+rotate(pose.q,p);
+                const Vec3 world=pose.p+rotate(pose.q,p*displayScale);
                 const float lit=dot(rotate(pose.q,n),light);
                 const auto shade=[&](float x) {
                     const float f=std::clamp(x,0.f,1.2f);
@@ -12355,11 +12452,14 @@ static void drawModMesh(const ModMesh &mesh,const Pose &pose,const Pose *bones,b
 }
 static void drawCockpit() {
     auto &c=cockpitState;
-    if((!c.cockpitShown && !c.stickShown && !c.handsShown && !c.hullPanel) || !eyeAnchorReady || !nativeMainThread ||
+    if((!c.cockpitShown && !c.stickShown && !c.handsShown && !c.bodyShown && !c.hullPanel) || !eyeAnchorReady || !nativeMainThread ||
        !nativeMainThread() || !eyeSnapshot.ui.gameplay || !currentCanvas || !*currentCanvas || !unbindVertexBuffers ||
        !*unbindVertexBuffers || !bindVertexArray || !*bindVertexArray || !drawVertices || !*drawVertices ||
        !useSimpleShader || !currentTexture)return;
-    if(c.preview ? !eyeSnapshot.rider.handheld() : (!eyeSnapshot.rider.seated() || eyeSnapshot.rider.ride!=c.ride))return;
+    // Recheck the rendered snapshot after selection or hand transfer.
+    const unsigned hands=c.onFootHands ? handsOnFoot(eyeSnapshot) : 3u;
+    if((!hands && !c.bodyShown) || ((c.preview || c.onFootHands) ? !eyeSnapshot.rider.handheld() :
+        (!eyeSnapshot.rider.seated() || eyeSnapshot.rider.ride!=c.ride)))return;
     ortho();
     activateView(rootView);
     const bool wasDepth=*depthEnabled!=0,wasWrite=*depthWriting!=0;
@@ -12380,15 +12480,20 @@ static void drawCockpit() {
             drawModMesh(heli ? StickMountHeli : StickMountJet,compose(cockpit,Pose{{0,0,0,1},stick.pivot}),nullptr,false);
         drawModMesh(heli ? StickHeli : StickJet,compose(cockpit,flightStickPose(stick,c.stick.tilt,c.stick.twist)),nullptr,false);
     }
+    if(c.bodyShown) {
+        drawLocalSam(c.handsShown?hands:0);
+        (*unbindVertexBuffers)();useSimpleShader(0);ortho();activateView(rootView);
+        (*enableDepth)();(*enableDepthWrite)();(*disableBlend)();(*disableAlpha)();(*setDepthComparison)(42);
+    }
     if(c.handsShown) {
         bool drawn=false;
         const ModMesh *built=labHandsMode()==1 || !riggedHandReady() ? nullptr : &HandRight;
         // The rigged hands first: a native model draw (the fists) leaves its own state behind.
         // Lab compare: the game's fist on the left controller, the rigged hand on the right.
         for(unsigned h=0;h!=2;++h)
-            if(built && !(labHandsMode()==2 && h==0))drawBuiltVehicleHand(*built,h);
+            if((hands & (1u<<h)) && built && !(labHandsMode()==2 && h==0))drawBuiltVehicleHand(*built,h);
         for(unsigned h=0;h!=2;++h)
-            if(!built || (labHandsMode()==2 && h==0))drawn=(loadVehicleHand() && drawVehicleHand(h)) || drawn;
+            if((hands & (1u<<h)) && (!built || (labHandsMode()==2 && h==0)))drawn=(loadVehicleHand() && drawVehicleHand(h)) || drawn;
         if(drawn) {
             (*unbindVertexBuffers)();
             useSimpleShader(0);
@@ -12801,11 +12906,11 @@ static bool loadVehicleHand() {
     log("Vehicle hands %s (mesh=%d colt=%d skeleton=%d)",v.ready ? "loaded" : "unavailable",int(mesh),int(colt),int(skeleton!=nullptr));
     return v.ready;
 }
+static Pose avatarHandPose(unsigned h);
 static bool drawVehicleHand(unsigned h) {
     auto &v=vehicleHand;
     if(!v.ready || h>1 || !eyeRequest.input.handValid[h] || !finite(eyeRequest.input.hand[h]))return false;
-    const Pose held=worldHandTracking(eyeAnchor,eyeSnapshot.origin,eyeSnapshot.turn,eyeRequest.input.head,
-                                      weaponTracking(eyeRequest.input,h));
+    const Pose held=avatarHandPose(h);
     if(!finite(held))return false;
     const Vec3 hole{h ? VehicleHandHole.x : -VehicleHandHole.x,VehicleHandHole.y,VehicleHandHole.z};
     const Pose pose{held.q,held.p-rotate(held.q,hole)+Vec3{0,labHandsRaise(),0}};
@@ -12835,17 +12940,124 @@ static bool riggedHandReady() {
     }
     return ready;
 }
-static void drawBuiltVehicleHand(const ModMesh &mesh,unsigned h) {
-    if(h>1 || !eyeRequest.input.handValid[h] || !finite(eyeRequest.input.hand[h]))return;
+static Pose avatarHandPose(unsigned h) {
+    const int id=weaponOnController(eyeSnapshot,h);
+    if(id>=0) {
+        const auto grip=worldHandTracking(eyeAnchor,eyeSnapshot.origin,eyeSnapshot.turn,eyeRequest.input.head,
+            weaponGrip(eyeRequest.input,h,id));
+        return gloveOnControl(weaponGloveContact(grip,id,weaponModelScale(settings,id)),
+                              HandHold::Stick,h,weaponModelScale(settings,12));
+    }
     Pose held=worldHandTracking(eyeAnchor,eyeSnapshot.origin,eyeSnapshot.turn,eyeRequest.input.head,
                                 weaponTracking(eyeRequest.input,h));
-    float steer=0;bool gripping=false;
-    if(settings.immersiveVehicleGrips && currentConsole() && consolePose.profile==RideHandleProfile::AirFighter &&
-       rideHandlePose(consolePose.ride,steer,gripping) && gripping) {
-        const float angle=steer*.4f;
-        const Vec3 offset=Vec3{std::cos(angle),-std::sin(angle),0}*(h?.19372f:-.19372f);
-        held.p=matrixApply(consolePose.model,Vec3{0,.72998f,-.14865f}+offset);
+    Pose contact{};
+    const auto hold=controlContact(h,contact);
+    if(hold!=HandHold::None)held=compose(eyeAnchor,gloveOnControl(contact,hold,h,weaponModelScale(settings,12)));
+    else if(!cockpitState.onFootHands && currentConsole() && consolePose.gripping)
+        held=gloveOnControl(consolePose.grips[h],HandHold::Wheel,h,weaponModelScale(settings,12));
+    return held;
+}
+static struct {
+    void *configuration=nullptr,*mesh=nullptr,*instance=nullptr;
+    bool tried=false;
+    uint64_t last=0;
+    Vec3 previous{},direction{0,0,-1};
+    float stride=0,gait=0;
+    uint32_t player=0;
+} localSam;
+static void updateLocalSam(const Snapshot &s,uint64_t now) {
+    auto &v=localSam;
+    if(!v.tried && modelDataType && *modelDataType && createModelInstance && configureModelInstance && renderModelInstance &&
+       meshDataType && *meshDataType && createModelConfiguration && configurationSkeleton &&
+       configurationSetSkeleton && configurationAddMesh) {
+        v.tried=true;
+        if(obtainNativeResource(v.configuration,*modelDataType,"Content/SeriousSam2/Models/Player/SeriousSam/SeriousSam.mdl") &&
+           wheelModelConfigurationReady(v.configuration) &&
+           obtainNativeResource(v.mesh,*meshDataType,"Content/SeriousSam2/Models/Player/SeriousSam/Sources/Meshes/SamIngame.bmf") && v.mesh)
+            withNativeFinally([&] {
+                void *skeleton=configurationSkeleton(v.configuration);
+                if(!skeleton)return;
+                void *body=createModelConfiguration();
+                if(!body)return;
+                configurationAddMesh(body,v.mesh);
+                configurationSetSkeleton(body,skeleton);
+                void *instance=createModelInstance();
+                if(instance) { configureModelInstance(instance,body); v.instance=instance; }
+            },[](bool) noexcept {});
+        log("Local VR body: Sam instance %s",v.instance?"ready":"unavailable");
     }
+    Pose anchor;
+    if(!nativeTrackingAnchor(s.player,anchor,&s.rider))return;
+    Vec3 move=anchor.p-v.previous;
+    move.y=0;
+    float distance=std::sqrt(dot(move,move));
+    if(s.rider.seated() || v.player!=s.playerHandle || !v.last || now<v.last || now-v.last>200 ||
+       !std::isfinite(distance) || distance>1.5f)v.gait=0;
+    else if(now>v.last) {
+        const float dt=float(now-v.last)*.001f;
+        v.gait+=std::min(1.f,dt*10.f)*(std::clamp(distance/(dt*3.f),0.f,1.f)-v.gait);
+        if(distance>.001f)v.direction=move*(1.f/distance);
+        v.stride=std::remainder(v.stride+std::min(distance*4.f,dt*16.f),2*Pi);
+    }
+    v.previous=anchor.p;v.last=now;v.player=s.playerHandle;
+}
+static void drawLocalSam(unsigned hands) {
+    auto &v=localSam;
+    const auto &s=eyeSnapshot;
+    const auto &in=eyeRequest.input;
+    if(!v.instance || !settings.fullBody || !bodyView(s) || !eyeAnchorReady ||
+       !nativeRiderCurrent(s.player,s.rider) || !renderModelInstance)return;
+    const Pose head=worldHeadTracking(eyeAnchor,s.origin,s.turn,in.head);
+    LocalAvatar a;
+    const bool seated=s.rider.seated();
+    if(seated) {
+        const auto kind=rideClassRva(resolve(s.rider.ride));
+        const bool bike=currentConsole() ? consolePose.profile==RideHandleProfile::Fighter :
+            (kind==0x2a8558 || kind==0x2b8420);
+        a.seat=(bike || creatureAimRide(s.rider) || kind==0x2b0760 || nativeAirFighter(s.rider.ride)) ?
+            BodySeat::Saddle : BodySeat::Chair;
+    }
+    // Eye height of Sam's stock skeleton. Keep the hips in the seat when
+    // looking around. On foot, follow tracked height and bend the knees.
+    const float scale=.90f;
+    const float facing=yawAngle(eyeAnchor.q)+s.turn;
+    const float neckYaw=std::remainder(yawAngle(head.q)-facing,2*Pi);
+    a.root.q=seated ? eyeAnchor.q : yaw(facing+neckYaw-std::clamp(neckYaw,-.8f,.8f));
+    const Vec3 seat=cockpitState.seatReady ? cockpitState.boardingHead : Vec3{};
+    Vec3 centre=eyeAnchor.p+rotate(eyeAnchor.q,seat);
+    if(!seated) {
+        const Vec3 horizontal{head.p.x-centre.x,0,head.p.z-centre.z};
+        centre=head.p-boundTranslation(horizontal,.16f);
+    }
+    a.lean=rotate(inverse(a.root.q),head.p-centre)*(1.f/scale);
+    a.direction=rotate(inverse(a.root.q),v.direction);
+    a.root.p=centre+
+        rotate(a.root.q,Vec3{0,-1.98f*scale,seated?.065f:.125f});
+    if(!finite(a.root))return;
+    a.crouch=std::clamp((eyeAnchor.p.y-head.p.y)/scale,0.f,.85f);
+    a.stride=v.stride;a.gait=v.gait;
+    for(unsigned h=0;h<2;++h) {
+        a.wrist[h]={h?.34f:-.34f,seated?1.15f:.99f,seated?-.33f:-.08f};
+        if(!controllerTracked(in,h))continue;
+        const auto held=avatarHandPose(h);
+        if(!finite(held))continue;
+        const Vec3 wrist=held.p+rotate(held.q,Vec3{h?.025f:-.025f,0,.085f}*weaponModelScale(settings,12));
+        a.wrist[h]=rotate(inverse(a.root.q),wrist-a.root.p)*(1.f/scale);
+        if((hands & (1u<<h)) || (!seated && (weaponOnController(s,h)>=0 ||
+            s.ui.currentWeapon[0]==11 || s.ui.currentWeapon[1]==11)))a.hideHands|=1u<<h;
+    }
+    remote_render::beginLocalBody(v.instance,a);
+    withNativeFinally([&] {
+        renderModelInstance(v.instance,scaledModel(matrix(a.root),scale),0.f,0);
+    },[&](bool) noexcept {
+        const bool posed=remote_render::endLocalBody();
+        static int last=-1;
+        if(last!=int(posed)){last=int(posed);log("Local VR body: IK palette %s",posed?"applied":"unavailable");}
+    });
+}
+static void drawBuiltVehicleHand(const ModMesh &mesh,unsigned h) {
+    if(h>1 || !controllerTracked(eyeRequest.input,h))return;
+    const Pose held=avatarHandPose(h);
     Pose bones[32];
     if(!finite(held) || mesh.boneCount>32 || !modRigPoses(mesh.bones,mesh.boneCount,cockpitState.curl[h],bones))return;
     drawModMesh(mesh,Pose{held.q,held.p+Vec3{0,labHandsRaise(),0}},bones,h==0);
@@ -14289,9 +14501,15 @@ static void __fastcall soundListener(void *list, void *, float a, float b, const
 // the earlier rule for loops of any other owner or none: no saw in either hand.
 static void *sawGuardPlayer = nullptr;
 static bool sawGuardHeld = false;
-static bool sawLoopStray(void *source) {
+static bool minigunActive=false;
+static bool sawLoopStray(void *source,bool minigun) {
     void *player = sawGuardPlayer;
     if (!player || !resolve) return false;
+    // Never apply the local trigger to another player's sound source.
+    if(minigun) {
+        const bool own=source && primaryField(source,0x48)==uint32_t(reinterpret_cast<uintptr_t>(player));
+        return ss2vr::spatial_audio::staleMinigunLoop(singlePlayer(),own,minigunActive);
+    }
     if (!source || primaryField(source, 0x48) != uint32_t(reinterpret_cast<uintptr_t>(player)))
         return singlePlayer() && !sawGuardHeld;
     for (const int hand : {0, 1}) {
@@ -14310,6 +14528,10 @@ static void maintainSpatialAudio() {
     const auto s = copySnapshot();
     sawGuardPlayer = s.initialized ? livePlayer(s) : nullptr;
     sawGuardHeld = s.ui.currentWeapon[0] == 0 || s.ui.currentWeapon[1] == 0;
+    minigunActive=false;
+    for(unsigned h=0;h<2;++h)if(ss2vr::spatial_audio::minigunRunning(s.handle[h],
+       s.ui.currentWeapon[h],s.ui.currentAmmo[h],s.fire[h],coupledNativeFire.load() && s.fire[1-h]))
+        minigunActive=true;
     spatial_audio::guardSawEngine(sawGuardPlayer && (singlePlayer() || local(sawGuardPlayer)), sawLoopStray);
 }
 // [Render] DrawDistance: the game lowers model detail and culls small objects by
@@ -14902,8 +15124,12 @@ static void __fastcall poll(void *b, void *) {
         for (unsigned h = 0; h < 2; ++h)
             fire[h] = fire[h] && multiplayer::localPrimaryAllowed(s.player, h, s.intentEpoch[h],
                 s.input.primaryInputGeneration[slotController(s, h)], s.input.sequence);
+    const auto previousHandTick=cockpitState.updated;
     updateCockpit(s); // Classify the native handles before deciding whether to add a wheel.
     updateSteeringWheel(s); // Before controlsLock: may load a native texture.
+    if(cockpitState.handsShown && nativeMainThread && nativeMainThread())
+        updateHandCurls(s,previousHandTick && cockpitState.updated>previousHandTick ?
+            float(cockpitState.updated-previousHandTick)/1000.f : 0.f);
     loadWeaponWheelTextures(s);
     if (((settings.nametags && singlePlayer && !singlePlayer()) || wristPanelWanted()) && nativeMainThread &&
         nativeMainThread())

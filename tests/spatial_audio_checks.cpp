@@ -9,6 +9,16 @@ using namespace ss2vr;
 using namespace ss2vr::spatial_audio;
 
 int main() {
+    static_assert(minigunRunning(1,5,10,true,false));
+    static_assert(minigunRunning(1,5,-1,false,true));
+    static_assert(!minigunRunning(1,5,0,true,false));
+    static_assert(!minigunRunning(1,5,1,false,false));
+    static_assert(!minigunRunning(1,8,25,true,false));
+    static_assert(!minigunRunning(0,5,25,true,false));
+    static_assert(staleMinigunLoop(true,false,false));
+    static_assert(staleMinigunLoop(false,true,false));
+    static_assert(!staleMinigunLoop(false,false,false));
+    static_assert(!staleMinigunLoop(false,true,true));
     Tracker t;
     // The listener 10 m along x, turned 90 degrees left (facing -x).
     const float h = std::sqrt(.5f);

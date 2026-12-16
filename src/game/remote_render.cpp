@@ -6,6 +6,7 @@
 #include "common/build_contract.hpp"
 
 #include "common/model_tree.hpp"
+#include "common/reload_pose.hpp"
 #include "common/head_palette.hpp"
 #include "common/arm_ik.hpp"
 #include "common/remote_avatar.hpp"
@@ -843,6 +844,109 @@ static void postPaletteBody(const multiplayer::PresentationReadGuard& presentati
         if (std::memcmp(&palette[i], &changed[i], sizeof(Matrix34)))
             palette[i] = changed[i];
 }
+// The first-person body is a dedicated Sam instance with no attached weapons.
+// Only modify the evaluated draw palette during this instance's render call.
+static thread_local void *localInstance=nullptr;
+static thread_local LocalAvatar localPose;
+static thread_local bool localPosed=false;
+static uint32_t legs[2][3]{}, neckName=0, toes[2]{}, spineNames[5]{};
+static void poseLocalBody() {
+    if(!localInstance || paletteInvalidated || !ownsNativeThread())return;
+    std::span<NativeModelRecord> records;
+    std::span<NativeBone> bones;
+    std::span<PaletteMap> maps;
+    std::span<Matrix34> palette;
+    if(!rendererArray(0x2eac20,MaxModelRecords,records) ||
+       !rendererArray(0x2eac60,128,bones) || bones.empty() ||
+       !rendererArray(0x2eac70,1024,maps) || maps.empty() ||
+       !rendererArray(0x2eac90,1024,palette,true) || palette.size()<maps.size())return;
+    int owner=-1;
+    for(size_t i=0;i<records.size();++i)if(records[i].instance==localInstance)owner=int(i);
+    if(owner<0)return;
+    void *evaluated=nullptr;
+    Matrix34 *canonical=nullptr;
+    int32_t count=0;
+    std::memcpy(&evaluated,reinterpret_cast<void*>(engineBase+0x2eab68),4);
+    if(!readableMemory(evaluated,0x28))return;
+    std::memcpy(&canonical,static_cast<uint8_t*>(evaluated)+0x20,4);
+    std::memcpy(&count,static_cast<uint8_t*>(evaluated)+0x24,4);
+    if(count<int(bones.size()) || count>int(MaxNativeBones) ||
+       !readableMemory(canonical,count*sizeof(Matrix34)) ||
+       !disjointMatrixStorage(uintptr_t(palette.data()),maps.size(),uintptr_t(canonical),size_t(count)))return;
+    uint32_t names[128]{};
+    for(size_t i=0;i<bones.size();++i)if(bones[i].owner==owner && bones[i].definition) {
+        if(!readableMemory(bones[i].definition,0x48+sizeof(Matrix34)))return;
+        std::memcpy(names+i,bones[i].definition,4);
+    }
+    auto joint=[&](uint32_t name,Matrix34 &out) {
+        for(size_t i=0;i<bones.size();++i)if(name && names[i]==name) {
+            Matrix34 inv,bind;
+            std::memcpy(&inv,static_cast<const uint8_t*>(bones[i].definition)+0x48,sizeof(inv));
+            if(!affineInverse(inv,bind))return false;
+            out=affineMultiply(canonical[i],bind);
+            return finiteMatrix(out);
+        }
+        return false;
+    };
+    auto collapse=[](Vec3 p) {
+        Matrix34 m{};
+        m.m[3]=p.x;m.m[7]=p.y;m.m[11]=p.z;
+        return m;
+    };
+    Matrix34 neck;
+    if(!joint(neckName,neck))return;
+    Matrix34 delta[128]{};
+    bool changed[128]{};
+    auto apply=[&](uint32_t name,Matrix34 m) {
+        for(size_t i=0;i<bones.size();++i)if(name && names[i]==name){delta[i]=m;changed[i]=true;}
+    };
+    // Collapse the head into the collar, keeping all eye and hair geometry
+    // outside the near plane. Leave the torso and shoulder weights intact.
+    Matrix34 waist;
+    if(!joint(spineNames[0],waist))return;
+    const auto spine=avatarSpine(localPose,matrixTranslation(waist),matrixTranslation(neck));
+    for(auto name:spineNames)apply(name,spine);
+    const auto collar=collapse(matrixApply(spine,matrixTranslation(neck)+Vec3{0,-.055f,0}));
+    apply(headName,collar);apply(neckName,collar);
+    for(unsigned h=0;h<2;++h)for(bool leg:{false,true}) {
+        auto *labels=leg?legs[h]:armNames[h];
+        ArmPose limb;
+        ArmDeltas motion;
+        if(!joint(labels[0],limb.upper) || !joint(labels[1],limb.lower) || !joint(labels[2],limb.hand))continue;
+        if(!leg) {
+            limb.upper=affineMultiply(spine,limb.upper);
+            limb.lower=affineMultiply(spine,limb.lower);
+            limb.hand=affineMultiply(spine,limb.hand);
+        }
+        if(!avatarLimb(localPose,limb,h,leg,motion))continue;
+        const auto wrist=matrixApply(motion.lower,matrixTranslation(limb.hand));
+        if(!leg) {
+            motion.upper=affineMultiply(motion.upper,spine);
+            motion.lower=affineMultiply(motion.lower,spine);
+            motion.hand=affineMultiply(motion.hand,spine);
+        }
+        apply(labels[0],motion.upper);
+        apply(labels[1],motion.lower);
+        if(!leg && (localPose.hideHands & (1u<<h)))
+            motion.hand=collapse(wrist);
+        apply(labels[2],motion.hand);
+        if(leg)apply(toes[h],motion.hand);
+    }
+    // Validate every result before writing. Never touch the canonical pose.
+    static thread_local Matrix34 staged[1024];
+    for(size_t i=0;i<maps.size();++i) {
+        const auto b=maps[i].bone;
+        if(b<0 || size_t(b)>=bones.size() || !changed[b])continue;
+        staged[i]=affineMultiply(delta[b],palette[i]);
+        if(!finiteMatrix(staged[i]))return;
+    }
+    if(paletteInvalidated)return;
+    for(size_t i=0;i<maps.size();++i) {
+        const auto b=maps[i].bone;
+        if(b>=0 && size_t(b)<bones.size() && changed[b])palette[i]=staged[i];
+    }
+    localPosed=true;
+}
 static void postPalette() {
     // Head writes are restricted to the admitted frozen native render extent.
     // Ordinary desktop draws do not enter binding reads or recapture an anchor.
@@ -1619,6 +1723,71 @@ static void labBoneDump() {
 // freed instance address another model reused must not move that model's arm.
 static struct { uintptr_t instance = 0; Pose left{}; Quat right{0, 0, 0, 1}; bool valid = false; uint64_t tick = 0; } splitModel;
 static uint32_t splitArmName = 0, splitPalmName = 0, splitArmRightName = 0, splitPalmRightName = 0;
+// Only the current VR eye's local first-person model. The native animation
+// still advances normally for sounds, events and every non-VR view.
+static uint32_t coltFrameName=0, cylinderName=0, cylinderChildName=0;
+static void poseColtReload() {
+    ScopeDrawBinding binding;
+    if(paletteInvalidated || !currentColtReload(binding))return;
+    std::span<NativeModelRecord> records;
+    std::span<NativeBone> bones;
+    std::span<PaletteMap> maps;
+    std::span<Matrix34> palette;
+    if(!rendererArray(0x2eac20,MaxModelRecords,records) ||
+       !rendererArray(0x2eac60,128,bones) || bones.empty() ||
+       !rendererArray(0x2eac70,128,maps) || maps.empty() ||
+       !rendererArray(0x2eac90,128,palette,true) || palette.size()<maps.size())return;
+    int owner=-1;
+    for(size_t i=0;i<records.size();++i)if(records[i].instance==binding.modelInstance)owner=int(i);
+    if(owner<0)return;
+    void *evaluated=nullptr;
+    Matrix34 *canonical=nullptr;
+    int32_t count=0;
+    std::memcpy(&evaluated,reinterpret_cast<void*>(engineBase+0x2eab68),4);
+    if(!readableMemory(evaluated,0x28))return;
+    std::memcpy(&canonical,static_cast<uint8_t*>(evaluated)+0x20,4);
+    std::memcpy(&count,static_cast<uint8_t*>(evaluated)+0x24,4);
+    if(count<int(bones.size()) || count>int(MaxNativeBones) ||
+       !readableMemory(canonical,count*sizeof(Matrix34)) ||
+       !disjointMatrixStorage(uintptr_t(palette.data()),maps.size(),uintptr_t(canonical),size_t(count)))return;
+    uint32_t names[128]{};
+    for(size_t i=0;i<bones.size();++i)if(bones[i].owner==owner && bones[i].definition) {
+        if(!readableMemory(bones[i].definition,0x48+sizeof(Matrix34)))return;
+        std::memcpy(names+i,bones[i].definition,4);
+    }
+    int frame=-1,drum=-1;
+    for(size_t i=0;i<bones.size();++i)if(bones[i].owner==owner) {
+        if(names[i]==coltFrameName)frame=int(i);
+        if(names[i]==cylinderName)drum=int(i);
+    }
+    if(frame<0 || drum<0 || frame==drum)return;
+    Matrix34 undo;
+    if(!affineInverse(canonical[frame],undo))return;
+    // Cancel the common swing. The carrier and its contents move as one,
+    // without playing the separate spin track.
+    const Matrix34 motion=affineMultiply(undo,canonical[drum]);
+    const Matrix34 rest=matrix(Pose{});
+    Matrix34 staged[128];
+    bool moving=false,stationary=false;
+    for(size_t i=0;i<maps.size();++i) {
+        const int b=maps[i].bone;
+        if(b<0 || size_t(b)>=bones.size() || bones[b].owner!=owner)continue;
+        const bool cylinder=b==drum || names[b]==cylinderChildName;
+        if(!reloadSkin(palette[i],canonical[b],cylinder?motion:rest,staged[i]))return;
+        moving|=cylinder;
+        stationary|=!cylinder;
+    }
+    if(!moving || !stationary || paletteInvalidated)return;
+    for(size_t i=0;i<maps.size();++i) {
+        const int b=maps[i].bone;
+        if(b>=0 && size_t(b)<bones.size() && bones[b].owner==owner)palette[i]=staged[i];
+    }
+    static unsigned seen=0;
+    if(!(seen&(1u<<binding.hand))) {
+        seen|=1u<<binding.hand;
+        log("VR Colt cylinder-only reload applied hand=%u",binding.hand);
+    }
+}
 static void applySplitModel() {
     if (!splitModel.valid || !splitModel.instance || !splitArmName || !finite(splitModel.left) ||
         GetTickCount64() - splitModel.tick > 250)
@@ -1822,8 +1991,10 @@ static void __cdecl palettePass() {
         if(wasActive && entered)entered->reject();
         withFreshNativePalette(caller == engineBase + 0xe2e06, paletteReentrant, paletteInvalidated,
                                [] { originalPalettePass(); }, [] {
-                                   if (headTrackingEnabled) postPalette();
+                                   if(localInstance)poseLocalBody();
+                                   else if (headTrackingEnabled) postPalette();
                                    labBoneDump();
+                                   poseColtReload();
                                    applySplitModel();
                                    // Independent of remote-player presence and head option.
                                    // Unsupported observations stay native; an aborted extent
@@ -1866,6 +2037,15 @@ static void clearBinding(uint32_t handle) {
 }
 
 } // namespace
+void beginLocalBody(void *instance,const LocalAvatar &pose) noexcept {
+    localInstance=instance;
+    localPose=pose;
+    localPosed=false;
+}
+bool endLocalBody() noexcept {
+    localInstance=nullptr;
+    return localPosed;
+}
 
 void setSplitModel(uintptr_t instance, const Pose &left, Quat right, bool valid) noexcept {
     splitModel.instance = instance;
@@ -1903,7 +2083,16 @@ bool initialize(HMODULE engine, HMODULE core, HMODULE sam, HookInstallerRva inst
         !install(engine, 0xdbc90, reinterpret_cast<void *>(modelPass), reinterpret_cast<void **>(&originalModelPass)) ||
         !originalModelPass)
         return false;
-    if (enableHeadTracking) {
+    {
+        stringId(&neckName,"Neck");
+        static const char *const torso[]{"LowerTorso","MidTorso","Chest","L_Shoulder","R_Shoulder"};
+        for(unsigned i=0;i<5;++i)stringId(&spineNames[i],torso[i]);
+        static const char *const legLabels[2][4]{{"L_UpperLeg","L_LowerLeg","L_Foot","L_Toes"},
+                                                {"R_UpperLeg","R_LowerLeg","R_Foot","R_Toes"}};
+        for(unsigned h=0;h<2;++h) {
+            for(unsigned k=0;k<3;++k)stringId(&legs[h][k],legLabels[h][k]);
+            stringId(&toes[h],legLabels[h][3]);
+        }
         stringId(&headName, "Head");
         if (!invalidId || headName == *invalidId)
             return false;
@@ -1912,6 +2101,9 @@ bool initialize(HMODULE engine, HMODULE core, HMODULE sam, HookInstallerRva inst
             for (unsigned k = 0; k < 3; ++k) stringId(&armNames[side][k], arms[side][k]);
     }
     stringId(&scopeName, "Scope");
+    stringId(&coltFrameName,"Colt");
+    stringId(&cylinderName,"BulletsMain");
+    stringId(&cylinderChildName,"Bullets");
     stringId(&splitArmName, "Arm_Left");
     stringId(&splitPalmName, "Palm_Left");
     stringId(&splitArmRightName, "Arm_Right");

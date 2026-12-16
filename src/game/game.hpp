@@ -39,6 +39,7 @@ void installEyeCanvas() noexcept;
 void installMainMenuLayout() noexcept;
 // engine.cpp: the steering (-1..1, right positive) the hoverbike's/UFO's handles
 // show and whether the rider holds them, for the ride drawn now.
+void recordVehicleGrips(uint32_t ride,const Vec3 *centres,float angle) noexcept;
 void recordVehicleConsole(uint32_t ride, RideHandleProfile profile, const Matrix34 &model) noexcept;
 bool rideHandlePose(uint32_t ride, float &steer, bool &held) noexcept;
 // engine.cpp, main thread: the zoom charge (0..1) of the sniper rifle zoomed in

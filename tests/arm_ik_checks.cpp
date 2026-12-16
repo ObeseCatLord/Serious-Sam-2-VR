@@ -1,3 +1,5 @@
+#include "common/reload_pose.hpp"
+#include "common/local_avatar.hpp"
 #include "common/arm_ik.hpp"
 #include "common/remote_avatar.hpp"
 #include <cassert>
@@ -9,6 +11,54 @@ static bool near(Vec3 a, Vec3 b, float e = 1e-3f) {
 }
 static float len(Vec3 v) { return std::sqrt(dot(v, v)); }
 int main() {
+    // Both hands follow the controller. Only the cylinder keeps the local excursion.
+    for(float side:{-1.f,1.f})for(int step=0;step<=60;++step) {
+        float t=step/60.f;
+        auto controller=matrix(Pose{yaw(.9f+t),{1,t,3}});
+        for(int r=0;r<3;++r)controller.m[4*r]*=side;
+        const auto swing=matrix(Pose{yaw(2*Pi*t),{t,.4f,-.3f}});
+        const auto hand=matrix(Pose{yaw(-t),{.2f,t,.1f}});
+        const auto open=matrix(Pose{{},{-.05f*std::sin(Pi*t),0,0}});
+        const auto drum=affineMultiply(swing,open);
+        Matrix34 inv{},out{};
+        assert(affineInverse(swing,inv));
+        assert(reloadSkin(affineMultiply(controller,hand),hand,matrix(Pose{}),out));
+        for(int i=0;i<12;++i)assert(std::abs(out.m[i]-controller.m[i])<1e-5f);
+        assert(reloadSkin(affineMultiply(controller,drum),drum,affineMultiply(inv,drum),out));
+        auto expected=affineMultiply(controller,open);
+        for(int i=0;i<12;++i)assert(std::abs(out.m[i]-expected.m[i])<1e-5f);
+        assert(!reloadSkin(controller,Matrix34{},open,out));
+    }
+    // Standard mode never adds a second glove to an authored grip.
+    for(int id:{1,4,9,11,12,14,-1})assert(!needsGripGlove(id,1));
+    for(int id:{0,3,5,13})assert(needsGripGlove(id,1) && !needsGripGlove(id,2));
+    for(int id:{2,6,7,8,10,15,16})assert(needsGripGlove(id,1));
+    assert(needsGripGlove(8,2)); // Plasma addon.
+    for(unsigned h=0;h<2;++h) {
+        const float side=h?1.f:-1.f;
+        auto joint=[&](float x,float y,float z){return matrix(Pose{{},{side*x,y,z}});};
+        ArmPose leg{joint(.13f,1.18f,.01f),joint(.19f,.66f,.02f),joint(.24f,.12f,.04f)};
+        ArmPose armRig{joint(.23f,1.76f,.09f),joint(.43f,1.56f,.12f),joint(.66f,1.35f,.13f)};
+        for(auto seat:{BodySeat::Standing,BodySeat::Chair,BodySeat::Saddle}) {
+            LocalAvatar a;
+            a.seat=seat;
+            a.wrist[h]={side*.21f,1.49f,-.33f};
+            ArmDeltas d;
+            assert(avatarLimb(a,armRig,h,false,d));
+            assert(near(matrixApply(d.lower,matrixTranslation(armRig.hand)),a.wrist[h]));
+            assert(avatarLimb(a,leg,h,true,d));
+            auto knee=matrixApply(d.upper,matrixTranslation(leg.lower));
+            auto foot=matrixApply(d.lower,matrixTranslation(leg.hand));
+            assert(near(foot,avatarAnkle(a,h)));
+            if(seat!=BodySeat::Standing)assert(knee.z<-.30f && knee.y>foot.y);
+            a.lean={.15f,0,-.1f};
+            Vec3 waist{0,1.3f,0},neck{0,1.8f,0};
+            auto spine=avatarSpine(a,waist,neck);
+            assert(near(matrixApply(spine,waist),waist));
+            assert(matrixApply(spine,neck).x>.1f && matrixApply(spine,neck).z<-.05f);
+        }
+    }
+
     // A right arm hanging down from a shoulder at (0.2, 1.4, 0): upper arm 0.28 m,
     // forearm 0.26 m, elbow bent slightly backward (+Z).
     const Vec3 s{.2f, 1.4f, 0}, e{.2f, 1.12f, .02f}, w{.2f, .86f, -.02f};

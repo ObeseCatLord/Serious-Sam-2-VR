@@ -9,6 +9,13 @@ Serious Sam 2 VR is an OpenXR mod for the Steam version of Serious Sam 2, for PC
   <img src="docs/media/vr-outdoors.gif" width="360" height="360" alt="VR gameplay outdoors">
 </p>
 
+## Stable release 1.0
+
+Tested in a headset on Windows, Linux and Steam Frame. In **VR options → Movement → Player body**,
+choose **Standard** for tracked hands or **Full body** to see Sam’s arms, torso and legs.
+Full body estimates leg movement from your motion and switches to seated poses in vehicles.
+Use the same release on every co-op client and the server.
+
 ## Features
 
 - OpenXR head and controller tracking with stereo rendering of the original game
@@ -91,6 +98,21 @@ The grip only grabs.
 | Menus: select (A), back (B) | The game's menus, the VR options panel, Netricsa | Right A, right B |
 | Menus: X function, Y function | The menus' X and Y prompts; Y also turns Netricsa's page | Left A, left B |
 
+Choose **VR options → Movement → Player body** to switch views during play.
+
+- **Standard** keeps the original hands on weapons that have them. Sam’s
+  rigged gloves hold the remaining weapons and appear on free controllers.
+- **Full body** adds Sam’s torso, arms and legs in first person. His upper
+  body follows headset movement, his arms reach for the grips and his knees
+  bend when crouching or seated. Foot placement is estimated from movement.
+  Bikes and creature mounts use a wider riding stance.
+
+Both modes use the same OpenXR finger tracking with controller touch, trigger
+and grip fallback. The original weapon hands keep their native animations.
+In Standard, `EmptyHands` and `VehicleHands` under `[Vehicles]` control free
+and vehicle hands separately. The body mode is saved as `[Comfort] FullBody`.
+Other players’ views are unchanged.
+
 The sniper zoom shares a button with other actions by default: a hand holding a
 sniper takes that button's press for zoom, and only then. A translucent amber ring fills clockwise around the scope as the
 shot charges. The lens pulses gently at full charge.
@@ -145,6 +167,12 @@ stick click (Touch: none by default), and the sniper zoom either stick click (To
 the left one only; Vive: the left pad click and the right menu button). The menu prompts show the button
 each menu action is bound to, and the game's "Press ..." prompts name the bound
 button.
+
+## Credits
+
+Developed by ObeseCatLord with assistance from Claude and OpenAI Codex.
+The VR glove mesh was developed with Tripo Studio and Blender. The mod loads
+the original glove texture from your installed copy of Serious Sam 2.
 
 ## License
 

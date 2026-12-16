@@ -132,7 +132,7 @@ def install(game, package, dry):
         # Saved server passwords (the join prompt) carry over too.
         saved = destination(game, 'Bin/SS2VR/SS2VR.passwords.ini')
         if not saved.exists(): saved.write_bytes(passwords)
-    print('Installed SS2VR development build. No game/runtime was launched.')
+    print('Installed SS2VR. No game/runtime was launched.')
 
 def uninstall(game, dry):
     receipt = destination(game, str(RECEIPT))

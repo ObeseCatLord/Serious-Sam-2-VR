@@ -17,20 +17,33 @@ inline void keyEdgeBlack(uint8_t *bgra, uint32_t width, uint32_t height, uint8_t
         const uint8_t *p = bgra + i * 4;
         return p[0] < threshold && p[1] < threshold && p[2] < threshold;
     };
-    std::vector<uint32_t> stack;
-    const auto visit = [&](size_t i) {
-        if (bgra[i * 4 + 3] && dark(i)) { bgra[i * 4 + 3] = 0; stack.push_back(uint32_t(i)); }
+    // Flood contiguous runs once. Large black margins need one entry per
+    // scanline instead of one push, pop and division per transparent pixel.
+    struct Span {uint32_t y,left,right;};
+    thread_local std::vector<Span> stack;
+    stack.clear();
+    auto scan=[&](uint32_t y,uint32_t start,uint32_t end) {
+        const size_t row=size_t(y)*width;
+        auto unseen=[&](uint32_t x){return bgra[4*(row+x)+3] && dark(row+x);};
+        for(uint32_t x=start;x<end;) {
+            if(!unseen(x)){++x;continue;}
+            uint32_t left=x;
+            while(left && unseen(left-1))--left;
+            x=left;
+            do {bgra[4*(row+x)+3]=0;++x;} while(x<width && unseen(x));
+            stack.push_back({y,left,x});
+        }
     };
-    for (uint32_t x = 0; x < width; ++x) { visit(x); visit(size_t(height - 1) * width + x); }
-    for (uint32_t y = 0; y < height; ++y) { visit(size_t(y) * width); visit(size_t(y) * width + width - 1); }
-    while (!stack.empty()) {
-        const size_t i = stack.back();
-        stack.pop_back();
-        const uint32_t x = uint32_t(i % width), y = uint32_t(i / width);
-        if (x) visit(i - 1);
-        if (x + 1 < width) visit(i + 1);
-        if (y) visit(i - width);
-        if (y + 1 < height) visit(i + width);
+    scan(0,0,width);
+    if(height>1)scan(height-1,0,width);
+    for(uint32_t y=1;y+1<height;++y) {
+        scan(y,0,1);
+        scan(y,width-1,width);
+    }
+    while(!stack.empty()){
+        const auto s=stack.back();stack.pop_back();
+        if(s.y)scan(s.y-1,s.left,s.right);
+        if(s.y+1<height)scan(s.y+1,s.left,s.right);
     }
 }
 } // namespace ss2vr

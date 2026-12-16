@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <cmath>
 
-// Empty hands while seated in a vehicle (and the lab cockpit preview): finger
+// Empty hands on foot and in vehicles: finger
 // curl (0 open .. 1 closed; the thumb also -0.3 for a thumbs-up) from the
 // controller. Sources, best first: tracked hand joints (XR_EXT_hand_tracking:
 // Index controllers' finger sensing, optical hand tracking); else the
@@ -12,11 +12,31 @@
 // trigger and the grip button. Holding the flight stick or the steering wheel
 // wraps the hand around it. Poses that result: open, point, thumbs-up, fist.
 namespace ss2vr {
+// Weapon slots can swap controllers when a lone weapon changes hands.
+// Reserve the physical controller even while its weapon is hidden by a wheel.
+constexpr unsigned freeControllerMask(bool leftSlot, bool rightSlot, unsigned loneController,
+                                      bool bomb, unsigned wheels, int grenade) {
+    if (bomb || (leftSlot && rightSlot)) return 0;
+    unsigned mask = 3u & ~wheels;
+    if (leftSlot || rightSlot) mask &= ~(1u << (loneController & 1u));
+    if (grenade == 0 || grenade == 1) mask &= ~(1u << grenade);
+    return mask;
+}
 enum VehicleFinger : unsigned { Thumb, Index, Middle, Ring, Pinky, FingerCount };
 struct FingerCurl {
     float curl[FingerCount]{};
 };
-enum class HandHold : unsigned { None, Stick, Wheel };
+enum class HandHold : unsigned { None, Stick, Wheel, Rim };
+// Centre of the space between the skinned fingers and palm. The stick
+// has a wider, flattened grip than the 16 mm tube of the wheel.
+inline Vec3 gloveContact(HandHold hold,unsigned h) {
+    const float side=h ? 1.f : -1.f;
+    return hold==HandHold::Stick ? Vec3{side*.010f,-.005f,-.015f} : Vec3{side*.012f,-.005f,-.017f};
+}
+inline Pose gloveOnControl(Pose contact,HandHold hold,unsigned h,float scale=1.f) {
+    contact.p=contact.p-rotate(contact.q,gloveContact(hold,h)*scale);
+    return contact;
+}
 constexpr float ThumbUpCurl = -.3f;
 // One hand's finger inputs from Input (finger fields, ABI19).
 struct FingerSignals {
@@ -50,13 +70,30 @@ inline float unitOr(float v, float fallback) {
 // 28 mm grip and the wheel's rim through the hand's grip point.
 inline FingerCurl handHoldPose(HandHold hold, float trigger) {
     FingerCurl t;
-    if (hold == HandHold::Stick) {
-        t.curl[Thumb] = .55f; t.curl[Middle] = .62f; t.curl[Ring] = .66f; t.curl[Pinky] = .72f;
-        t.curl[Index] = .45f + .2f * unitOr(trigger, 0); // On the stick's trigger.
-    } else {
-        t.curl[Thumb] = .6f; t.curl[Index] = .7f; t.curl[Middle] = .72f; t.curl[Ring] = .75f; t.curl[Pinky] = .8f;
-    }
+    // Fold the thumb across the index, leaving the handle inside the fingers.
+    if (hold == HandHold::Rim) t={{.78f,.68f,.63f,.55f,.39f}};
+    else if (hold == HandHold::Wheel) t={{.73f,.62f,.57f,.52f,.36f}};
+    else t={{.70f,.57f+.05f*unitOr(trigger,0),.54f,.46f,.30f}};
     return t;
+}
+// Only the glove follows the rake of the grip. Keep the calibrated model,
+// shot and laser transforms unchanged.
+inline Pose weaponGloveContact(Pose grip,int id,float modelScale) {
+    if(id==8) {
+        // Plasma rifle: the slanted front bar inside the rear loop. The
+        // controller anchor lies above the grip and toward the rear brace.
+        grip.p=grip.p+rotate(grip.q,Vec3{0,-.016f,-.017f}*modelScale);
+        grip.q=normalize(multiply(grip.q,Quat{-.135f,0,0,.9908456f}));
+    }
+    return grip;
+}
+inline FingerCurl weaponGlovePose(int id,float trigger) {
+    const float pull=unitOr(trigger,0);
+    // Wide housings need a more open grasp. The index runs forward inside
+    // the guard even if a tracked controller reports a fully closed fist.
+    if(id==8 || id==15 || id==16)return {{.70f,.26f+.13f*pull,.43f,.35f,.20f}};
+    if(id==0 || id==5 || id==10)return {{.75f,.48f+.10f*pull,.55f,.48f,.31f}};
+    return {{.74f,.31f+.16f*pull,.51f,.44f,.26f}};
 }
 inline FingerCurl vehicleHandTarget(const FingerSignals &s, HandHold hold) {
     if (hold != HandHold::None) return handHoldPose(hold, s.trigger);

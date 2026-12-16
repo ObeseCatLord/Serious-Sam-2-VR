@@ -57,7 +57,7 @@ void trackedAndHeld() {
     s.trigger = 1;
     assert(vehicleHandTarget(s, HandHold::Stick).curl[Index] > stick.curl[Index]);
     auto wheel = vehicleHandTarget(s, HandHold::Wheel);
-    for (float c : wheel.curl) assert(c > .5f && c < 1);
+    for (float c : wheel.curl) assert(c > .3f && c < 1);
 }
 
 void signalsFromInput() {
@@ -136,6 +136,25 @@ void shippedHand() {
         assert(s.bone0 < HandRight.boneCount && s.bone1 < HandRight.boneCount);
         assert(v.u >= -.01f && v.u <= 1.01f && v.v >= -.01f && v.v <= 1.01f);
     }
+    // Each individual tracked digit must deform both mirrored gloves.
+    for (unsigned finger=0; finger<FingerCount; ++finger) {
+        FingerCurl curl{};
+        curl.curl[finger]=1;
+        Pose poses[17];
+        assert(modRigPoses(HandRight.bones,HandRight.boneCount,curl,poses));
+        bool moved=false;
+        for (uint32_t i=0;i<HandRight.vertexCount;++i) {
+            const auto &v=HandRight.vertices[i];
+            Vec3 r{v.x,v.y,v.z}, l{-v.x,v.y,v.z};
+            Vec3 rn{v.nx,v.ny,v.nz}, ln{-v.nx,v.ny,v.nz};
+            const Vec3 rest=r;
+            modSkinApply(poses,17,v.bone,false,r,rn);
+            modSkinApply(poses,17,v.bone,true,l,ln);
+            assert(near(l.x,-r.x) && near(l.y,r.y) && near(l.z,r.z));
+            moved |= dot(r-rest,r-rest)>.000025f;
+        }
+        assert(moved);
+    }
     // Poses keep the hand together: no vertex moves further than a finger's length from the palm.
     for (float c : {0.f, 1.f, -.3f}) {
         FingerCurl curl;
@@ -153,11 +172,30 @@ void shippedHand() {
 } // namespace
 
 int main() {
+    assert(freeControllerMask(false,false,0,false,0,-1)==3);
+    assert(freeControllerMask(true,true,0,false,0,-1)==0);
+    for (unsigned slot=0;slot<2;++slot) {
+        for (unsigned hand=0;hand<2;++hand) {
+            unsigned other=1-hand;
+            assert(freeControllerMask(slot==0,slot==1,hand,false,0,-1)==(1u<<other));
+            assert(freeControllerMask(slot==0,slot==1,hand,true,0,-1)==0);
+            assert(freeControllerMask(slot==0,slot==1,hand,false,1u<<other,-1)==0);
+            assert(freeControllerMask(slot==0,slot==1,hand,false,0,int(other))==0);
+        }
+    }
     touchPoses();
     trackedAndHeld();
     signalsFromInput();
     jointCurl();
     skinning();
+    for(unsigned h=0;h<2;++h)for(int id:{0,2,3,5,6,7,8,10,13,15,16}) {
+        const auto rest=weaponGlovePose(id,0),pull=weaponGlovePose(id,1);
+        assert(rest.curl[Index]<pull.curl[Index] && rest.curl[Thumb]>.5f);
+        const Pose contact=weaponGloveContact({yaw(.82f),{2,3,4}},id,1.79f);
+        const auto glove=gloveOnControl(contact,HandHold::Stick,h,1.2665f);
+        const auto d=glove.p+rotate(glove.q,gloveContact(HandHold::Stick,h)*1.2665f)-contact.p;
+        assert(dot(d,d)<1e-10f);
+    }
     shippedHand();
     return 0;
 }

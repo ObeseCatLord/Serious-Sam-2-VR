@@ -119,6 +119,9 @@ void handTransfer() {
     r.input.grip[0].p = flightStickGrip(settings, r.grasp.tilt);
     r.input.buttons[0] = Wheel;
     assert(r.step() && r.grasp.holder == 0);
+    Pose contact{};
+    assert(!r.grasp.contactPose(settings,1,contact));
+    assert(r.grasp.contactPose(settings,0,contact));
     const float before = r.grasp.tilt.y;
     r.input.buttons[1] = 0;
     assert(r.step() && near(r.grasp.tilt.y, before, 1e-2f));
@@ -260,6 +263,21 @@ void rig() {
 } // namespace
 
 int main() {
+    for(unsigned h=0;h<2;++h) {
+        FlightStickGrasp g;
+        g.holder=int(h);g.hands[h].held=true;g.tilt={.24f,-.3f};g.twist=.49f;
+        Pose contact{};
+        assert(g.contactPose(settings,h,contact));
+        Pose glove=gloveOnControl(contact,HandHold::Stick,h);
+        Pose lever=flightStickPose(settings,g.tilt,g.twist);
+        Vec3 delta=glove.p+rotate(glove.q,gloveContact(HandHold::Stick,h))-
+            (lever.p+rotate(lever.q,Vec3{0,settings.length,0}));
+        assert(dot(delta,delta)<1e-9f);
+        Vec3 facing=rotate(glove.q,{0,0,-1})-rotate(lever.q,{0,0,-1});
+        assert(dot(facing,facing)<1e-9f);
+        g.hands[h].held=false;
+        assert(!g.contactPose(settings,h,contact));
+    }
     assert(!rideImpact({}, {}, .02f));
     assert(!rideImpact({0,0,20}, {0,0,20}, .02f));
     assert(!rideImpact({0,0,20}, {2,0,19.9f}, .02f));

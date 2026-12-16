@@ -28,7 +28,7 @@ struct OptionsRow {
 enum OptionsItem : unsigned {
     // Movement
     OptMoveDirection, OptTurning, OptTurnSpeed, OptSnapAngle, OptSwimming, OptMonke, OptQuickGrenade, OptScopeEye,
-    OptCutscenes,
+    OptCutscenes, OptBodyMode,
     // Graphics
     OptScale, OptFoveation, OptInset, OptPeriphery, OptWaterMirror, OptMirrorScale, OptScopeLive, OptScopeZoom,
     OptDesktopWorld, OptInstancing,
@@ -51,7 +51,7 @@ struct OptionKey { const wchar_t *section, *key; };
 inline constexpr OptionKey OptionKeys[OptCount] = {
     {L"Comfort", L"MoveDirection"}, {L"Comfort", L"SnapTurn"}, {L"Comfort", L"SmoothTurnDegreesPerSecond"},
     {L"Comfort", L"SnapTurnDegrees"}, {L"Swimming", L"Immersive"}, {L"Monke", L"Enabled"},
-    {L"Grenades", L"QuickThrow"}, {L"Scope", L"ZoomByEye"}, {L"Cutscenes", L"StereoCameras"},
+    {L"Grenades", L"QuickThrow"}, {L"Scope", L"ZoomByEye"}, {L"Cutscenes", L"StereoCameras"}, {L"Comfort", L"FullBody"},
     {L"Render", L"Scale"}, {L"Render", L"Foveation"}, {L"Render", L"FoveationInset"}, {L"Render", L"FoveationPeriphery"},
     {L"Render", L"WaterMirror"}, {L"Render", L"WaterMirrorScale"}, {L"Scope", L"AlwaysLive"}, {L"Scope", L"IdleMagnification"},
     {L"Render", L"DesktopWorld"}, {L"Render", L"SinglePassInstancing"},
@@ -110,6 +110,9 @@ inline OptionsRow vrOptionRow(unsigned item, const VrSettings &settings, const V
     case OptScopeEye:
         return {L"Scope by eye", onOff(settings.scopeZoomByEye),
                 L"A sniper rifle zooms (its stronger scoped shot) while your eye is close behind its scope looking down it. Off: the zoom button. The scope's crosshair turns bold and its picture bright while zoomed."};
+    case OptBodyMode:
+        return {L"Player body", settings.fullBody ? L"Full body" : L"Standard",
+                L"Standard shows Sam's gloves and weapons. Full body adds a tracked torso, arms and legs, with seated poses in vehicles."};
     case OptCutscenes:
         return {L"Cutscenes", settings.stereoCameras ? L"3D" : L"Screen",
                 L"3D: a level's scripted camera shots surround you from the camera's place and you can look around (the horizon stays level). Screen: they play on a flat screen in front of you."};
@@ -301,6 +304,7 @@ inline bool changeOption(unsigned item, int direction, VrSettings &settings, con
     case OptFlightStick: toggle(settings.flightStick.enabled); break;
     case OptVehicleHands: toggle(settings.vehicleHands); break;
     case OptEyeAim: toggle(settings.vehicleEyeAim); break;
+    case OptBodyMode: toggle(settings.fullBody); break;
     case OptCutscenes: toggle(settings.stereoCameras); break;
     case OptScale: number(settings.renderScale, .1f, .5f, 2.f); break; // Applies at once: the eye size is republished every loop.
     case OptFoveation: cycle(f.mode, 3); break;

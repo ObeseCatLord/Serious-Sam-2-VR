@@ -33,6 +33,7 @@ struct SteeringWheelGrasp {
     struct Hand {
         InputSampleBoundary blocked;
         uint32_t squeeze = 0, pose = 0;
+        float contact = 0; // Fixed angle in the spinning rim's local frame.
         float phase = 0; // Hand angle around the axis at the last sample.
         bool armed = false, held = false;
     };
@@ -57,6 +58,15 @@ struct SteeringWheelGrasp {
     void reset() {
         for (auto &hand : hands) hand = {};
         paired = false; keyed = false; angle = 0; sequence = 0;
+    }
+    Pose contactPose(const SteeringWheelSettings &s, unsigned h) const {
+        const float a = hands[h].contact;
+        const float radius = SteeringWheelRim * s.scale;
+        // At nine and three both thumbs point up, with palms facing inward.
+        const float roll = a - (h == 0 ? Pi : 0.f);
+        return compose(steeringWheelSpin(s,angle),
+            Pose{{0,0,std::sin(roll*.5f),std::cos(roll*.5f)},
+                 {radius*std::cos(a),radius*std::sin(a),0}});
     }
     bool held() const { return hands[0].held || hands[1].held; }
     // Steering continues while held and while the released rim recentres.
@@ -94,7 +104,7 @@ struct SteeringWheelGrasp {
         }
         const bool fresh = keyed && input.sequence != sequence;
         float turned = 0;
-        unsigned turning = 0;
+        unsigned turning = 0, joined = 0;
         if (keyed)
             for (unsigned h = 0; h < 2; ++h) {
                 auto &hand = hands[h];
@@ -128,6 +138,7 @@ struct SteeringWheelGrasp {
                 } else if (hand.armed && onRim(p)) {
                     // A new grip only sets its own baseline: joining never jumps the rim.
                     hand.armed = false; hand.held = true; hand.phase = phase;
+                    joined |= 1u << h;
                 } else if (hand.armed) {
                     hand.armed = false; // A press away from the rim must be released first.
                 }
@@ -160,6 +171,9 @@ struct SteeringWheelGrasp {
             const float back = 6.f * dt; // Self-centering, about 340 degrees per second.
             angle = std::abs(angle) <= back ? 0.f : angle - std::copysign(back, angle);
         }
+        // Capture after the other hand's motion on this same sample.
+        for (unsigned h=0; h<2; ++h)
+            if (joined & (1u<<h)) hands[h].contact = hands[h].phase - angle;
         if (keyed) sequence = input.sequence;
         return held();
     }

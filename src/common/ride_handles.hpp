@@ -12,6 +12,7 @@ namespace ss2vr {
 // Each handle's turn in mesh space: about `axis` (unit) through `pivot`.
 struct RideHandleRig {
     std::array<Vec3, 2> pivot{}, axis{};
+    std::array<Vec3,2> grip{}; // In physical left/right order, independent of triangle order.
     bool valid = false;
 };
 // The surface's handle triangles: hand 0's 30, then hand 1's.
@@ -76,6 +77,7 @@ inline bool fitRideHandleRig(const RideHandleGeometry &g, RideHandleRig &out) {
         out.pivot[hand] = middle;
         out.axis[hand] = {0, 0, -1};
     }
+    out.grip={centre[across.x>0],centre[across.x<0]};
     out.valid = true;
     return true;
 }

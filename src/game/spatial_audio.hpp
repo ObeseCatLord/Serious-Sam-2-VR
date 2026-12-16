@@ -31,10 +31,10 @@ bool listener(const Pose &native, Pose &out);
 // Each frame: hooks OpenAL once the game loaded it, smooths occlusion and
 // applies the filters.
 void frame();
-// Each frame (main thread): a looping saw engine still playing for a second while
-// stray(source) holds is stopped. source is the CSoundSource that started it (its
+// Each frame (main thread): stop a lingering saw engine or Minigun spin/fire loop if
+// the game confirms it is stale after a grace period. source is the CSoundSource that started it (its
 // owner entity at +0x48), or null for a channel played directly.
-using SawStray = bool (*)(void *source);
+using SawStray = bool (*)(void *source, bool minigun);
 void guardSawEngine(bool active, SawStray stray);
 // Each frame (main thread): while hold is set the level music (SCF_MUSIC channels)
 // fades out and stays silent; it fades back in once hold clears. Either backend.

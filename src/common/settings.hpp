@@ -156,6 +156,8 @@ struct VrSettings {
     FlightStickSettings flightStick;
     // [Vehicles] EyeAim: with eye tracking, vehicles (not turrets) aim where the eyes look.
     bool vehicleEyeAim = true;
+    bool fullBody = false;
+    bool emptyHands = true;
     bool vehicleHands = true;
     bool fingerTracking = true;
     bool roomscale = false; // Development gate until controller/replication completion.
