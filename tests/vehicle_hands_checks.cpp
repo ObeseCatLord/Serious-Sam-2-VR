@@ -2,7 +2,7 @@
 // skinning (common/mod_rig.hpp), and the shipped hand mesh's rig (game/mod_meshes_data.hpp).
 #include "common/mod_rig.hpp"
 #include "common/vehicle_hands.hpp"
-#include "game/mod_meshes_data.hpp"
+#include "game/glove_fit.hpp"
 #include <cassert>
 #include <cmath>
 #ifdef NDEBUG
@@ -191,10 +191,41 @@ int main() {
     for(unsigned h=0;h<2;++h)for(int id:{0,2,3,5,6,7,8,10,13,15,16}) {
         const auto rest=weaponGlovePose(id,0),pull=weaponGlovePose(id,1);
         assert(rest.curl[Index]<pull.curl[Index] && rest.curl[Thumb]>.5f);
-        const Pose contact=weaponGloveContact({yaw(.82f),{2,3,4}},id,1.79f);
+        const Pose contact=weaponGloveContact({yaw(.82f),{2,3,4}},id,1.79f,h);
         const auto glove=gloveOnControl(contact,HandHold::Stick,h,1.2665f);
         const auto d=glove.p+rotate(glove.q,gloveContact(HandHold::Stick,h)*1.2665f)-contact.p;
         assert(dot(d,d)<1e-10f);
+    }
+    for(int id:{0,2,3,5,6,7,8,10,13,15,16}) {
+        const auto r=weaponGloveContact({},id,1.2f,1);
+        const auto l=weaponGloveContact({},id,1.2f,0);
+        assert(near(r.p.x,-l.p.x) && near(r.p.y,l.p.y) && near(r.p.z,l.p.z));
+        assert(near(r.q.x,l.q.x) && near(r.q.y,-l.q.y) && near(r.q.z,-l.q.z) && near(r.q.w,l.q.w));
+        if(gripUsesFittedOrigin(id))assert(dot(r.p,r.p)==0);
+        for(float v:{0.f,.5f,1.f}) {
+            auto pose=weaponGlovePose(id,v);
+            for(auto c:pose.curl)assert(c>=0 && c<=1);
+            for(unsigned f:{Thumb,Middle,Ring,Pinky})
+                assert(pose.curl[f]==weaponGlovePose(id,0).curl[f]);
+        }
+    }
+    for(int id:{1,4,9,11,12}) {
+        assert(!gripUsesFittedOrigin(id));
+        const auto native=weaponGloveContact({},id,1.2f,1);
+        assert(dot(native.p,native.p)==0 && native.q.w==1);
+    }
+    using namespace ss2vr::game;
+    for(int id:{-1,1,4,9,11,12,14})assert(!gripShape(id));
+    for(int id:{0,2,3,5,6,7,8,10,13,15,16})for(float trigger:{0.f,.5f,1.f}) {
+        Pose b[17];
+        assert(modRigPoses(HandRightBones,17,weaponGlovePose(id,trigger),b));
+        wrapFingers(HandRightBones,b,weaponGloveFit(id).joint);
+        for(auto &joint:b)assert(finite(joint));
+        for(unsigned j=0;j<HandRight.vertexCount;++j) {
+            assert(glovePoint[j]<482);
+            auto r=gloveDelta(gripShape(id),j,false),l=gloveDelta(gripShape(id),j,true);
+            assert(dot(r,r)<.03f*.03f && r.x==-l.x && r.y==l.y && r.z==l.z);
+        }
     }
     shippedHand();
     return 0;

@@ -1835,8 +1835,10 @@ static void applySplitModel() {
     const Matrix34 &world = records[owner].world;
     Matrix34 inverseWorld;
     if (!affineInverse(world, inverseWorld)) return;
-    const Vec3 palmModel = matrixTranslation(affineMultiply(canonical[palm], bind));
-    const Vec3 palmWorld = matrixApply(world, palmModel);
+    // Centre the lighter grip on the controller, keeping fingers and
+    // lighter together through the stock animation. Palm_Left is the wrist.
+    const auto palmFrame=affineMultiply(canonical[palm],bind);
+    const Vec3 palmWorld = matrixApply(world, matrixApply(palmFrame,Vec3{-.024f,.024f,-.089f}));
     // World delta: turn about the palm by the controllers' relative rotation,
     // then move the palm to the left controller.
     const Quat turn = normalize(multiply(normalize(splitModel.left.q), inverse(normalize(splitModel.right))));

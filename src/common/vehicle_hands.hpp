@@ -76,24 +76,90 @@ inline FingerCurl handHoldPose(HandHold hold, float trigger) {
     else t={{.70f,.57f+.05f*unitOr(trigger,0),.54f,.46f,.30f}};
     return t;
 }
-// Only the glove follows the rake of the grip. Keep the calibrated model,
-// shot and laser transforms unchanged.
-inline Pose weaponGloveContact(Pose grip,int id,float modelScale) {
-    if(id==8) {
-        // Plasma rifle: the slanted front bar inside the rear loop. The
-        // controller anchor lies above the grip and toward the rear brace.
-        grip.p=grip.p+rotate(grip.q,Vec3{0,-.016f,-.017f}*modelScale);
-        grip.q=normalize(multiply(grip.q,Quat{-.135f,0,0,.9908456f}));
+// Match the broad first-person Colt palm and cuff. Apply the same factor
+// to skin, wrist and contact offsets so changing display scale cannot slide
+// a held hand relative to the control.
+constexpr float gloveDisplayScale(float coltScale) { return 1.08f * coltScale; }
+
+struct WeaponGloveFit {
+    Vec3 offset; // metres in the unscaled first-person model
+    float rake, roll, yaw; // local X, Z, Y rotation in radians
+    FingerCurl rest;
+    float pull;
+    float joint[15]{}; // X and Z at knuckles, then hinge flexion, thumb to little finger
+};
+constexpr WeaponGloveFit weaponGloveFit(int id) {
+    switch(id) {
+    case 0: // Circular saw
+        return {{0.0128f, 0.0086f, 0.0290f}, -1.6085f, 0.0407f, 0.5103f,
+                {{0.7414f, 0.7249f, 0.4061f, 0.2109f, 0.0100f}}, 0.045f,
+                {-0.5295f, -0.2356f, 0.8500f, 0.5883f, 0.8387f, -0.4157f, -0.5527f, -0.1796f, -0.4559f, -0.2553f, 0.2510f, 0.0365f, 0.1400f, 0.2610f, 0.1200f}};
+    case 2: // Auto shotgun
+        return {{0.0109f, -0.0081f, -0.0036f}, 0.2229f, 0.0669f, 0.5187f,
+                {{0.5100f, 0.1103f, 0.3012f, 0.2179f, 0.1046f}}, 0.065f,
+                {-0.3735f, -0.4117f, 0.0736f, 0.2556f, 0.7313f, 0.4894f, -0.5162f, -0.0916f, -0.0828f, 0.0013f, 0.3381f, -0.0361f, 0.3125f, 0.3739f, 0.4219f}};
+    case 3: // Double shotgun
+        return {{0.0480f, -0.0049f, 0.1031f}, -0.2630f, 0.2356f, 0.5013f,
+                {{0.5124f, 0.1256f, 0.2210f, 0.2923f, 0.1665f}}, 0.065f,
+                {-0.0151f, -0.5012f, 0.1687f, 0.1369f, 0.4932f, 0.6897f, -0.6701f, -0.3680f, -0.5139f, -0.6948f, 0.4625f, -0.1290f, 0.3079f, 0.1553f, 0.1233f}};
+    case 5: // Minigun
+        return {{0.0065f, 0.0672f, 0.2177f}, -0.3776f, 1.4329f, 0.5000f,
+                {{0.5109f, 0.2605f, 0.1095f, 0.0273f, 0.0100f}}, 0.045f,
+                {0.0281f, -0.0976f, 0.1646f, 0.3253f, 0.4624f, 0.6360f, -0.2248f, -0.0486f, 0.4261f, 0.8500f, 0.9306f, 0.0123f, 0.1833f, 0.1591f, 0.1200f}};
+    case 6: // Rocket launcher
+        return {{0.0139f, 0.0850f, 0.0843f}, 0.0684f, 0.0626f, 0.4156f,
+                {{0.5130f, 0.1711f, 0.3045f, 0.2299f, 0.1662f}}, 0.045f,
+                {-0.5063f, -0.5017f, -0.1574f, 0.1519f, 0.5628f, 0.5151f, -0.8478f, -0.2616f, -0.1552f, 0.0795f, 0.1918f, 0.5500f, 0.1400f, 0.2792f, 0.5075f}};
+    case 7: // Grenade launcher
+        return {{0.0089f, -0.0466f, -0.0275f}, 0.2510f, 0.1086f, 0.5873f,
+                {{0.6782f, 0.0110f, 0.2880f, 0.2580f, 0.1914f}}, 0.065f,
+                {0.0896f, -0.3053f, -0.2219f, 0.0324f, 0.3262f, 0.2685f, -0.6458f, -0.3742f, -0.1076f, 0.1317f, 0.5087f, -0.0566f, 0.3194f, 0.2601f, 0.3327f}};
+    case 8: // Plasma rifle
+        return {{0.0104f, -0.0302f, -0.0134f}, 0.2986f, -0.0001f, 0.5449f,
+                {{0.5257f, 0.0398f, 0.1747f, 0.1841f, 0.1861f}}, 0.045f,
+                {-0.1000f, -0.3224f, -0.0066f, 0.2106f, 0.7325f, 0.4102f, -0.5597f, -0.2719f, -0.2049f, -0.0565f, 0.2582f, -0.0283f, 0.2228f, 0.2758f, 0.3873f}};
+    case 10: // Cannon
+        return {{-0.0213f, 0.0689f, 0.1736f}, -0.0119f, 0.1751f, -0.8043f,
+                {{0.9869f, 0.4502f, 0.4617f, 0.3471f, 0.1347f}}, 0.045f,
+                {-0.2372f, 0.0445f, 0.5768f, -0.2809f, 0.2058f, 0.4604f, 0.1985f, -0.0223f, -0.0407f, -0.0979f, -0.1044f, 0.1113f, 0.1501f, 0.1819f, 0.1944f}};
+    case 13: // Sniper rifle
+        return {{0.0058f, -0.0078f, -0.0187f}, 0.3357f, 0.1777f, 0.6847f,
+                {{0.5107f, 0.0106f, 0.3076f, 0.2806f, 0.2156f}}, 0.065f,
+                {0.0817f, -0.5142f, 0.0866f, 0.1584f, 0.5876f, 0.6235f, -0.4690f, -0.0108f, -0.0338f, -0.0179f, -0.1384f, -0.2578f, 0.4630f, 0.4169f, 0.4198f}};
+    case 15: // Beam gun
+        return {{0.0537f, -0.2244f, 0.3520f}, 0.0423f, 0.0574f, 0.2698f,
+                {{0.8924f, 0.3624f, 0.2887f, 0.1562f, 0.0821f}}, 0.045f,
+                {-0.1258f, -0.7088f, 0.1931f, 0.0428f, 0.5526f, 0.0794f, -0.6936f, 0.0351f, -0.0578f, 0.4882f, 0.1365f, -0.1864f, 0.2528f, 0.3091f, 0.3739f}};
+    case 16: // Flamer
+        return {{0.0113f, -0.0083f, 0.4149f}, 0.0726f, 0.1234f, 0.3619f,
+                {{0.5432f, 0.2384f, 0.2413f, 0.2114f, 0.1305f}}, 0.045f,
+                {-0.3162f, -0.4373f, 0.0869f, 0.1574f, 0.4932f, 0.4035f, -0.4150f, -0.2259f, -0.2071f, -0.0396f, 0.1589f, 0.2189f, 0.1694f, 0.2385f, 0.3153f}};
+    default: return {{},0,0,0,{{.74f,.31f,.51f,.44f,.26f}},.16f};
     }
+}
+// Only move the origin on bare models with a large offset. Variants with
+// native arms retain their original placement, including Renovation.
+constexpr bool gripUsesFittedOrigin(int id) {
+    return id==6 || id==10 || id==15 || id==16;
+}
+inline Pose weaponGloveContact(Pose grip,int id,float modelScale,unsigned hand) {
+    const auto fit=weaponGloveFit(id);
+    const float side=hand ? 1.f : -1.f;
+    const Vec3 delta=gripUsesFittedOrigin(id) ? Vec3{} :
+        Vec3{side*fit.offset.x,fit.offset.y,fit.offset.z};
+    grip.p=grip.p+rotate(grip.q,delta*modelScale);
+    // Reflect the fitted frame across the model's X plane for the left hand.
+    const float x=fit.rake*.5f,z=side*fit.roll*.5f,y=side*fit.yaw*.5f;
+    const Quat rake{std::sin(x),0,0,std::cos(x)};
+    const Quat roll{0,0,std::sin(z),std::cos(z)};
+    const Quat twist{0,std::sin(y),0,std::cos(y)};
+    grip.q=normalize(multiply(grip.q,multiply(rake,multiply(roll,twist))));
     return grip;
 }
 inline FingerCurl weaponGlovePose(int id,float trigger) {
-    const float pull=unitOr(trigger,0);
-    // Wide housings need a more open grasp. The index runs forward inside
-    // the guard even if a tracked controller reports a fully closed fist.
-    if(id==8 || id==15 || id==16)return {{.70f,.26f+.13f*pull,.43f,.35f,.20f}};
-    if(id==0 || id==5 || id==10)return {{.75f,.48f+.10f*pull,.55f,.48f,.31f}};
-    return {{.74f,.31f+.16f*pull,.51f,.44f,.26f}};
+    auto fit=weaponGloveFit(id);
+    fit.rest.curl[Index]+=fit.pull*unitOr(trigger,0);
+    return fit.rest;
 }
 inline FingerCurl vehicleHandTarget(const FingerSignals &s, HandHold hold) {
     if (hold != HandHold::None) return handHoldPose(hold, s.trigger);

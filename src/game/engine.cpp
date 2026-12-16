@@ -31,6 +31,7 @@
 #include "common/wear_calibration.hpp"
 #include "steering_wheel_mesh.hpp"
 #include "mod_meshes_data.hpp"
+#include "glove_fit.hpp"
 #include "common/gaze.hpp"
 #include "common/flight_stick.hpp"
 #include "common/cockpit.hpp"
@@ -1512,6 +1513,9 @@ static bool alignmentDisplacement(const WeaponAlignmentBinding &binding,Quat rot
     Vec3 stretch,reference;
     if(!weaponModelHandleReference(binding.nativeId,reference) ||
        !id1RenderedStretch(binding.selector,binding.baseStretch,stretch))return false;
+    // Rebase both the rendered model and its calibration on the same point.
+    if(gripUsesFittedOrigin(binding.nativeId))
+        reference=reference+weaponGloveFit(binding.nativeId).offset;
     out=modelAnchorDisplacement(rotation,stretch,reference);
     return std::isfinite(out.x) && std::isfinite(out.y) && std::isfinite(out.z);
 }
@@ -12402,12 +12406,12 @@ static void drawCockpitCrosshair();
 // texture (skipped when it did not load). Bones (finger joints) move vertices
 // in the mesh frame (one bone, or two blended); mirror draws the left hand
 // from the right.
-static void drawModMesh(const ModMesh &mesh,const Pose &pose,const Pose *bones,bool mirror) {
+static void drawModMesh(const ModMesh &mesh,const Pose &pose,const Pose *bones,bool mirror,const GripDelta *shape=nullptr) {
     if(!finite(pose) || !mesh.vertexCount)return;
     static std::vector<Vec3> position;
     static std::vector<std::array<float,2>> uv;
     static std::vector<uint32_t> color;
-    const float displayScale=(&mesh==&HandRight) ? weaponModelScale(settings,12) : 1.f;
+    const float displayScale=(&mesh==&HandRight) ? gloveDisplayScale(weaponModelScale(settings,12)) : 1.f;
     const Vec3 light=rotate(eyeAnchor.q,Vec3{.3f,.85f,.45f}*(1/std::sqrt(.3f*.3f+.85f*.85f+.45f*.45f)));
     for(uint32_t part=0;part!=mesh.partCount;++part) {
         const auto &range=mesh.parts[part];
@@ -12421,6 +12425,7 @@ static void drawModMesh(const ModMesh &mesh,const Pose &pose,const Pose *bones,b
                 const auto &v=mesh.vertices[range.first+i+k];
                 Vec3 p{mirror ? -v.x : v.x,v.y,v.z},n{mirror ? -v.nx : v.nx,v.ny,v.nz};
                 modSkinApply(bones,mesh.boneCount,v.bone,mirror,p,n); // Joints reflected across X when mirrored.
+                if(shape)p=p+gloveDelta(shape,range.first+i+k,mirror);
                 const Vec3 world=pose.p+rotate(pose.q,p*displayScale);
                 const float lit=dot(rotate(pose.q,n),light);
                 const auto shade=[&](float x) {
@@ -12945,16 +12950,16 @@ static Pose avatarHandPose(unsigned h) {
     if(id>=0) {
         const auto grip=worldHandTracking(eyeAnchor,eyeSnapshot.origin,eyeSnapshot.turn,eyeRequest.input.head,
             weaponGrip(eyeRequest.input,h,id));
-        return gloveOnControl(weaponGloveContact(grip,id,weaponModelScale(settings,id)),
-                              HandHold::Stick,h,weaponModelScale(settings,12));
+        return gloveOnControl(weaponGloveContact(grip,id,weaponModelScale(settings,id),h),
+                              HandHold::Stick,h,gloveDisplayScale(weaponModelScale(settings,12)));
     }
     Pose held=worldHandTracking(eyeAnchor,eyeSnapshot.origin,eyeSnapshot.turn,eyeRequest.input.head,
                                 weaponTracking(eyeRequest.input,h));
     Pose contact{};
     const auto hold=controlContact(h,contact);
-    if(hold!=HandHold::None)held=compose(eyeAnchor,gloveOnControl(contact,hold,h,weaponModelScale(settings,12)));
+    if(hold!=HandHold::None)held=compose(eyeAnchor,gloveOnControl(contact,hold,h,gloveDisplayScale(weaponModelScale(settings,12))));
     else if(!cockpitState.onFootHands && currentConsole() && consolePose.gripping)
-        held=gloveOnControl(consolePose.grips[h],HandHold::Wheel,h,weaponModelScale(settings,12));
+        held=gloveOnControl(consolePose.grips[h],HandHold::Wheel,h,gloveDisplayScale(weaponModelScale(settings,12)));
     return held;
 }
 static struct {
@@ -13041,7 +13046,7 @@ static void drawLocalSam(unsigned hands) {
         if(!controllerTracked(in,h))continue;
         const auto held=avatarHandPose(h);
         if(!finite(held))continue;
-        const Vec3 wrist=held.p+rotate(held.q,Vec3{h?.025f:-.025f,0,.085f}*weaponModelScale(settings,12));
+        const Vec3 wrist=held.p+rotate(held.q,Vec3{h?.025f:-.025f,0,.085f}*gloveDisplayScale(weaponModelScale(settings,12)));
         a.wrist[h]=rotate(inverse(a.root.q),wrist-a.root.p)*(1.f/scale);
         if((hands & (1u<<h)) || (!seated && (weaponOnController(s,h)>=0 ||
             s.ui.currentWeapon[0]==11 || s.ui.currentWeapon[1]==11)))a.hideHands|=1u<<h;
@@ -13060,7 +13065,10 @@ static void drawBuiltVehicleHand(const ModMesh &mesh,unsigned h) {
     const Pose held=avatarHandPose(h);
     Pose bones[32];
     if(!finite(held) || mesh.boneCount>32 || !modRigPoses(mesh.bones,mesh.boneCount,cockpitState.curl[h],bones))return;
-    drawModMesh(mesh,Pose{held.q,held.p+Vec3{0,labHandsRaise(),0}},bones,h==0);
+    const int id=weaponOnController(eyeSnapshot,h);
+    const auto *shape=(&mesh==&HandRight) ? gripShape(id) : nullptr;
+    if(shape)wrapFingers(mesh.bones,bones,weaponGloveFit(id).joint);
+    drawModMesh(mesh,Pose{held.q,held.p+Vec3{0,labHandsRaise(),0}},bones,h==0,shape);
 }
 struct WheelBillboard {
     Vec3 centre,right,up;
