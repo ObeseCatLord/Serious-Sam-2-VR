@@ -133,7 +133,7 @@ func reportError(w io.Writer, err error) {
 	fmt.Fprintln(w, "Error:", err)
 	switch {
 	case errors.Is(err, ErrModified):
-		fmt.Fprintln(w, "Some SS2VR files were changed or deleted, so they are left alone. Restore them (for example by reinstalling the same release) or remove the SS2VR files by hand.")
+		fmt.Fprintln(w, "That file is no longer the one SS2VR installed (another mod may have replaced it), so nothing was changed. Move or delete it, then run the installer again.")
 	case errors.Is(err, ErrNetwork):
 		fmt.Fprintln(w, "Check your internet connection, or download SS2VR-<version>.zip yourself and use --package <zip>.")
 	}
@@ -367,8 +367,12 @@ func (a *app) cmdStatus() error {
 	if err == nil {
 		installed = rec.Version
 		state := "all files unmodified"
-		if verr := verifyOwned(game, rec); verr != nil {
+		if edited, missing, verr := ownedChanges(game, rec); verr != nil {
 			state = verr.Error()
+		} else if len(missing) > 0 {
+			state = "missing: " + strings.Join(missing, ", ") + "; use install --force-reinstall"
+		} else if len(edited) > 0 {
+			state = "edited settings: " + strings.Join(edited, ", ")
 		}
 		fmt.Fprintf(a.out, "Installed:   %s (%s)\n", rec.Version, state)
 	} else {

@@ -213,6 +213,12 @@ void cockpitPlacement() {
     SeeThroughToggle off;
     assert(!off.update(false, true, false));    // Default off.
     assert(off.update(true, true, false));
+    // The VR option changed in flight applies at once, and only once.
+    assert(off.update(false, true, false));
+    assert(off.update(false, true, true));
+    assert(!off.update(true, true, true));      // The action still toggles it afterwards.
+    assert(!off.update(false, true, true));
+    assert(!off.update(false, true, false));
 }
 void vehicleHands() {
     // Trigger and grip only (no finger sensing): the poses of the earlier mapping.

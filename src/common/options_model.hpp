@@ -118,8 +118,8 @@ inline OptionsRow vrOptionRow(unsigned item, const VrSettings &settings, const V
                 L"3D: a level's scripted camera shots surround you from the camera's place and you can look around (the horizon stays level). Screen: they play on a flat screen in front of you."};
     case OptGripTurn:
         return {L"Vehicle control turn rate",
-                settings.gripTurnRateDegrees > 0 ? format(L"%.0f°/s", double(settings.gripTurnRateDegrees)) : std::wstring(L"1:1 with hands"),
-                L"Holding a vehicle's own controls turned steers it like a control stick at up to this rate; 1:1 turns it with your hands.",
+                settings.gripTurnRateDegrees > 0 ? format(L"%.0f°/s", double(settings.gripTurnRateDegrees)) : std::wstring(L"Stick rate"),
+                L"Holding a vehicle's own controls turned steers it like a control stick at up to this rate. Stick rate uses the same speed as the turn stick.",
                 L"", fraction(settings.gripTurnRateDegrees, 0, 360)};
     case OptCockpits:
         return {L"Aircraft cockpits", onOff(settings.cockpit.enabled),
@@ -137,7 +137,7 @@ inline OptionsRow vrOptionRow(unsigned item, const VrSettings &settings, const V
     case OptEyeAim:
         return {L"Eye-tracked vehicle aim", onOff(settings.vehicleEyeAim),
                 L"With eye tracking, a vehicle's guns and laser aim where your eyes look instead of where your head points (turrets and Air Fighter pitch still follow your head). Without a usable gaze the head aims.",
-                settings.vehicleEyeAim && !eyeTracking ? L"No eye tracking found: the head aims" : L""};
+                settings.vehicleEyeAim && !eyeTracking ? L"No eye tracking right now: the head aims" : L""};
     case OptScale:
         return {L"Render resolution", format(L"%.0f%%", double(std::lround(settings.renderScale * 100))),
                 L"Each eye's resolution as a share of what the headset recommends. Lower is faster, higher is sharper.", L"",
@@ -145,7 +145,7 @@ inline OptionsRow vrOptionRow(unsigned item, const VrSettings &settings, const V
     case OptFoveation:
         return {L"Foveated rendering", f.mode == 0 ? L"Off" : f.mode == 1 ? L"Eye-tracked" : L"Fixed (centre)",
                 L"Renders the edges of the view at lower resolution: where you look (eye tracking) or at the centre.",
-                f.mode == 1 && !eyeTracking ? L"No eye tracking found: off" : L""};
+                f.mode == 1 && !eyeTracking ? L"No eye tracking right now: full resolution" : L""};
     case OptInset:
         return {L"Sharp region size", percent(f.inset), L"How much of the view stays at full resolution.", L"", fraction(f.inset, .25f, .7f),
                 f.mode == 0};

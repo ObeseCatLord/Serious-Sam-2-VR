@@ -140,6 +140,11 @@ struct OpenVrKeyboard {
         for (int n = 0; n < 64 && slot<bool(__cdecl *)(void *, uint64_t, void *, uint32_t)>(overlay, 48)(overlay, handle, event, 64); ++n) {
             uint32_t type = 0;
             std::memcpy(&type, event, 4);
+            // The previous field's keyboard reports its closing after this one is up:
+            // it named its own field (uUserValue; 0 when a runtime leaves it out).
+            uint64_t field = 0;
+            std::memcpy(&field, event + 24, 8);
+            if ((type == 1200 || type == 1202) && field && field != generation) continue;
             if (type == 1201 && !password) { // KeyboardCharInput
                 te::KeyEvent keys[8];
                 const size_t count = te::keyEvents(reinterpret_cast<const char *>(event + 16), strnlen(reinterpret_cast<const char *>(event + 16), 8), keys, 8);

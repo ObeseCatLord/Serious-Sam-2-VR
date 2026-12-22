@@ -134,17 +134,27 @@ def install(game, package, dry):
         if not saved.exists(): saved.write_bytes(passwords)
     print('Installed SS2VR. No game/runtime was launched.')
 
+EDITABLE = ('Bin/SS2VR/SS2VR.ini', 'Bin/SS2VR/alsoft.ini')
 def uninstall(game, dry):
     receipt = destination(game, str(RECEIPT))
     manifest = json.loads(receipt.read_text())
     entries = paths(manifest)
+    # As the Go installer: a missing file leaves nothing to protect, an edited
+    # settings file is moved aside, any other change is refused.
+    edited = []
     for relative, expected in entries.items():
         target = destination(game, relative)
-        if not target.is_file() or digest(target) != expected:
-            raise ValueError('Modified/missing mod file; refusing removal: ' + relative)
+        if not target.exists() or (target.is_file() and digest(target) == expected): continue
+        if relative not in EDITABLE or not target.is_file():
+            raise ValueError('Modified mod file; refusing removal: ' + relative)
+        edited.append(relative)
     if dry:
         print('Removal preflight passed. No files changed.'); return
-    for relative in entries: destination(game, relative).unlink()
+    for relative in edited:
+        kept = destination(game, 'Bin/' + Path(relative).name + '.previous')
+        destination(game, relative).replace(kept)
+        print('Edited', relative, 'kept as', kept.relative_to(game).as_posix())
+    for relative in entries: destination(game, relative).unlink(missing_ok=True)
     receipt.unlink()
     # Empty mod-owned directories only; runtime logs or other additions are retained.
     folders = sorted({(game/r).parent for r in entries if r.startswith('Bin/SS2VR/')},

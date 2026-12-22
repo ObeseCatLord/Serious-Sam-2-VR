@@ -23,7 +23,22 @@ func mergeLaunchOptions(existing string, arm64 bool) string {
 	case strings.Contains(opts, `WINEDLLOVERRIDES="`):
 		opts = strings.Replace(opts, `WINEDLLOVERRIDES="`, `WINEDLLOVERRIDES="d3d9=n,b;`, 1)
 	case strings.Contains(opts, "WINEDLLOVERRIDES="):
-		opts = strings.Replace(opts, "WINEDLLOVERRIDES=", "WINEDLLOVERRIDES=d3d9=n,b;", 1)
+		// Bare or single-quoted. Steam runs this line in a shell, where a bare ;
+		// would end the assignment there: the merged value has to be quoted.
+		at := strings.Index(opts, "WINEDLLOVERRIDES=") + len("WINEDLLOVERRIDES=")
+		value, rest := opts[at:], ""
+		if strings.HasPrefix(value, "'") {
+			if end := strings.Index(value[1:], "'"); end >= 0 {
+				value, rest = value[1:end+1], value[end+2:]
+			}
+		} else if end := strings.IndexAny(value, " \t"); end >= 0 {
+			value, rest = value[:end], value[end:]
+		}
+		merged := "d3d9=n,b"
+		if value != "" {
+			merged += ";" + value
+		}
+		opts = opts[:at] + `"` + merged + `"` + rest
 	default:
 		add = append(add, dllOverride)
 	}

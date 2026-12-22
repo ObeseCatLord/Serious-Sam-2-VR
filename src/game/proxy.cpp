@@ -510,6 +510,7 @@ static __attribute__((noinline)) HRESULT WINAPI chainPresent(IDirect3DSwapChain9
         if (outer) ss2vr::game::notePresentCall(start, end);
     }, [&](bool) noexcept { --presentationDepth; });
     if (FAILED(hr)) ss2vr::game::nativePresentationFailed(nullptr, chain);
+    else if (outer) ss2vr::game::nativePresentationSucceeded(nullptr, chain);
     // Completion is scalar-only, including failed Present: no COM introspection
     // or retained resource crosses the original callback.
     if (ticket) ss2vr::game::log("Presentation probe ticket=%u completed=1 chain=%p caller=%p hr=%08lx",
@@ -619,6 +620,7 @@ static __attribute__((noinline)) HRESULT WINAPI present(IDirect3DDevice9 *d, con
         if (outer) ss2vr::game::notePresentCall(start, end);
     }, [&](bool) noexcept { --presentationDepth; });
     if (FAILED(hr)) ss2vr::game::nativePresentationFailed(d, nullptr);
+    else if (outer) ss2vr::game::nativePresentationSucceeded(d, nullptr);
     return hr;
 }
 static INIT_ONCE initialize = INIT_ONCE_STATIC_INIT;

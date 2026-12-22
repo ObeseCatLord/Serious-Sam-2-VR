@@ -27,8 +27,8 @@ import (
 // ErrGameMismatch is returned when a game_fingerprints entry differs.
 var ErrGameMismatch = errors.New("the game build doesn't match this mod release")
 
-// ErrModified is returned when an owned file was modified or is missing.
-var ErrModified = errors.New("modified/missing mod file")
+// ErrModified is returned when an owned file (other than a settings file) was modified.
+var ErrModified = errors.New("modified mod file")
 
 // failCopyHook lets tests make the copy phase fail after preflight.
 var failCopyHook func(relative string) error
@@ -300,14 +300,17 @@ func install(out io.Writer, game, pkg string, m *Manifest, dry bool) error {
 		switch name {
 		case "headset-view.ini":
 			if viewCache, err = os.ReadFile(src); err != nil {
+				restoreLeftovers()
 				return err
 			}
 		case "SS2VR.user.ini":
 			if userSettings, err = os.ReadFile(src); err != nil {
+				restoreLeftovers()
 				return err
 			}
 		case "SS2VR.passwords.ini":
 			if passwords, err = os.ReadFile(src); err != nil {
+				restoreLeftovers()
 				return err
 			}
 		}
@@ -456,23 +459,47 @@ func readReceipt(game string) (*Receipt, error) {
 	return &rec, nil
 }
 
-// verifyOwned is the uninstall.py preflight: every owned file is unchanged.
-func verifyOwned(game string, rec *Receipt) error {
+// editableFile: a shipped settings file players may edit. An edited one is
+// moved aside instead of blocking an update or uninstall.
+func editableFile(relative string) bool {
+	return relative == "Bin/SS2VR/SS2VR.ini" || relative == "Bin/SS2VR/alsoft.ini"
+}
+
+// editedCopy is where an edited settings file goes.
+func editedCopy(relative string) string { return "Bin/" + path.Base(relative) + ".previous" }
+
+// ownedChanges is the removal preflight. A missing file (antivirus takes
+// d3d9.dll proxies) leaves nothing to protect, and an edited settings file is
+// kept as a copy; any other change means the file may not be ours any more.
+func ownedChanges(game string, rec *Receipt) (edited, missing []string, err error) {
 	for _, relative := range sortedKeys(rec.Files) {
 		target, err := destination(game, relative)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		info, err := os.Lstat(target)
+		if errors.Is(err, fs.ErrNotExist) {
+			missing = append(missing, relative)
+			continue
+		}
 		var digest string
 		if err == nil && info.Mode().IsRegular() {
 			digest, _ = fileSHA256(target)
 		}
-		if digest != rec.Files[relative] {
-			return fmt.Errorf("%w; refusing removal: %s", ErrModified, relative)
+		if digest == rec.Files[relative] {
+			continue
 		}
+		if digest == "" || !editableFile(relative) {
+			return nil, nil, fmt.Errorf("%w; refusing removal: %s", ErrModified, relative)
+		}
+		edited = append(edited, relative)
 	}
-	return nil
+	return edited, missing, nil
+}
+
+func verifyOwned(game string, rec *Receipt) error {
+	_, _, err := ownedChanges(game, rec)
+	return err
 }
 
 // uninstall is install.py uninstall().
@@ -488,20 +515,39 @@ func uninstall(out io.Writer, game string, dry bool) error {
 		fmt.Fprintln(out, "Removal preflight passed. No files changed.")
 		return nil
 	}
-	if err := removeOwned(game, rec); err != nil {
+	if err := removeOwned(out, game, rec); err != nil {
 		return err
 	}
 	fmt.Fprintln(out, "Removed unchanged SS2VR payload; other files retained.")
 	return nil
 }
 
-func removeOwned(game string, rec *Receipt) error {
+func removeOwned(out io.Writer, game string, rec *Receipt) error {
+	edited, _, err := ownedChanges(game, rec)
+	if err != nil {
+		return err
+	}
+	for _, relative := range edited {
+		target, err := destination(game, relative)
+		if err != nil {
+			return err
+		}
+		kept, err := destination(game, editedCopy(relative))
+		if err != nil {
+			return err
+		}
+		if err := os.Rename(target, kept); err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "You had edited %s: kept as %s. Settings in Bin/SS2VR/SS2VR.user.ini override it and survive updates.\n",
+			relative, editedCopy(relative))
+	}
 	for _, relative := range sortedKeys(rec.Files) {
 		target, err := destination(game, relative)
 		if err != nil {
 			return err
 		}
-		if err := os.Remove(target); err != nil {
+		if err := os.Remove(target); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
 	}
@@ -563,7 +609,7 @@ func installOrUpdate(out io.Writer, game, pkg string, m *Manifest, dry, force bo
 		return 0, fmt.Errorf("could not back up the installed version: %w", err)
 	}
 	defer os.RemoveAll(backup)
-	if err := removeOwned(game, rec); err != nil {
+	if err := removeOwned(out, game, rec); err != nil {
 		restoreOwned(game, rec, backup)
 		return 0, fmt.Errorf("removing the old version failed: %w (previous version restored)", err)
 	}
@@ -587,7 +633,7 @@ func backupOwned(game string, rec *Receipt) (string, error) {
 			os.RemoveAll(dir)
 			return "", err
 		}
-		if err := copyFile(filepath.Join(game, filepath.FromSlash(relative)), dst); err != nil {
+		if err := copyFile(filepath.Join(game, filepath.FromSlash(relative)), dst); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			os.RemoveAll(dir)
 			return "", err
 		}

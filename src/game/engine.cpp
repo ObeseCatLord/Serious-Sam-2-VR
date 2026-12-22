@@ -764,6 +764,9 @@ static void pollSettingsFile() {
     settings.emptyHands = fresh.emptyHands;
     settings.vehicleHands = fresh.vehicleHands;
     settings.fingerTracking = fresh.fingerTracking;
+    settings.cockpit = fresh.cockpit;
+    settings.flightStick = fresh.flightStick;
+    settings.vehicleEyeAim = fresh.vehicleEyeAim;
     settings.lasers = fresh.lasers;
     settings.laserDistance = fresh.laserDistance;
     settings.ammoScreens = fresh.ammoScreens;
@@ -1075,6 +1078,13 @@ static bool viewEligible(void *p) {
     const unsigned allowed = ViewOnlyIneligibility | (settings.stereoCameras ? 1u << 7 : 0u);
     return settings.vrViewOnly && p && !(trackingIneligibility(p) & ~allowed);
 }
+// The world live behind a pause menu or Netricsa: wherever it is live without one.
+// Asking for a player in play there froze the world behind every menu opened while
+// dead (ObeseCatLord's log of 2026-12-15: no pairs until the menu closed).
+static bool menuTrackingEligible(void *p) {
+    constexpr unsigned allowed = ViewOnlyIneligibility | 1u << 5 | 1u << 6 | 1u << 7;
+    return trackingEligible(p, true) || (settings.vrViewOnly && p && !(trackingIneligibility(p) & ~allowed));
+}
 static bool trackingAnchor(void *p, Pose &out) {
     if (!trackingEligible(p))
         return false;
@@ -1385,7 +1395,12 @@ struct Authority {
     uint32_t dualKey = 0;
     unsigned dualTries = 0;
     uint64_t dualToggle = 0;
+    // A pick that replaced the lone weapon from the other hand's wheel, given to
+    // that hand once dual mode is back (PairPick, as for the local player).
+    int pairId = -1, pairHand = -1, pairRestore = -1;
+    uint64_t pairTick = 0;
 };
+static bool pairableWeapon(void *w);
 static bool dualIntent(void *p);
 static bool pairable(void *p);
 static int soloSlot(void *p);
@@ -1606,16 +1621,26 @@ static void authorityStepBody(void *player) {
                 break;
             }
             int requested = value.sample.pose.requestedWeapon[hand];
-            auto weapon = value.hand[hand] ? resolve(value.hand[hand]) : nullptr;
+            // Single mode holds one weapon: the pick replaces it (in the other
+            // slot the game dropped it again), as for the local player. The serious
+            // bomb goes to the right slot from either wheel. Compared with the slot
+            // it goes to: a pick already there was equipped again every tick.
+            const int slot = !dualIntent(player) ? soloSlot(player) : requested == 11 ? 1 : int(hand);
+            const uint32_t held = nativeHandle(player, slot);
+            auto weapon = held ? resolve(held) : nullptr;
             int actual = weapon ? *reinterpret_cast<int *>(static_cast<uint8_t *>(weapon) + 0xb4) : -1;
             if (requested >= 0 && requested != actual &&
                 inInventory(static_cast<uint8_t *>(player) + 0x8f8, requested)) {
                 pending = true;
-                // Single mode holds one weapon: the pick replaces it (in the other
-                // slot the game dropped it again), as for the local player.
-                const int slot = dualIntent(player) ? int(hand) : soloSlot(player);
                 if (canChange(player, slot) && nativeRiderCurrent(player, rider) &&
                     currentWeaponSample(value.sample, multiplayer::authority(player), hand)) {
+                    value.pairId = -1;
+                    if (slot != int(hand) && requested != 11) {
+                        value.pairId = requested;
+                        value.pairHand = int(hand);
+                        value.pairRestore = weapon && pairableWeapon(weapon) ? actual : -1;
+                        value.pairTick = GetTickCount64();
+                    }
                     setWeapon(player, requested, slot, 1);
                     equipped |= uint8_t(1u << hand) | uint8_t(1u << slot);
                 }
@@ -1636,6 +1661,22 @@ static void authorityStepBody(void *player) {
             ++value.dualTries;
             value.dualToggle = tick;
             if (isDual(player)) equipped = 3;
+        }
+        // Paired again after such a pick: the choosing hand gets it, and a later
+        // tick gives the other hand back the weapon the pick replaced.
+        if (value.pairId >= 0 && tick - value.pairTick > 10000) value.pairId = -1;
+        if (value.sample.valid && value.pairId >= 0 && !equipped && !pending && isDual(player) &&
+            !value.sample.pose.physicalDownMask && canChange(player, 0) && canChange(player, 1) &&
+            nativeRiderCurrent(player, rider)) {
+            const int id = value.pairId, hand = value.pairHand;
+            value.pairId = value.pairRestore;
+            value.pairHand = 1 - hand;
+            value.pairRestore = -1;
+            void *w = heldHandle(player, hand) ? resolve(heldHandle(player, hand)) : nullptr;
+            if ((!w || int(primaryField(w, 0xb4)) != id) && inInventory(static_cast<uint8_t *>(player) + 0x8f8, id)) {
+                setWeapon(player, id, hand, 1);
+                equipped = uint8_t(1u << hand);
+            }
         }
         if (nativeRiderCurrent(player, rider)) syncWeaponChoices(player);
         if (equipped) {
@@ -2899,7 +2940,7 @@ static void voiceFrame() {
 static bool menuViewEligible(void *p, const Snapshot &s, const Input &input, const RiderIdentity &rider,
                              bool riderValid) {
     return riderValid && s.initialized && (menus::worldHidden() || netricsaShown() || panelCinematic()) && fresh(input) &&
-           s.interruption.permits(input, GetTickCount64(), s.inputProducer) && trackingEligible(p, true) &&
+           s.interruption.permits(input, GetTickCount64(), s.inputProducer) && menuTrackingEligible(p) &&
            nativeRiderCurrent(p, rider) && validTrackingEpoch(s.generation);
 }
 // The stereo world without controls outside menus (viewEligible): checked like the
@@ -3492,6 +3533,17 @@ static void update(void *p) {
         }
         if (pendingSelection[h] >= 0 && !inInventory(static_cast<uint8_t *>(p) + 0x8f8, pendingSelection[h]))
             pendingSelection[h] = -1;
+        if (pendingSelection[h] >= 0 && multiplayer::remoteClient() && !dualIntent(p) &&
+            (heldHandle(p, 0) != 0) != (heldHandle(p, 1) != 0)) {
+            // Held alone, the server put the pick in its solo slot, whichever hand
+            // chose it: mount it on that hand (the bomb always on the right).
+            void *w = resolve(heldHandle(p, soloSlot(p)));
+            if (w && int(primaryField(w, 0xb4)) == pendingSelection[h]) {
+                soloMountHand = pendingSelection[h] == 11 ? 1u : unsigned(h);
+                lastPickId = pendingSelection[h];
+                pendingSelection[h] = -1;
+            }
+        }
         if (pendingSelection[h] >= 0 && multiplayer::remoteClient() &&
             ((weapon &&
               *reinterpret_cast<int *>(static_cast<uint8_t *>(weapon) + 0xb4) == pendingSelection[h]) ||
@@ -3582,7 +3634,8 @@ static void update(void *p) {
             // lighter in its left (split onto the left controller): held alone it
             // is on the right whichever wheel chose it.
             soloMountHand = pendingSelection[h] == 11 ? 1u : unsigned(h);
-            lastPickId = pendingSelection[h];
+            // Only a pick held alone can sit in the other hand's slot.
+            lastPickId = dualIntent(p) ? -1 : pendingSelection[h];
             static char selectionAction[48];
             std::snprintf(selectionAction, sizeof(selectionAction), "selection id=%d hand=%d slot=%d", pendingSelection[h], int(h), pickSlot);
             lastWeaponSelection = selectionAction;
@@ -3607,6 +3660,9 @@ static void update(void *p) {
         // or load: the other hand's weapon put away) stays on its own hand; the
         // weapon of the latest pick stays on the hand that chose it.
         static uint32_t loneSeen = 0;
+        // Once paired, each weapon is in its own hand's slot: the survivor of two
+        // of the same weapon stays where it was, not on the hand of an old pick.
+        if (isDual(p) && pairPick.id < 0) lastPickId = -1;
         const bool alone = rider.handheld() && !aliased(s) && (s.handle[0] != 0) != (s.handle[1] != 0);
         const unsigned slot = s.handle[0] ? 0u : 1u;
         const uint32_t lone = alone ? s.handle[slot] : 0;
@@ -4168,7 +4224,7 @@ unsigned menuViewMisses() noexcept {
     return unsigned(producer != s.inputProducer) << 1 | unsigned(input.session != s.input.session) << 2 |
            unsigned(input.reference != s.input.reference) << 3 | unsigned(!(rider == s.rider)) << 4 | unsigned(!riderValid) << 5 |
            unsigned(!s.initialized) << 6 | unsigned(!(menus::worldHidden() || netricsaShown())) << 7 | unsigned(!fresh(input)) << 8 |
-           unsigned(!s.interruption.permits(input, GetTickCount64(), s.inputProducer)) << 9 | unsigned(!trackingEligible(p, true)) << 10 |
+           unsigned(!s.interruption.permits(input, GetTickCount64(), s.inputProducer)) << 9 | unsigned(!menuTrackingEligible(p)) << 10 |
            unsigned(!nativeRiderCurrent(p, rider)) << 11 | unsigned(!validTrackingEpoch(s.generation)) << 12;
 }
 bool menuViewFrame() noexcept {
@@ -5634,13 +5690,16 @@ static ZoomIntent zoomIntent(ZoomContext &context,NativeZoomQuery purpose=Native
         }
     }
     const auto snapshot=copySnapshot();
+    // The wheel, pick and tracking are the holding controller's: a lone weapon
+    // can be held by the hand opposite its slot.
+    const unsigned held=snapshot.rider.handheld() ? slotController(snapshot,out.hand) : out.hand;
     out.admitted=out.owner==snapshot.player && out.oh==snapshot.playerHandle && livePlayer(snapshot) &&
         handOf(weapon,snapshot)==int(out.hand) && vrSession(snapshot) && fresh(snapshot.input) &&
-        snapshot.ui.gameplay && !recenterHeld(snapshot.input) && !snapshot.selecting[out.hand] &&
-        !snapshot.ui.wheel[out.hand].open && snapshot.input.handValid[out.hand] && finite(snapshot.input.hand[out.hand]);
+        snapshot.ui.gameplay && !recenterHeld(snapshot.input) && !snapshot.selecting[held] &&
+        !snapshot.ui.wheel[held].open && snapshot.input.handValid[held] && finite(snapshot.input.hand[held]);
     if(out.admitted && multiplayer::remoteClient())
         out.admitted=multiplayer::localZoomAllowed(out.owner,out.hand,snapshot.intentEpoch[out.hand],
-            snapshot.input.zoomInputGeneration[snapshot.rider.handheld() ? slotController(snapshot,out.hand) : out.hand],
+            snapshot.input.zoomInputGeneration[held],
             snapshot.input.sequence);
     out.desired=out.admitted && snapshot.zoom[out.hand];
     return out;
@@ -6192,7 +6251,8 @@ static void monkeServerStep(void *p) {
     const uint64_t now = GetTickCount64();
     const uint64_t age = now >= sample.receivedMs ? now - sample.receivedMs : 0;
     if (!network::monkeInputLive(pose, age)) {
-        r->flingSerial = pose.monkeFlingSerial;
+        // Not applied, so not consumed: the client repeats a fling for
+        // MonkeFlingCarryMs, and the next live sample may still carry it.
         r->lastSim = 0;
         return;
     }
@@ -7089,7 +7149,8 @@ bool commitStereo(void *p,const Request &request,Slot &slot,uint32_t remoteOwner
         const bool eligible=nativeFrameIdentity(request,current.input,current.generation,current.initialized,
             current.ui.gameplay || current.menuView || current.worldView,p==current.player && livePlayer(current)) && vrSession(current) &&
             eyeSnapshot.rigRevision==current.rigRevision && fresh(current.input) &&
-            (current.worldView && !current.ui.gameplay ? viewEligible(p) : trackingEligible(p,current.menuView)) &&
+            (current.worldView && !current.ui.gameplay ? viewEligible(p) :
+                current.menuView ? menuTrackingEligible(p) : trackingEligible(p)) &&
             nativeRiderCurrent(p,current.rider) && !weaponPairFault && headVolumeDrawSafe;
         if(eligible)slot.headClearance=eyeHeadClearance;
         const RideGripRig rig{eyeSnapshot.rider,eyeSnapshot.inputProducer,eyeSnapshot.generation,
@@ -7408,7 +7469,7 @@ static bool labPlacement(void *puppet, Pose &out) {
 static void updateRideFeedback(const Snapshot &s) {
     static uint32_t lastRide = 0;
     static Vec3 lastPosition{}, lastVelocity{};
-    static double lastTime = 0, lastImpact = 0;
+    static double lastTime = 0, lastImpact = -1;
     static bool primed = false;
     void *ride = s.rider.seated() && resolve ? resolve(s.rider.ride) : nullptr;
     if (!ride || !s.ui.gameplay || !drivenVehicle(ride)) {
@@ -7416,7 +7477,14 @@ static void updateRideFeedback(const Snapshot &s) {
         return;
     }
     Pose placement{};
-    const double now = fineSeconds();
+    // The placement advances with the simulation, not the wall clock: steps run in
+    // bursts, and dividing one step's travel by a burst's real time read as a
+    // violent change of speed (a false impact).
+    int64_t sim = 0;
+    if (nativeSimNow) nativeSimNow(&sim);
+    const double now = nativeSimNow ? double(sim) / 4294967296.0 : fineSeconds();
+    if (primed && s.rider.ride == lastRide && now == lastTime) return; // No simulation since.
+    if (now < lastImpact) lastImpact = now - 1; // A load set the simulation clock back.
     if (!labPlacement(ride, placement)) {
         primed = false;
         return;
@@ -8026,9 +8094,12 @@ static Pose *shooting(void *w, Pose *out, PoseGet original, const Snapshot *snap
                        !weaponModelCalibrationMatches(modelEvidence,current,
                            weaponAlignmentSupported(modelEvidence.nativeId)))return;
                     Pose grip = compose(body, context.sample.pose.grip[context.hand]);
-                    Pose target = retargetCalibratedMuzzle(
-                        camera, *out, compose(inverse(camera), modelPose).p, grip,
-                        displacement, alignment);
+                    // As the client's own shot and laser (handAlignedMuzzle): along the
+                    // hand, from the muzzle of the gun at its displayed size.
+                    Pose target = handAlignedMuzzle(
+                        camera, *out, compose(inverse(camera), modelPose),
+                        displacement, alignment, grip,
+                        weaponModelScale(settings, primaryField(w, 0xb4)));
                     // Same measured emitters as the client's own shots and laser.
                     if (const Vec3 *emitter = measuredEmitter(primaryField(w, 0xb4)))
                         target = {normalize(grip.q), grip.p + rotate(normalize(grip.q), *emitter * emitterScale(primaryField(w, 0xb4)))};
@@ -8688,11 +8759,13 @@ static void trackedRayInitBody(uintptr_t caller, bool outermost) {
         // Other driven vehicles (UFO, cars) show no beam; turrets,
         // hand-aimed creatures and aircraft keep theirs.
         if (s.rider.seated() && drivenVehicle(resolve(s.rider.ride)) && !fixedAim) {
-            static uintptr_t noted[4]{};
+            static uintptr_t noted[8]{};
             void *ride = resolve(s.rider.ride);
             const uintptr_t table = ride && readableMemory(ride, 4) ? *static_cast<uintptr_t *>(ride) : 0;
-            if (table && h == 1 && std::find(std::begin(noted), std::end(noted), table) == std::end(noted)) {
-                *std::find(std::begin(noted), std::end(noted), uintptr_t(0)) = table;
+            const auto known = std::find_if(std::begin(noted), std::end(noted),
+                                            [&](uintptr_t seen) { return !seen || seen == table; });
+            if (table && h == 1 && known != std::end(noted) && *known != table) {
+                *known = table;
                 log("Vehicle laser: driven ride class %lx shows no beam", static_cast<unsigned long>(table - controlsGameBase));
             }
             laserTraceValue(LaserTraceStage::Sample,"rejected",s,h,queryRequest.sequence,1);continue;
@@ -8734,7 +8807,7 @@ static void trackedRayInitBody(uintptr_t caller, bool outermost) {
             sourceHandle = s.rider.ride;
             mechanism = resolve(vehicle.mechanism);
         } else {
-            if (!s.rider.handheld() || aliased(s) || s.ui.wheel[m].open || !s.handle[h] || s.selecting[h] ||
+            if (!s.rider.handheld() || aliased(s) || s.ui.wheel[m].open || !s.handle[h] || s.selecting[m] ||
                 grenadeShownHand.load(std::memory_order_relaxed) == int(m) || bombLighterSlot(s, h))
                 { laserTraceValue(LaserTraceStage::Sample,"rejected",s,h,queryRequest.sequence,3);continue; }
             void *w = resolve(s.handle[h]);
@@ -8921,7 +8994,7 @@ static void freezeLasers(const Request &request) {
         frame.handValid[h] = frame.kind == LaserSourceKind::Vehicle ? (hoverBeam(eyeSnapshot.rider.ride) || aimedAircraft(resolve(eyeSnapshot.rider.ride)) || trackedHandCurrent(request.input, live.input, m))
             : m < 2 && request.input.handValid[m] && finite(request.input.hand[m]) && request.input.gripValid[m];
         frame.wheel[h] = eyeSnapshot.ui.wheel[m].open != 0;
-        frame.selecting[h] = eyeSnapshot.selecting[h];
+        frame.selecting[h] = eyeSnapshot.selecting[m];
     }
     AcquireSRWLockShared(&laserLock);
     const LaserAim observed[2]{laserAim[0],laserAim[1]};
@@ -9298,7 +9371,8 @@ static int __fastcall nativeFire(void *w, void *, float amount) {
     if (hand >= 0 && traced.fetch_add(1, std::memory_order_relaxed) < 24)
         log("Input native DoTheFiring hand=%d result=%d", hand, result);
     if (result && hand >= 0 && vrSession(s) && fresh(s.input) && s.ui.gameplay)
-        fireFeedback[hand].fetch_add(1, std::memory_order_relaxed);
+        // Haptics are per controller: a lone weapon's pulse goes to the hand holding it.
+        fireFeedback[s.rider.handheld() ? mountHand(s, unsigned(hand)) : unsigned(hand)].fetch_add(1, std::memory_order_relaxed);
     // A turret's or vehicle's gun (the ride's firing mechanism) fires through the
     // same weapon call: both hands, which hold the ride's handles or controls.
     if (result && hand < 0 && s.rider.seated() && vrSession(s) && fresh(s.input) && s.ui.gameplay && resolve) {
@@ -10820,7 +10894,7 @@ static void __fastcall render(void *p,void *) {
             const auto s = copySnapshot();
             const bool extent = nativeRenderExtentCurrent(), samePlayer = extent && p == s.player;
             const bool view = samePlayer && (cinematicEyes == CinematicEyes::Camera ? s.worldView && viewEligible(p)
-                                                                                     : s.menuView && trackingEligible(p, true));
+                                                                                     : s.menuView && menuTrackingEligible(p));
             if (view && vrSession(s) && fresh(s.input)) {
                 cinematicEyesAttempted = true;
                 stereo(p, presentedRender, nullptr);
@@ -10841,7 +10915,7 @@ static void __fastcall render(void *p,void *) {
         // Play off for a control reason only (a co-op client between VR leases, a
         // ride's mount animation): the stereo world from the head, no controls.
         const bool worldView = samePlayer && !eligible && !menuView && s.worldView && viewEligible(p);
-        const bool view = (menuView && trackingEligible(p, true)) || worldView;
+        const bool view = (menuView && menuTrackingEligible(p)) || worldView;
         const bool session = (eligible || view) && vrSession(s), currentInput = session && fresh(s.input);
         static unsigned renderDiagnostics = 0;
         if (s.ui.gameplay && renderDiagnostics < 4) {
@@ -11948,6 +12022,11 @@ static bool currentConsole() {
     return consolePose.ride && consolePose.ride==eyeSnapshot.rider.ride &&
         consolePose.sequence==eyeRequest.sequence && consolePose.session==eyeRequest.session;
 }
+// This ride's console was identified at least once. It is not drawn while the
+// pilot looks away from it, which says nothing about what the ride is.
+static bool knownConsole() {
+    return consolePose.ride && consolePose.ride==eyeSnapshot.rider.ride && consolePose.session==eyeRequest.session;
+}
 void recordVehicleGrips(uint32_t ride,const Vec3 *centres,float angle) noexcept {
     if(!currentConsole() || ride!=consolePose.ride || !matrixPose)return;
     Pose base{};
@@ -12219,7 +12298,7 @@ static void updateCockpit(const Snapshot &s) {
         c.length=rideModelLength(ride);
         c.lengthKnown=std::isfinite(c.length) && c.length>0;
         c.style=cockpitStyleForLength(c.length,settings.cockpit.helicopterLength);
-        log("Cockpit for ride class=%x length=%.1f: %s",rideClassRva(ride),c.length,
+        if(c.lengthKnown)log("Cockpit for ride class=%x length=%.1f: %s",rideClassRva(ride),c.length,
             airFighterSize(c.length) ? "Air Fighter (native handles)" :
             c.style==CockpitStyle::Helicopter ? "helicopter" : "jet");
     }
@@ -13017,7 +13096,7 @@ static void drawLocalSam(unsigned hands) {
     const bool seated=s.rider.seated();
     if(seated) {
         const auto kind=rideClassRva(resolve(s.rider.ride));
-        const bool bike=currentConsole() ? consolePose.profile==RideHandleProfile::Fighter :
+        const bool bike=knownConsole() ? consolePose.profile==RideHandleProfile::Fighter :
             (kind==0x2a8558 || kind==0x2b8420);
         a.seat=(bike || creatureAimRide(s.rider) || kind==0x2b0760 || nativeAirFighter(s.rider.ride)) ?
             BodySeat::Saddle : BodySeat::Chair;
@@ -13430,6 +13509,9 @@ static void drawCockpitCrosshair() {
 static void drawVehicleHull() {
     const auto &v=cockpitState.instruments;
     if(!wheelFont.ready || v.health<0 || v.health>1000000 || !constantColor)return;
+    // The gauge belongs on that console: with it out of view there is nothing to
+    // draw on, and the generic place below made the gauge jump there and back.
+    if(knownConsole() && !currentConsole())return;
     WheelBillboard b{};
     float half=.143f;
     if(currentConsole()) {
@@ -13666,6 +13748,7 @@ static void drawWeaponWheel(unsigned hand,const Pose &head) {
     constexpr uint32_t gold=0xffc23affu;
     const uint32_t handColour=hand ? 0x40dfffffu : 0x60ff40ffu; // Laser colours.
     constexpr uint32_t bubbleFill[WheelBubbleCount]{0x1d7891d8u,0x6a44a8d8u,0x2f8a46d8u,0xb37a1cd8u,0x4a5566d8u,0x8a3a3ad8u};
+    const int inHand=weaponOnController(eyeSnapshot,hand); // Not the slot: a lone weapon can be in the other hand.
     const auto drawItem=[&](uint32_t i) {
         const auto &slot=ring.slot[i];
         const bool hovered=int(i)==view.hoverSlot;
@@ -13692,7 +13775,7 @@ static void drawWeaponWheel(unsigned hand,const Pose &head) {
         if(slot.index>=0 && uint32_t(slot.index)<ui.count && uint32_t(slot.index)<WeaponCount &&
            ui.weapon[slot.index]==slot.weapon)
             rounds=ui.ammo[slot.index];
-        const bool held=eyeSnapshot.ui.currentWeapon[hand]==slot.weapon;
+        const bool held=inHand==slot.weapon;
         // A weapon that cannot fire is greyed out: a dim disc and its grey icon, no mesh.
         const bool mesh=usable && wheelModelReady(slot.weapon); // Drawn after this pass.
         wheelBatch.ring(!usable ? (hovered ? 0x2a2026c8u : 0x1a1c20a8u)
@@ -13748,7 +13831,7 @@ static void drawWeaponWheel(unsigned hand,const Pose &head) {
     int32_t weapon=-1,rounds=-1;
     for(uint32_t i=0;i!=ui.count && i!=WeaponCount;++i) {
         const bool hovered=view.hoverSlot>=0 && uint32_t(view.hoverSlot)<ring.weapons && ring.slot[view.hoverSlot].index==int32_t(i);
-        if(hovered || (view.hoverSlot<0 && ui.weapon[i]==eyeSnapshot.ui.currentWeapon[hand])) {
+        if(hovered || (view.hoverSlot<0 && ui.weapon[i]==inHand)) {
             weapon=ui.weapon[i];rounds=ui.ammo[i];
             if(hovered)break;
         }

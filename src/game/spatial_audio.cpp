@@ -130,6 +130,37 @@ DWORD WINAPI probeDevice(void *) {
     probeResult = device ? 1 : -1;
     return 0;
 }
+// The output device went away (a headset's audio endpoint when it sleeps or is
+// switched off): OpenAL Soft stops for good, where DirectSound would have moved
+// on. Reopened on the default device, off the game's thread, until one opens.
+void *(__cdecl *alcGetContextsDevice)(void *) = nullptr;
+void(__cdecl *alcGetIntegerv)(void *, int, int, int *) = nullptr;
+char(__cdecl *alcReopenDevice)(void *, const char *, const int *) = nullptr;
+constexpr int AlcConnected = 0x313;
+std::atomic<bool> reopening{false};
+DWORD WINAPI reopenDevice(void *device) {
+    static std::atomic<unsigned> failures{0};
+    if (alcReopenDevice(device, nullptr, nullptr)) {
+        log("Spatial audio: output device lost; sound continues on the default device");
+        failures = 0;
+    } else if (failures++ == 0)
+        log("Spatial audio: output device lost and no other opens; trying again every 2 s");
+    reopening = false;
+    return 0;
+}
+void keepDeviceOpen(uint64_t now) {
+    static uint64_t checked = 0;
+    if (!alcReopenDevice || now - checked < 2000 || reopening.load()) return;
+    checked = now;
+    void *device = alcGetContextsDevice(alcGetCurrentContext());
+    if (!device) return;
+    int connected = 1;
+    alcGetIntegerv(device, AlcConnected, 1, &connected);
+    if (connected) return;
+    reopening = true;
+    if (const HANDLE thread = CreateThread(nullptr, 0, reopenDevice, device, 0, nullptr)) CloseHandle(thread);
+    else reopening = false;
+}
 std::wstring binDirectory() {
     wchar_t path[MAX_PATH]{};
     const DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH);
@@ -620,6 +651,11 @@ bool prepare() {
         log("Spatial audio: OpenAL32.dll did not load (%lu)", GetLastError());
         return false;
     }
+    void *(__cdecl *extension)(void *, const char *) = nullptr;
+    if (resolve(extension, "alcGetProcAddress") && resolve(alcGetContextsDevice, "alcGetContextsDevice") &&
+        resolve(alcGetIntegerv, "alcGetIntegerv"))
+        alcReopenDevice = reinterpret_cast<decltype(alcReopenDevice)>(extension(nullptr, "alcReopenDeviceSOFT"));
+    if (!alcReopenDevice) log("Spatial audio: no device reopening; a lost output device stays silent");
     // The game has no fallback once it picks OpenAL: open the device first, on
     // its own thread with a time limit (an audio service that does not answer
     // must not hang the game's start; lab V628 stalled here once).
@@ -693,6 +729,7 @@ void frame() {
             stream_recovery::restarted.exchange(0), stream_recovery::held.exchange(0));
     }
     if (!preparedOk || !hooked || !alcGetCurrentContext || !alcGetCurrentContext()) return;
+    keepDeviceOpen(now);
     static const bool trace = [] { wchar_t v[2]{}; return GetEnvironmentVariableW(L"SS2VR_LAB_AUDIO_TRACE", v, 2) == 1 && v[0] == L'1'; }();
     static uint64_t traced = 0;
     if (trace && now - traced >= 5000) { traced = now; traceSources(); }

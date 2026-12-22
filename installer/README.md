@@ -43,12 +43,15 @@ to leave Steam alone.
 - It never overwrites a file it didn't install (for example another mod's
   `d3d9.dll`), and it records what it installed in
   `Bin/SS2VR/install-receipt.json`.
-- **Update** removes the old version (only if its files are unchanged) and
-  installs the new one. Your VR settings (`SS2VR.user.ini`) and the cached
+- **Update** removes the old version and installs the new one. Your VR settings (`SS2VR.user.ini`) and the cached
   headset view size are kept. If the new install fails, the old version is put
   back.
-- **Uninstall** removes only the files it installed, and refuses if you
-  edited or deleted any of them. Your settings and logs stay in `Bin/SS2VR/`.
+- **Uninstall** removes only the files it installed.
+- If you edited `SS2VR.ini`, your copy is kept as `Bin/SS2VR.ini.previous`. If
+  another program replaced one of the mod's other files, it stops and changes
+  nothing. Files that went missing (antivirus software sometimes removes
+  `d3d9.dll`) are restored by `install --force-reinstall`.
+- Your settings and logs stay in `Bin/SS2VR/`.
 
 ## Command line
 

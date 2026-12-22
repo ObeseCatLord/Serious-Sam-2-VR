@@ -337,10 +337,10 @@ func TestUninstallRefusesModifiedFiles(t *testing.T) {
 	if code, out := runCLI(t, "", "install", "--yes", "--game", game, "--package", pkg); code != 0 {
 		t.Fatalf("install: %d\n%s", code, out)
 	}
-	writeFile(t, filepath.Join(game, "Bin/SS2VR/SS2VR.ini"), "edited by the player")
+	writeFile(t, filepath.Join(game, "Bin/d3d9.dll"), "another mod's proxy")
 	before := snapshot(t, game)
 	code, out := runCLI(t, "", "uninstall", "--yes", "--game", game)
-	if code == 0 || !strings.Contains(out, "modified/missing mod file; refusing removal: Bin/SS2VR/SS2VR.ini") {
+	if code == 0 || !strings.Contains(out, "modified mod file; refusing removal: Bin/d3d9.dll") {
 		t.Fatalf("exit %d\n%s", code, out)
 	}
 	assertSnapshot(t, before, snapshot(t, game))
@@ -350,10 +350,67 @@ func TestUninstallRefusesModifiedFiles(t *testing.T) {
 		t.Fatalf("update exit %d\n%s", code, out)
 	}
 	assertSnapshot(t, before, snapshot(t, game))
-	// A missing file is refused as well.
-	os.Remove(filepath.Join(game, "Bin/SS2VR/SS2VR.ini"))
-	if code, _ := runCLI(t, "", "uninstall", "--yes", "--game", game); code == 0 {
-		t.Fatal("uninstall with a missing file succeeded")
+}
+
+// The README points players at the ini files: editing one must not end updates.
+func TestEditedSettingsAreKeptAside(t *testing.T) {
+	game := fakeGame(t)
+	ini := filepath.Join(game, "Bin/SS2VR/SS2VR.ini")
+	kept := filepath.Join(game, "Bin/SS2VR.ini.previous")
+	if code, out := runCLI(t, "", "install", "--yes", "--game", game, "--package", fakePackage(t, "1.0.0", payload("1.0.0"), "")); code != 0 {
+		t.Fatalf("install: %d\n%s", code, out)
+	}
+	writeFile(t, ini, "edited by the player")
+	if _, out := runCLI(t, "", "status", "--offline", "--game", game); !strings.Contains(out, "edited settings: Bin/SS2VR/SS2VR.ini") {
+		t.Errorf("status: %s", out)
+	}
+	v2 := payload("2.0.0")
+	code, out := runCLI(t, "", "install", "--yes", "--game", game, "--package", fakePackage(t, "2.0.0", v2, ""))
+	if code != 0 || !strings.Contains(out, "kept as Bin/SS2VR.ini.previous") {
+		t.Fatalf("update: %d\n%s", code, out)
+	}
+	assertInstalled(t, game, v2)
+	if readFile(t, kept) != "edited by the player" {
+		t.Error("edited settings lost by the update")
+	}
+	writeFile(t, ini, "edited again")
+	if code, out := runCLI(t, "", "uninstall", "--yes", "--game", game); code != 0 {
+		t.Fatalf("uninstall: %d\n%s", code, out)
+	}
+	if readFile(t, kept) != "edited again" {
+		t.Error("edited settings lost by the uninstall")
+	}
+}
+
+// Antivirus software removes d3d9.dll proxies: repair, update and uninstall must
+// all still work, or the player is stuck with half an install.
+func TestMissingFilesCanBeRepaired(t *testing.T) {
+	v1, v2 := payload("1.0.0"), payload("2.0.0")
+	pkg1, pkg2 := fakePackage(t, "1.0.0", v1, ""), fakePackage(t, "2.0.0", v2, "")
+	for name, act := range map[string][]string{
+		"repair": {"install", "--yes", "--force-reinstall", "--package", pkg1}, "update": {"install", "--yes", "--package", pkg2},
+		"uninstall": {"uninstall", "--yes"}} {
+		game := fakeGame(t)
+		if code, out := runCLI(t, "", "install", "--yes", "--game", game, "--package", pkg1); code != 0 {
+			t.Fatalf("install: %d\n%s", code, out)
+		}
+		os.Remove(filepath.Join(game, "Bin/d3d9.dll"))
+		if _, out := runCLI(t, "", "status", "--offline", "--game", game); !strings.Contains(out, "missing: Bin/d3d9.dll") {
+			t.Errorf("status: %s", out)
+		}
+		if code, out := runCLI(t, "", append(act, "--game", game)...); code != 0 {
+			t.Fatalf("%s: %d\n%s", name, code, out)
+		}
+		switch name {
+		case "repair":
+			assertInstalled(t, game, v1)
+		case "update":
+			assertInstalled(t, game, v2)
+		default:
+			if exists(filepath.Join(game, "Bin/SS2VRServer.dll")) {
+				t.Error("uninstall left files behind")
+			}
+		}
 	}
 }
 

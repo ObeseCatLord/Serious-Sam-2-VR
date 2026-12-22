@@ -282,6 +282,11 @@ LRESULT CALLBACK buttonProc(HWND window, UINT message, WPARAM w, LPARAM l) {
             if (labTest()) labStep(show);
             return 0;
         }
+        case WM_DESTROY: // With the game's window (Alt+Enter makes a new one): frame() starts again on that.
+            button.window = nullptr;
+            button.hover = button.tracking = false;
+            PostQuitMessage(0);
+            return 0;
         default: break;
         }
     } catch (const std::exception &e) {
@@ -303,7 +308,10 @@ DWORD WINAPI uiThread(void *) {
     buttonClass.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32649)) /* IDC_HAND */;
     buttonClass.lpszClassName = ButtonClass;
     const HWND game = gameWindow.load();
-    if (!RegisterClassExW(&panelClass) || !RegisterClassExW(&buttonClass) ||
+    const auto registered = [](const WNDCLASSEXW &c) {
+        return RegisterClassExW(&c) || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
+    };
+    if (!registered(panelClass) || !registered(buttonClass) ||
         !(button.window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, ButtonClass, L"VR options", WS_POPUP, 0, 0, 1, 1,
                                           game, nullptr, instance, nullptr)) ||
         !SetTimer(button.window, TickTimer, 100, nullptr)) {
@@ -316,6 +324,7 @@ DWORD WINAPI uiThread(void *) {
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }
+    started = false;
     return 0;
 }
 } // namespace

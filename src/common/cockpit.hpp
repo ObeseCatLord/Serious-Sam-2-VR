@@ -95,8 +95,10 @@ inline Vec3 seeThroughOutline(const CockpitSettings &s, unsigned i, unsigned n) 
 // Press-to-toggle while seated in an aircraft; boarding (or leaving) restores the
 // configured default, and a press held while boarding does not count.
 struct SeeThroughToggle {
-    bool on = false, previous = true, seated = false;
+    bool on = false, previous = true, seated = false, setting = false;
     bool update(bool pressed, bool inAircraft, bool initial) {
+        if (inAircraft && seated && initial != setting) on = initial; // Changed in the VR options in flight.
+        setting = initial;
         if (inAircraft != seated) {
             seated = inAircraft;
             on = initial;

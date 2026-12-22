@@ -9,7 +9,6 @@ namespace ss2vr {
 struct VrSettings {
     ComfortConfig comfort;
     float menuDistance = 2.2f, menuWidth = 2.2f;
-    float hudDistance = 1.5f, hudWidth = 1.05f;
     float fireHaptic = .35f, damageHaptic = .55f;
     bool lasers = true;
     float laserDistance = 100.f;

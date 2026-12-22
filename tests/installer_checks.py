@@ -41,6 +41,12 @@ with tempfile.TemporaryDirectory(prefix='ss2vr-installer-') as folder:
  (game/'Bin/SS2VR/SS2VR.user.ini').unlink();(game/'Bin/ss2vr_host.log.previous').unlink();(game/'Bin/SS2VR.user.ini.previous').unlink()
  (game/'Bin/SS2VR/SS2VR.passwords.ini').unlink();(game/'Bin/SS2VR.passwords.ini.previous').unlink()
  installer.uninstall(game,False)
+ # A missing file does not block removal; an edited settings file is kept aside.
+ ini=package/'Bin/SS2VR/SS2VR.ini';ini.write_bytes(b'shipped');manifest['files']['Bin/SS2VR/SS2VR.ini']=digest(b'shipped')
+ (package/'manifest.json').write_text(json.dumps(manifest));installer.install(game,package,False)
+ (game/'Bin/SS2VR/SS2VR.ini').write_bytes(b'edited');(game/'Bin/d3d9.dll').unlink();installer.uninstall(game,False)
+ assert not (game/'Bin/SS2VR').exists() and (game/'Bin/SS2VR.ini.previous').read_bytes()==b'edited'
+ (game/'Bin/SS2VR.ini.previous').unlink()
  # Unsafe paths must be rejected before any mutation.
  for relative in ['../escape','Bin/../escape','Bin/Engine.dll','Bin/SS2VR/../../escape',
                   'Content/SeriousSam2.mod','Content/SS2VR.mod/child','Bin/SS2VRServer.dll/child']:

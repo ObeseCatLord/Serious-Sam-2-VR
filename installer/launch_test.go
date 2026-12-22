@@ -12,6 +12,8 @@ func TestMergeLaunchOptions(t *testing.T) {
 		{"", true, `STEAM_COMPAT_FEX_CONFIG=TSOEnabled:0,Multiblock:1 WINEDLLOVERRIDES="d3d9=n,b" PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1 %command%`},
 		{"-nosound", false, `WINEDLLOVERRIDES="d3d9=n,b" PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1 %command% -nosound`},
 		{`WINEDLLOVERRIDES="dinput8=n,b" %command%`, false, `PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1 WINEDLLOVERRIDES="d3d9=n,b;dinput8=n,b" %command%`},
+		{`WINEDLLOVERRIDES=dinput8=n,b %command%`, false, `PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1 WINEDLLOVERRIDES="d3d9=n,b;dinput8=n,b" %command%`},
+		{`WINEDLLOVERRIDES='dinput8=n,b;dxgi=n' %command% -x`, false, `PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1 WINEDLLOVERRIDES="d3d9=n,b;dinput8=n,b;dxgi=n" %command% -x`},
 		{`gamemoderun %command%`, false, `WINEDLLOVERRIDES="d3d9=n,b" PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1 gamemoderun %command%`},
 		{`STEAM_COMPAT_FEX_CONFIG=TSOEnabled:1 WINEDLLOVERRIDES="d3d9=n,b" PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1 %command%`, true,
 			`STEAM_COMPAT_FEX_CONFIG=TSOEnabled:1 WINEDLLOVERRIDES="d3d9=n,b" PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1 %command%`},

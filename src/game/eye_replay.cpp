@@ -90,8 +90,9 @@ VertexShadow *vertexShadowOf(IDirect3DVertexBuffer9 *b, bool create) noexcept {
         if (!create) return &v;
         D3DVERTEXBUFFER_DESC desc{};
         if (FAILED(b->GetDesc(&desc))) return nullptr;
-        if (v.data.size() == desc.Size || !v.dynamic) return &v;
-        v = {}; v.buffer = b; v.dynamic = (desc.Usage & D3DUSAGE_DYNAMIC) != 0; // Recycled pointer.
+        const bool dynamic = (desc.Usage & D3DUSAGE_DYNAMIC) != 0;
+        if (v.dynamic == dynamic && (!dynamic || v.data.size() == desc.Size)) return &v;
+        v = {}; v.buffer = b; v.dynamic = dynamic; // Recycled pointer.
         if (v.dynamic) v.data.resize(desc.Size);
         return &v;
     }
@@ -513,6 +514,15 @@ void reset() noexcept {
     releaseReferences();
     recordedTarget = recordedDepth = nullptr;
     initialIndices = nullptr;
+}
+void releaseDeviceResources() noexcept {
+    reset();
+    if (initial) initial->Release();
+    initial = nullptr;
+    for (auto &b : replayVertices) { if (b) b->Release(); b = nullptr; }
+    for (auto &b : replayIndices) { if (b) b->Release(); b = nullptr; }
+    for (auto &bytes : replayVertexBytes) bytes = 0;
+    for (auto &bytes : replayIndexBytes) bytes = 0;
 }
 void matrixBegin(unsigned type) noexcept { if (live()) { tagType = type; tagPending = true; } }
 void matrixEnd() noexcept { tagPending = false; }

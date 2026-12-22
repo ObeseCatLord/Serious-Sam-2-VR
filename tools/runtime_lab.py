@@ -1527,10 +1527,11 @@ def run(cfg):
             expected=[baseline['p'][i]+head[i]-baseline_packet[i] for i in range(3)]
             # Private neutral collection launches one owned observer per sample.
             # Its startup overhead can exceed ten seconds for thirty samples;
-            # retain the same observations and clip to the global deadline.
+            # retain the same observations and clip to the global deadline. On a
+            # busy machine (load 40) thirty took over twenty seconds.
             # A multiplayer server may reload the level right after the join (its
             # co-op opening restart): the game stops answering while it loads.
-            pose_seconds=20 if cfg.get('idle_weapon_probe') else 60 if multiplayer or cfg.get('game_mod','SeriousSam2')!='SeriousSam2' else 10
+            pose_seconds=120 if cfg.get('idle_weapon_probe') else 60 if multiplayer or cfg.get('game_mod','SeriousSam2')!='SeriousSam2' else 10
             matches=0;previous=boundary;pose_deadline=min(deadline,time.monotonic()+pose_seconds)
             while matches<30 and time.monotonic()<pose_deadline:
                 try:state=observer(cfg,env,'status',token,timeout=remaining(pose_deadline),deadline=pose_deadline)

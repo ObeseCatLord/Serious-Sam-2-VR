@@ -99,6 +99,7 @@ bool wheelMenuRequested(uint64_t now) noexcept;
 void deviceReady(IDirect3DDevice9 *device);
 void deviceCreated(IDirect3DDevice9 *device);
 void deviceResetSucceeded(IDirect3DDevice9 *device);
+void nativePresentationSucceeded(IDirect3DDevice9 *device, IDirect3DSwapChain9 *chain) noexcept;
 bool nativeUiDeviceCurrent(IDirect3DDevice9 *device);
 // Read-only presentation extent gate for a separately proven main-thread body owner.
 bool nativePresentationIdleForBodyMove() noexcept;

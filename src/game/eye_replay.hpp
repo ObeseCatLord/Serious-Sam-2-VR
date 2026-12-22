@@ -32,6 +32,7 @@ bool usable() noexcept;
 bool play(IDirect3DDevice9 *device, IDirect3DSurface9 *target, IDirect3DSurface9 *depth,
           const ss2vr::replay::EyeChange &change, const ss2vr::replay::ViewState &root) noexcept;
 void reset() noexcept;
+void releaseDeviceResources() noexcept; // Before IDirect3DDevice9::Reset and on a new device.
 bool recording() noexcept;
 // Recording entry points for calls the bridge already hooks (post-mapping values).
 void recordRenderTarget(DWORD index, IDirect3DSurface9 *surface) noexcept;

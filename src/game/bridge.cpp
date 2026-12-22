@@ -608,6 +608,7 @@ static uint32_t pixelGenerations = 0;
 static IDirect3DSwapChain9 *presentationChain = nullptr;
 static HWND presentationWindow = nullptr;
 static bool resetQuarantined = false;
+static bool presentFailed = false; // Quarantined by a failed Present, not by a Reset.
 static D3DFORMAT depthFormat = D3DFMT_UNKNOWN, colorFormat = D3DFMT_UNKNOWN;
 static bool hasStencil = false;
 static std::atomic<bool> stopping = false;
@@ -624,6 +625,8 @@ struct PerfClock {
     uint64_t eyeDraws = 0, desktopDraws = 0, hudDuplicates = 0, hudDraws = 0;
     double hudCpu = 0; // Whole HUD draw path (desktop draw, capture, both eye duplicates, restore).
     double hudFlushCpu = 0;
+    unsigned menuImages = 0, menuHeld = 0; // Menu images read back, and looks that found the GPU still busy.
+    double menuRead = 0;
     unsigned hudLayerDraws = 0, hudFallbackDraws = 0, hudFlushes = 0, hudSkippedDraws = 0;
     unsigned foveatedPairs = 0; // Pairs rendered through the foveated atlas.
     // Pairs rendered but not published, by the state they ended in.
@@ -2214,7 +2217,8 @@ static bool composeFovea(IDirect3DDevice9 *d, const FoveaFrame &f, unsigned k, I
             for (uint16_t e : {a, uint16_t(a + 1), uint16_t(a + 4), uint16_t(a + 1), uint16_t(a + 5), uint16_t(a + 4)}) indices[n++] = e;
         }
     const D3DVIEWPORT9 full{0, 0, width, height, 0, 1};
-    bool ok = SUCCEEDED(originalSetRT(d, 0, target)) && SUCCEEDED(d->SetViewport(&full));
+    // The atlas depth can be smaller than an eye, which Direct3D 9 does not allow for a draw.
+    bool ok = SUCCEEDED(originalSetDepth(d, uiFrame.z[k])) && SUCCEEDED(originalSetRT(d, 0, target)) && SUCCEEDED(d->SetViewport(&full));
     d->SetVertexShader(nullptr); d->SetPixelShader(nullptr);
     d->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1);
     d->SetTexture(0, foveaTexture);
@@ -2254,6 +2258,7 @@ static bool composeFovea(IDirect3DDevice9 *d, const FoveaFrame &f, unsigned k, I
     foveaState->Apply();
     return ok;
 }
+static bool wideFailed = false;
 static void releaseTargets() {
     ++resourceGeneration;
     env_probe::release(); water_mirror::release();
@@ -2270,6 +2275,7 @@ static void releaseTargets() {
     if (wideColor) wideColor->Release();
     if (wideDepth) wideDepth->Release();
     wideColor = wideDepth = nullptr;
+    wideFailed = false;
     releaseFovea();
     for (int i = 0; i < 2; i++) {
         for (auto p : {eye[i], depth[i], readback[i]})
@@ -2311,6 +2317,7 @@ void deviceLost() {
     retireNativeFrameForReset();
     releaseTargets();
     single_pass::releaseDeviceResources();
+    replay::releaseDeviceResources();
     retirePresentationOwner();
 }
 static HRESULT sourceBackbuffer(IDirect3DSurface9 **out) {
@@ -2328,6 +2335,9 @@ static HRESULT sourceBackbuffer(IDirect3DSurface9 **out) {
 // cached so the next launch creates its canvas and depth at it from the start.
 static std::atomic<uint32_t> canvasWidth{0}, canvasHeight{0};
 static std::atomic<bool> canvasResizePending{false};
+// The last level's eye size (cached for the next launch) and the shared depth
+// buffer's size as reported to GfxD3D, which no eye canvas may exceed.
+static std::atomic<uint32_t> cachedEyeWidth{0}, cachedEyeHeight{0}, depthWidth{0}, depthHeight{0};
 // Desktop play (VR off, or the headset host failed or never came up before VR
 // ever ran): the game keeps its own window canvas and configured resolution. A
 // headset-sized canvas scaled into the window made the desktop cursor move
@@ -2383,8 +2393,11 @@ static int WINAPI eyeSystemMetrics(int index) {
     if ((index != SM_CXSCREEN && index != SM_CYSCREEN) || caller < canvasGfx || caller >= canvasGfxEnd) return value;
     // Windowed depth is shared by every canvas; size it for any eye extent up to
     // 4096 so a later recommendation can still be rendered without a restart.
-    const uint32_t eye = index == SM_CXSCREEN ? canvasWidth.load() : canvasHeight.load();
-    return std::max(value, int(std::max<uint32_t>(eye, 4096)));
+    const bool wide = index == SM_CXSCREEN;
+    const uint32_t eye = std::max(wide ? canvasWidth.load() : canvasHeight.load(), wide ? cachedEyeWidth.load() : cachedEyeHeight.load());
+    const int size = std::max(value, int(std::max<uint32_t>(eye, 4096)));
+    (wide ? depthWidth : depthHeight).store(uint32_t(size));
+    return size;
 }
 // The game lays its menus out for the configured resolution's aspect
 // (gfx_pixResWidth/Height, e.g. 1920x1080 from the launch options; Sam2Game
@@ -2683,7 +2696,7 @@ void installEyeCanvas() noexcept {
     if (!cache.empty()) {
         const UINT w = GetPrivateProfileIntW(L"View", L"Width", 0, cache.c_str());
         const UINT h = GetPrivateProfileIntW(L"View", L"Height", 0, cache.c_str());
-        if (w && h && w <= MaxDimension && h <= MaxDimension) { canvasWidth = w; canvasHeight = h; }
+        if (w && h && w <= MaxDimension && h <= MaxDimension) { cachedEyeWidth = w; cachedEyeHeight = h; }
     }
     // The game starts at the front end: its canvas from the first frame (the
     // last level's eye size made the title lay out before the switch).
@@ -2714,20 +2727,38 @@ void installEyeCanvas() noexcept {
     installMainMenuLayout();
     log("Eye canvas hooks=%d cached=%ux%u", ok, canvasWidth.load(), canvasHeight.load());
 }
-// Adopt the runtime's recommended eye size (or the front end's 16:9): remember it
-// for the next launch and let the main thread resize the native canvas at its
-// next input poll.
+// The runtime's recommended eye size, remembered for the next launch's depth buffer
+// and kept within this launch's: larger eyes (heavy supersampling, very wide
+// headsets) never rendered in stereo. Same shape, a multiple of 8.
+static void fitEyeToDepth(uint32_t &w, uint32_t &h) {
+    if (!w || !h || w > MaxDimension || h > MaxDimension) return;
+    if (w != cachedEyeWidth.load() || h != cachedEyeHeight.load()) {
+        cachedEyeWidth = w; cachedEyeHeight = h;
+        const auto cache = canvasCache();
+        if (!cache.empty()) {
+            WritePrivateProfileStringW(L"View", L"Width", std::to_wstring(w).c_str(), cache.c_str());
+            WritePrivateProfileStringW(L"View", L"Height", std::to_wstring(h).c_str(), cache.c_str());
+        }
+    }
+    const uint32_t dw = depthWidth.load(), dh = depthHeight.load();
+    if (!dw || !dh || (w <= dw && h <= dh)) return;
+    const double fit = std::min(double(dw) / w, double(dh) / h);
+    const uint32_t fw = std::max(8u, uint32_t(w * fit) & ~7u), fh = std::max(8u, uint32_t(h * fit) & ~7u);
+    static uint32_t noted[2]{};
+    if (noted[0] != w || noted[1] != h) {
+        noted[0] = w; noted[1] = h;
+        log("Eye size %ux%u exceeds this launch's depth buffer %ux%u: %ux%u until the game is restarted", w, h, dw, dh, fw, fh);
+    }
+    w = fw; h = fh;
+}
+// Adopt the runtime's recommended eye size (or the front end's 16:9) and let the
+// main thread resize the native canvas at its next input poll.
 static void requestEyeCanvas(uint32_t w, uint32_t h) {
     if (desktopCanvas.load(std::memory_order_relaxed)) return;
     if (!w || !h || w > MaxDimension || h > MaxDimension || !originalClientRect ||
         (w == canvasWidth.load() && h == canvasHeight.load())) return;
     canvasWidth = w;
     canvasHeight = h;
-    const auto cache = canvasCache();
-    if (!cache.empty()) {
-        WritePrivateProfileStringW(L"View", L"Width", std::to_wstring(w).c_str(), cache.c_str());
-        WritePrivateProfileStringW(L"View", L"Height", std::to_wstring(h).c_str(), cache.c_str());
-    }
     canvasResizePending = true;
     log("Eye canvas requested %ux%u (%s)", w, h, w == MenuCanvasWidth && h == MenuCanvasHeight ? "front end, 16:9" : "OpenXR recommended");
 }
@@ -2921,12 +2952,13 @@ static bool allocateBody(bool stereo, IDirect3DSurface9 *&bb, IDirect3DSurface9 
         return false;
     }
     const auto ensureWide = [&] {
-        if (!singlePassEnabled || (wideColor && wideDepth)) return;
+        if (!singlePassEnabled || wideFailed || (wideColor && wideDepth)) return;
         if (FAILED(device->CreateRenderTarget(width * 2, height, colorFormat, D3DMULTISAMPLE_NONE, 0, FALSE, &wideColor, nullptr)) ||
             FAILED(device->CreateDepthStencilSurface(width * 2, height, depthFormat, D3DMULTISAMPLE_NONE, 0, TRUE, &wideDepth, nullptr))) {
             if (wideColor) wideColor->Release();
             if (wideDepth) wideDepth->Release();
             wideColor = wideDepth = nullptr;
+            wideFailed = true; // Until the targets are next released; not every frame.
             log("Single pass: %ux%u targets unavailable; eyes render separately", width * 2, height);
         }
     };
@@ -2935,6 +2967,7 @@ static bool allocateBody(bool stereo, IDirect3DSurface9 *&bb, IDirect3DSurface9 
         ensureWide();
         createSharedImages();
         stereoMismatchSince = 0;
+        stereoResyncs = 0; // Recovered: a later mismatch gets its tries again.
         Lock l(channel);
         if (l)
             channel.shared->rendererReady = 1;
@@ -3026,6 +3059,21 @@ bool nativeUiDeviceCurrent(IDirect3DDevice9 *d) {
     D3DCAPS9 caps{};
     return SUCCEEDED(d->GetDeviceCaps(&caps)) && caps.MaxUserClipPlanes >= 6;
 }
+// Alt+Enter switches the game to a display mode, which has no window canvas to take
+// the eye size: no stereo until a restart (lab 2026-12-22: 640x480, no pairs). Once VR
+// has run the key does nothing; a desktop session keeps it, and Enter alone always works.
+static bool vrHasRun() noexcept;
+static LRESULT CALLBACK holdDisplayMode(int code, WPARAM remove, LPARAM data) {
+    if (code == HC_ACTION && data) {
+        auto &message = *reinterpret_cast<MSG *>(data);
+        if ((message.message == WM_SYSKEYDOWN || message.message == WM_SYSCHAR) && message.wParam == VK_RETURN && vrHasRun()) {
+            message.message = WM_NULL;
+            static bool noted = false;
+            if (!noted) { noted = true; log("Alt+Enter ignored: VR needs the game's window"); }
+        }
+    }
+    return CallNextHookEx(nullptr, code, remove, data);
+}
 void deviceCreated(IDirect3DDevice9 *d) {
     static std::atomic<bool> claimed{false};
     const bool first = !claimed.exchange(true, std::memory_order_acq_rel);
@@ -3040,9 +3088,16 @@ void deviceCreated(IDirect3DDevice9 *d) {
     uiHalted = false; // A newly created device is a new admitted resource lifetime.
     if (first) {
         logStartup("deviceCreated", d, hooksReady.load(std::memory_order_acquire));
+        if (!SetWindowsHookExW(WH_GETMESSAGE, holdDisplayMode, nullptr, GetCurrentThreadId()))
+            log("Alt+Enter cannot be held back error=%lu", GetLastError());
     }
     deviceReady(d);
-    resetQuarantined = false;
+    // Replacing a device (Alt+Enter: a new window and device) retired the old one's
+    // frame, which halts the interface and scope sources again: this one starts clean.
+    uiHalted = false;
+    resetQuarantined = presentFailed = false;
+    if (scopeSourcesHalted.exchange(false)) log("Scope and reflection sources resumed on the new device");
+    if (!first) log("Direct3D device replaced: VR resources are made on the new one");
 }
 void deviceReady(IDirect3DDevice9 *d) {
     if (device && device != d) {
@@ -3157,13 +3212,17 @@ static void restartHost() {
     hostSupervisor.restarted(GetTickCount64(), created);
     if (hostReport()) log("Headset host restart: created=%d attempt=%u", int(created), hostSupervisor.failures);
 }
-static uint64_t lastMenuCopy = 0, menuSequence = 0;
+static uint64_t menuSequence = 0;
+static LARGE_INTEGER lastMenuCopy{};
 // The flat screen is a ~2 m panel: a 1920-wide image is all a headset resolves on
 // it. Its band is scaled on the GPU before readback instead of copying the whole
 // eye-sized canvas (50 MB at 3561^2) through the CPU every copy.
 static IDirect3DSurface9 *menuScaled = nullptr, *menuScaledRead = nullptr;
 static uint32_t menuScaledWidth = 0, menuScaledHeight = 0;
+static IDirect3DQuery9 *menuFence = nullptr; // Signaled when the scaled image is drawn (native Direct3D).
 static void releaseMenuScaled() {
+    if (menuFence) menuFence->Release();
+    menuFence = nullptr;
     if (menuScaled) menuScaled->Release();
     if (menuScaledRead) menuScaledRead->Release();
     menuScaled = menuScaledRead = nullptr;
@@ -3233,6 +3292,9 @@ bool vrInputLive() noexcept {
     const uint64_t tick = vrInputTick.load(std::memory_order_relaxed), now = GetTickCount64();
     return hooksReady.load(std::memory_order_acquire) && tick && now >= tick && now - tick < 1000;
 }
+static bool vrHasRun() noexcept {
+    return vrInputTick.load(std::memory_order_relaxed) && !desktopCanvas.load(std::memory_order_relaxed);
+}
 HWND gameWindow() noexcept {
     D3DDEVICE_CREATION_PARAMETERS params{};
     return device && SUCCEEDED(device->GetCreationParameters(&params)) ? params.hFocusWindow : nullptr;
@@ -3267,8 +3329,19 @@ void nativePresentationFailed(IDirect3DDevice9 *d, IDirect3DSwapChain9 *chain) n
     if (!startupCreationPublished.load(std::memory_order_acquire) ||
         GetCurrentThreadId() != startupCreation.thread ||
         (d && d != device) || (chain && chain != presentationChain) || (!d && !chain)) return;
-    resetQuarantined = true;
+    resetQuarantined = presentFailed = true;
     nestedNativePresentation(); // Scalar invalidation only; no post-Present COM queries.
+}
+// A Present that works again without a Reset (a 9Ex device never asks for one):
+// the resources are retired and made again, as a Reset would have it.
+void nativePresentationSucceeded(IDirect3DDevice9 *d, IDirect3DSwapChain9 *chain) noexcept {
+    if (!presentFailed || !startupCreationPublished.load(std::memory_order_acquire) ||
+        GetCurrentThreadId() != startupCreation.thread || !device || device != creationDevice ||
+        (d && d != device) || (chain && chain != presentationChain) || (!d && !chain) ||
+        device->TestCooperativeLevel() != D3D_OK) return;
+    log("Presentation works again after a failed Present; VR resources are made again");
+    deviceLost();
+    deviceResetSucceeded(device);
 }
 static void admitPresentation(IDirect3DSwapChain9 *chain, uintptr_t caller, bool chainRoute,
     const RECT *src, const RECT *dst, HWND overrideWindow, const RGNDATA *region, DWORD flags) noexcept {
@@ -3391,7 +3464,14 @@ static void paceMenuToHeadset() {
     ++perf.waits;
 }
 static void paceToHeadset() {
-    if (menuFramePaced && channel.shared && !stopping) { paceMenuToHeadset(); return; }
+    // A menu over the live world waits for the headset's request like play (below).
+    // Paced by the input sample alone, a frame that began before its request took no
+    // pair and then waited out another headset frame: 45 pairs a second at 75 Hz under
+    // a pause menu (ObeseCatLord's log of 2026-12-15). Menus without pairs: here.
+    // Lab A/B (SS2VR_LAB_MENU_INPUT_PACING=1): by the input sample, as before, while
+    // Temp/SS2VR/menu-input-pacing exists (both ways in one run, on one machine load).
+    static const bool labPacing = [] { wchar_t v[2]{}; return GetEnvironmentVariableW(L"SS2VR_LAB_MENU_INPUT_PACING", v, 2) == 1 && v[0] == L'1'; }();
+    if (labPacing && GetFileAttributesA("Temp\\SS2VR\\menu-input-pacing") != INVALID_FILE_ATTRIBUTES && menuFramePaced && channel.shared && !stopping) { paceMenuToHeadset(); return; }
     if (!lastPairTick || GetTickCount64() - lastPairTick > 250 || !channel.shared || stopping) {
         // In VR every other frame (the flat panel, loading, a co-op client waiting
         // for the server after a level change, films, death holds) is paced to the
@@ -3441,8 +3521,22 @@ struct PendingMenuImage {
     uint64_t generation = 0, now = 0;
     UiBand letterbox;
     bool nativeMenu = false, netricsaPanel = false;
+    bool reading = false; // DXVK: its copy to the CPU is already on the GPU's queue.
+    LARGE_INTEGER issued{};
 };
 static PendingMenuImage pendingMenu;
+// DXVK queues GetRenderTargetData and waits in LockRect, which can be asked not to.
+// Native Direct3D waits in GetRenderTargetData itself: there a fence says when to call it.
+// Lab A/B (SS2VR_LAB_MENU_BLOCKING_READ=1): read and waited for before the next pair,
+// as in 1.0.0, while Temp/SS2VR/menu-blocking-read exists.
+static bool labBlockingMenuRead() noexcept {
+    static const bool lab = [] { wchar_t v[2]{}; return GetEnvironmentVariableW(L"SS2VR_LAB_MENU_BLOCKING_READ", v, 2) == 1 && v[0] == L'1'; }();
+    return lab && GetFileAttributesA("Temp\\SS2VR\\menu-blocking-read") != INVALID_FILE_ATTRIBUTES;
+}
+static bool queuedReadback() noexcept {
+    static const bool wine = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != nullptr;
+    return wine;
+}
 // Netricsa's frame is a rounded rectangle inside its crop: the world and HUD
 // around it are made transparent (MenuAlpha), so only the panel shows in VR.
 // Measured on the 4:3 crop (V1012, 1266x822): the frame's outer edge 2.1% in
@@ -3479,18 +3573,31 @@ static void collectMenuImage() {
     if (!device || !menuScaled || !menuScaledRead || menuScaledWidth != p.outWidth || menuScaledHeight != p.outHeight ||
         p.generation != resourceGeneration.load(std::memory_order_acquire) || width != p.copyWidth || height != p.copyHeight)
         return;
+    // Under the live world an image the GPU has not finished waits for a later frame
+    // (at most 0.1 s): waiting for it here held every paused frame until the GPU had
+    // drawn the whole last pair, CPU and GPU in turns (lab 2026-12-22: 30 ms a frame).
+    const LARGE_INTEGER readStart = PerfClock::now();
+    const bool wait = !lastPairTick || GetTickCount64() - lastPairTick > 250 || PerfClock::seconds(p.issued, readStart) > .1 || labBlockingMenuRead();
+    if (!wait && !p.reading && menuFence && menuFence->GetData(nullptr, 0, D3DGETDATA_FLUSH) == S_FALSE) {
+        pendingMenu.active = true;
+        ++perf.menuHeld;
+        return;
+    }
     IDirect3DSurface9 *cpu = nullptr;
     bool locked = false, lockAttempted = false, lockReturned = false, held = false;
     const uint32_t outWidth = p.outWidth, outHeight = p.outHeight, copyWidth = p.copyWidth, copyHeight = p.copyHeight;
     const auto generation = p.generation;
     withNativeFinally([&] {
         cpu = menuScaledRead; cpu->AddRef();
-        if (FAILED(device->GetRenderTargetData(menuScaled, cpu)) ||
+        if ((!p.reading && FAILED(device->GetRenderTargetData(menuScaled, cpu))) ||
             generation != resourceGeneration.load(std::memory_order_acquire)) return;
         D3DLOCKED_RECT pixels{};
         lockAttempted = true;
-        const auto result = cpu->LockRect(&pixels, nullptr, D3DLOCK_READONLY);
+        const auto result = cpu->LockRect(&pixels, nullptr, D3DLOCK_READONLY | (p.reading && !wait ? D3DLOCK_DONOTWAIT : 0));
         lockReturned = true; locked = SUCCEEDED(result);
+        if (result == D3DERR_WASSTILLDRAWING) { pendingMenu.active = true; ++perf.menuHeld; return; }
+        perf.menuRead += PerfClock::seconds(readStart, PerfClock::now());
+        ++perf.menuImages;
         if (!locked || !pixels.pBits || pixels.Pitch < int(outWidth * 4) ||
             generation != resourceGeneration.load(std::memory_order_acquire)) return;
         uint8_t *target = pixelStore.matches(pixelStore.generation, copyWidth, copyHeight) ?
@@ -3520,13 +3627,15 @@ static void collectMenuImage() {
         held = channel.lock(5);
         if (!held) return;
         auto &m = channel.shared->menu;
-        for (uint32_t y = 0; y < band.height; ++y)
-            memcpy(target + size_t(y) * band.width * 4,
-                static_cast<uint8_t *>(pixels.pBits) + size_t(y + band.y) * pixels.Pitch + size_t(band.x) * 4,
-                band.width * 4);
         // Opaque: a keyed image (MenuKeyed) gets its alpha in the host, where the
-        // black connected to the image's edge becomes transparent.
-        for (size_t pixel = 3; pixel < size_t(band.width) * band.height * 4; pixel += 4) target[pixel] = 255;
+        // black connected to the image's edge becomes transparent. Copied and made
+        // opaque in one pass: the host's poses and requests wait for this lock.
+        for (uint32_t y = 0; y < band.height; ++y) {
+            const auto *from = reinterpret_cast<const uint32_t *>(static_cast<const uint8_t *>(pixels.pBits) +
+                size_t(y + band.y) * pixels.Pitch) + band.x;
+            auto *to = reinterpret_cast<uint32_t *>(target) + size_t(y) * band.width;
+            for (uint32_t x = 0; x < band.width; ++x) to[x] = from[x] | 0xff000000u;
+        }
         if (p.netricsaPanel) netricsaFrameAlpha(target, band.width, band.height);
         m.width = band.width; m.height = band.height; m.tickMs = p.now;
         m.pixelGeneration = pixelStore.generation; m.overlay = p.overlay;
@@ -3720,6 +3829,9 @@ static void presentBody(IDirect3DDevice9 *d) {
                 1000 * perf.lock / reads, 1000 * perf.copy / reads, 1000 * perf.dim / pairs, 1000 * perf.publish / pairs,
                 perf.monoFrames ? 1000 * perf.mono / perf.monoFrames : 0., perf.gpuSamples, perf.gpu[0] / gpus,
                 perf.gpu[1] / gpus, perf.gpu[2] / gpus, perf.gpu[3] / gpus);
+            if (perf.menuImages + perf.menuHeld)
+                log("Perf menu image: read=%u not ready=%u read wait=%.2fms each", perf.menuImages, perf.menuHeld,
+                    perf.menuImages ? 1000 * perf.menuRead / perf.menuImages : 0.);
             perf = PerfClock{};
             perf.lastPresent = perf.lastLog = t;
         }
@@ -3759,6 +3871,22 @@ static void presentBody(IDirect3DDevice9 *d) {
         recommendedHeight = channel.shared->recommendedHeight;
         hostPid = channel.shared->hostPid;
         hostError = channel.shared->error;
+    }
+    if (!desktopCanvas.load(std::memory_order_relaxed)) fitEyeToDepth(recommendedWidth, recommendedHeight);
+    {
+        // Lab (SS2VR_LAB_ALT_ENTER=1): Temp/SS2VR/alt-enter-request presses Alt+Enter in the game window.
+        static const bool lab = [] { wchar_t v[2]{}; return GetEnvironmentVariableW(L"SS2VR_LAB_ALT_ENTER", v, 2) == 1 && v[0] == L'1'; }();
+        if (lab && DeleteFileA("Temp\\SS2VR\\alt-enter-request")) {
+            INPUT keys[4]{};
+            for (unsigned i = 0; i != 4; ++i) {
+                keys[i].type = INPUT_KEYBOARD;
+                keys[i].ki.wVk = i == 1 || i == 2 ? VK_RETURN : VK_MENU;
+                keys[i].ki.wScan = i == 1 || i == 2 ? 0x1c : 0x38;
+                keys[i].ki.dwFlags = i > 1 ? KEYEVENTF_KEYUP : 0;
+            }
+            SetForegroundWindow(gameWindow());
+            log("Lab Alt+Enter sent=%u foreground=%d", SendInput(4, keys, sizeof(INPUT)), int(foregroundGame()));
+        }
     }
     {
         // Before VR has run, a host that fails (no OpenXR runtime, no headset) or
@@ -4018,16 +4146,23 @@ static void presentBody(IDirect3DDevice9 *d) {
     }
     // An image still pending (no stereo frame read it back) is published first.
     if (pendingMenu.active) {
-        if (menuVisible) collectMenuImage();
-        else pendingMenu.active = false;
+        if (!menuVisible) pendingMenu.active = false;
+        // Native Direct3D over the live world: read before the next pair only (stereo),
+        // here the read would queue behind the pair just drawn.
+        else if (pendingMenu.reading || !lastPairTick || GetTickCount64() - lastPairTick > 250 ||
+                 PerfClock::seconds(pendingMenu.issued, PerfClock::now()) > .1) collectMenuImage();
+        if (pendingMenu.active) return; // One image at a time: the next once this one is read.
     }
     // Each frame (the cursor moves with it); the game paces menus (33 fps capped,
     // raised at the front end, lifted over a live level: engine limitFrameRate).
     // A 3D camera shot's panel carries only subtitles and messages: 10 copies a second.
-    if (!menuVisible || eyeCanvasPending || now - lastMenuCopy < (shot3d ? 100u : 8u))
+    // (Timed by the performance counter: the tick count steps 15.6 ms on Windows.)
+    const LARGE_INTEGER copyTime = PerfClock::now();
+    if (!menuVisible || eyeCanvasPending ||
+        (lastMenuCopy.QuadPart && PerfClock::seconds(lastMenuCopy, copyTime) < (shot3d ? .1 : .006)))
         return;
     uint32_t menuGeneration = nativeMenu ? menus::captureGeneration() : 0;
-    lastMenuCopy = now;
+    lastMenuCopy = copyTime;
     const auto generation = resourceGeneration.load(std::memory_order_acquire);
     const uint32_t copyWidth = width, copyHeight = height;
     IDirect3DSurface9 *backbuffer = nullptr;
@@ -4084,8 +4219,12 @@ static void presentBody(IDirect3DDevice9 *d) {
         const RECT bandRect{LONG(source.x), LONG(source.y), LONG(source.x + source.width), LONG(source.y + source.height)};
         if (FAILED(originalStretch(device, backbuffer, &bandRect, menuScaled, nullptr, D3DTEXF_LINEAR))) return;
         backbuffer->Release(); backbuffer = nullptr;
+        bool reading = false;
+        if (labBlockingMenuRead()) {}
+        else if (queuedReadback()) reading = SUCCEEDED(device->GetRenderTargetData(menuScaled, menuScaledRead));
+        else if (menuFence || SUCCEEDED(device->CreateQuery(D3DQUERYTYPE_EVENT, &menuFence))) menuFence->Issue(D3DISSUE_END);
         pendingMenu = {true, outWidth, outHeight, copyWidth, copyHeight, overlay, menuGeneration, generation, now,
-                       letterbox, nativeMenu, netricsaPanel};
+                       letterbox, nativeMenu, netricsaPanel, reading, copyTime};
     }, [&](bool aborted) noexcept {
         if (backbuffer) { backbuffer->Release(); backbuffer = nullptr; }
         if (aborted) { uiHalted = true; nestedNativePresentation(); }
@@ -4434,6 +4573,8 @@ bool nativeUiBeginOverlay(void *player,bool admitted) {
     uiFrame.overlaySeen=true;
     uiFrame.overlay=true;
     uiFrame.hudLayerDirty=uiFrame.hudLayerCleared=false;
+    uiFrame.hudWristCleared=false; // An overlay that failed before its flush leaves these set.
+    for (auto &r : uiFrame.wristRects) r = {};
     return true;
 }
 void nativeUiEndOverlay(bool completed) noexcept {
@@ -5762,7 +5903,7 @@ void stereo(void *puppet,void(__thiscall *original)(void *),EyePostRender postRe
 void deviceResetSucceeded(IDirect3DDevice9 *d) {
     if (d==creationDevice && GetCurrentThreadId()==creationThread) {
         uiHalted=false;
-        resetQuarantined=false;
+        resetQuarantined=presentFailed=false;
         // The halted scope/mirror/cube sources guarded resources the reset released
         // (releaseTargets); a new lifetime may render them again. Left set, water
         // fell back to the head-following eye-view cube for the rest of the run.

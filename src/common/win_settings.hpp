@@ -59,8 +59,6 @@ inline VrSettings loadSettings(const std::wstring &filename) {
     c.moveTime = number(L"Comfort", L"PositionEaseSeconds", .35f, .15f, 1.f);
     settings.menuDistance = number(L"Comfort", L"MenuDistanceMeters", 2.2f, 1.5f, 3.f);
     settings.menuWidth = number(L"Comfort", L"MenuWidthMeters", 2.2f, 1.4f, 2.8f);
-    settings.hudDistance = number(L"Comfort", L"HudDistanceMeters", 1.5f, 1.25f, 2.5f);
-    settings.hudWidth = number(L"Comfort", L"HudWidthMeters", 1.05f, .8f, 1.5f);
     settings.fireHaptic = number(L"Feedback", L"FireStrength", .35f, 0, 1);
     settings.damageHaptic = number(L"Feedback", L"DamageStrength", .55f, 0, 1);
     settings.lasers = number(L"Laser", L"Enabled", 1, 0, 1) >= .5f;

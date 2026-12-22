@@ -64,8 +64,9 @@ in the co-op settings for independent dual weapons.
 ## Settings
 
 In VR, open **VR options** from the weapon wheel's options bubble or the button under
-the game's menus. Settings are also in
-`Bin/SS2VR/SS2VR.ini` in the game folder.
+the game's menus. Every setting is listed and explained in `Bin/SS2VR/SS2VR.ini`
+in the game folder. To change one by hand, put it (with its `[Section]`) in
+`Bin/SS2VR/SS2VR.user.ini`: that file wins and is kept by updates.
 
 ### VR controllers
 

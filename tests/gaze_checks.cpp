@@ -58,9 +58,22 @@ void aim() {
     assert(near(gazeAimDirection(head, look(-1.f, 0), true), look(.5f, 0)));     // Implausible gaze: the head.
     assert(near(gazeAimDirection(head, look(.6f, 0) * 3, true), look(.6f, 0)));  // Unit length.
 }
+void gate() {
+    GazeGate g;
+    for (uint64_t t = 1000; t < 60000; t += 11) assert(!g.update(false, t)); // Offered, never delivered: stays off.
+    assert(!g.update(true, 60000) && !g.update(false, 60011));               // A stray sample.
+    for (uint64_t t = 61000; t < 61500; t += 10) assert(!g.update(true, t));
+    assert(g.update(true, 61500));
+    for (uint64_t t = 61510; t <= 64500; t += 10) assert(g.update(false, t)); // Blinks and short losses.
+    assert(!g.update(false, 64511));
+    assert(!g.update(true, 64520) && !g.update(true, 64530));                // It has to last again.
+    for (uint64_t t = 64540; t < 65020; t += 10) assert(!g.update(true, t));
+    assert(g.update(true, 65020));
+}
 } // namespace
 
 int main() {
+    gate();
     plausibility();
     judge();
     aim();

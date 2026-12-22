@@ -1299,6 +1299,7 @@ struct OptionsPanel {
     // click or button that closed it is not also a shot or a menu press.
     uint32_t heldButtons[2]{};
     bool heldTrigger[2]{};
+    uint32_t heldZoom = 0;
     int drawnX = -1, drawnY = -1;
 };
 // The "VR options" button under the game's own menus.
@@ -1967,7 +1968,8 @@ struct Host {
         {
             char line[192];
             std::snprintf(line, sizeof line, "Foveated readback %s, rendering %s (mode=%d eyeGaze=%s inset=%.2f periphery=%.2f)",
-                          foveationActive ? "enabled" : "disabled", renderFoveation() ? "enabled" : "disabled", f.mode,
+                          foveationActive ? "available" : "disabled",
+                          f.mode == 2 ? "enabled" : f.mode == 1 ? "waits for eye gaze" : "disabled", f.mode,
                           actions.gazeEnabled ? "tracked" : eyeGazeExtension ? "unsupported" : "unavailable",
                           f.inset, f.periphery);
             log.write(line);
@@ -2721,11 +2723,26 @@ struct Host {
         }
         return true;
     }
-    // Foveated rendering in the game: [Render] Foveation 2 always, 1 with eye gaze.
-    bool renderFoveation() const {
-        const int mode = settings.foveation.mode;
-        float y = 0, p = 0;
-        return mode == 2 || (mode == 1 && (actions.gazeEnabled || metaFoveation || labGazeAngles(y, p)));
+    // Foveated rendering: [Render] Foveation 2 always, 1 while eye gaze arrives (GazeGate).
+    GazeGate gazeGate;
+    bool foveationWanted() const {
+        return settings.foveation.mode == 2 || (settings.foveation.mode == 1 && gazeGate.live);
+    }
+    void updateGazeGate(const std::array<XrView, 2> &views, bool validViews) {
+        bool valid = latestGazeValid != 0;
+        if (!valid && validViews && metaFoveation) {
+            Fov fov[2];
+            for (unsigned h = 0; h != 2; ++h)
+                fov[h] = {views[h].fov.angleLeft, views[h].fov.angleRight, views[h].fov.angleUp, views[h].fov.angleDown};
+            float centres[2][2];
+            valid = metaEyeCentres(fov, centres);
+        }
+        const bool before = gazeGate.live;
+        if (gazeGate.update(valid, GetTickCount64()) == before) return;
+        static unsigned lines = 0;
+        if (settings.foveation.mode == 1 && lines++ < 40)
+            log.write(gazeGate.live ? "Eye gaze arriving: eye-tracked foveation on" :
+                                      "No eye gaze: eye-tracked foveation off, full resolution");
     }
     void insetChains(uint32_t width, uint32_t height) {
         if (inset[0].width == width && inset[0].height == height && inset[1].handle)
@@ -2803,7 +2820,8 @@ struct Host {
         const bool left = eye[0].waitImage(), right = eye[1].waitImage();
         // Inset images only for foveated readback (zero-copy pairs are never foveated
         // readback: with foveated rendering the game returns full-size eyes).
-        const bool insets = foveationActive && !sharedOpened;
+        // The inset images exist once a pair was requested foveated.
+        const bool insets = foveationActive && !sharedOpened && inset[1].handle;
         const bool insetLeft = !insets || inset[0].waitImage(), insetRight = !insets || inset[1].waitImage();
         if (!left || !right || !insetLeft || !insetRight) {
             ++imageTimeouts;
@@ -3162,7 +3180,7 @@ struct Host {
     // --- VR options panel (pages, rows and steps: options_model.hpp) ---
     VrSettings startup; // As the game started: some settings apply only after a restart.
     unsigned pageItems(unsigned page) const { return options_model::pageItems(page); }
-    options_model::OptionsContext optionsContext() const { return {true, actions.gazeEnabled || metaFoveation}; }
+    options_model::OptionsContext optionsContext() const { return {true, gazeGate.live}; }
     void applyLabFoveation() {
         wchar_t lab[2]{}; // Lab: SS2VR_LAB_FOVEATION=0/1/2 overrides [Render] Foveation.
         if (GetEnvironmentVariableW(L"SS2VR_LAB_FOVEATION", lab, 2) == 1 && lab[0] >= L'0' && lab[0] <= L'2')
@@ -3263,6 +3281,7 @@ struct Host {
                 input.axis[h][0] = input.axis[h][1] = 0; input.move[h][0] = input.move[h][1] = input.turn[h][0] = input.turn[h][1] = 0;
                 input.buttons[h] = 0;
             }
+            input.zoomDownMask = 0;
         };
         // Lab (SS2VR_LAB_OPTIONS_PAGE=<0..4>): open on that page.
         static const int labPage = [] { wchar_t v[2]{}; return GetEnvironmentVariableW(L"SS2VR_LAB_OPTIONS_PAGE", v, 2) == 1 && v[0] >= L'0' && v[0] <= L'4' ? int(v[0] - L'0') : -1; }();
@@ -3347,6 +3366,7 @@ struct Host {
                 options.heldButtons[h] = input.buttons[h]; // Not presses.
                 options.heldTrigger[h] = input.trigger[h] > .1f;
             }
+            options.heldZoom = input.zoomDownMask;
         }
         neutral();
     }
@@ -3357,11 +3377,14 @@ struct Host {
             options.heldTrigger[h] = options.heldTrigger[h] && input.trigger[h] > .1f;
             if (options.heldTrigger[h]) input.trigger[h] = 0;
         }
+        options.heldZoom &= input.zoomDownMask;
+        input.zoomDownMask &= ~options.heldZoom;
     }
     // The "VR options" button under an interactive game menu: pointing at it
     // keeps that trigger from the game; a pull opens the panel over the menu.
     void optionsButtonInput(Input &input) {
         auto &b = optionsButton;
+        const bool hovered = b.hover; // One tick as the pointer reaches it.
         b.hover = false;
         const bool shown = b.shownTick && GetTickCount64() - b.shownTick < 200;
         int hand = -1;
@@ -3383,11 +3406,11 @@ struct Host {
             }
         }
         if (hand < 0) return;
-        if (!b.drawnHover) tick(unsigned(hand), .12f);
+        if (!hovered) tick(unsigned(hand), .12f);
         b.hover = true;
         input.trigger[hand] = 0; // Not a click on the game's menu.
         if (options.open)
-            for (unsigned h = 0; h != 2; ++h) { input.trigger[h] = 0; input.axis[h][0] = input.axis[h][1] = 0; input.move[h][0] = input.move[h][1] = input.turn[h][0] = input.turn[h][1] = 0; input.buttons[h] = 0; }
+            for (unsigned h = 0; h != 2; ++h) { input.trigger[h] = 0; input.axis[h][0] = input.axis[h][1] = 0; input.move[h][0] = input.move[h][1] = input.turn[h][0] = input.turn[h][1] = 0; input.buttons[h] = 0; input.zoomDownMask = 0; }
     }
     void dumpBitmap(const OptionsBitmap &bm, const wchar_t *name) {
         if (FILE *f = _wfopen((settingsFile.substr(0, settingsFile.find_last_of(L"\\/") + 1) + name).c_str(), L"wb")) {
@@ -3863,6 +3886,7 @@ struct Host {
             const bool validViews = viewsAt(frameState.predictedDisplayTime, views);
             viewsTracked = validViews;
             Input input = sample(frameState.predictedDisplayTime, views, validViews);
+            updateGazeGate(views, validViews);
             if (options.open) optionsInput(input);
             else afterOptions(input);
             optionsButtonInput(input);
@@ -3923,12 +3947,12 @@ struct Host {
                                    lowHeight = foveationExtent(snapshot.height, f.periphery),
                                    insetWidth = foveationExtent(snapshot.width, f.inset),
                                    insetHeight = foveationExtent(snapshot.height, f.inset);
-                    const bool foveated = foveationActive && !sharedOpened &&
+                    const bool foveated = foveationActive && !sharedOpened && foveationWanted() &&
                         foveationFits(snapshot.width, snapshot.height, lowWidth, lowHeight, insetWidth, insetHeight);
                     // Zero-copy pairs: the game renders foveated itself (its single pass
                     // draws a reduced full view and a full-resolution inset per eye and
                     // returns full-size eyes), eye-tracked or at the view centre.
-                    const bool rendered = !foveated && sharedOpened && renderFoveation();
+                    const bool rendered = !foveated && sharedOpened && foveationWanted();
                     if (foveated) {
                         eyeChains(lowWidth, lowHeight);
                         insetChains(insetWidth, insetHeight);

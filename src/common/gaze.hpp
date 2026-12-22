@@ -47,6 +47,27 @@ struct GazeJudge {
         return headRelative ? GazeReading::HeadRelative : GazeReading::World;
     }
 };
+// Eye-tracked foveation needs gaze that arrives, not a runtime that offers it: a
+// headset with no tracker, or a streamed one that sends no gaze, otherwise got a
+// sharp patch fixed at the centre with half resolution around it. On once gaze
+// has lasted a moment, off after a gap no blink makes (each change alters the
+// render resolution, so neither happens on a stray sample).
+struct GazeGate {
+    static constexpr uint64_t OnMs = 500, OffMs = 3000, GapMs = 300;
+    bool live = false;
+    uint64_t since = 0, last = 0; // The current run of gaze: its start and its newest sample.
+    bool update(bool valid, uint64_t now) {
+        if (valid) {
+            if (!since || now < last || now - last > GapMs) since = now;
+            last = now;
+            if (now - since >= OnMs) live = true;
+        } else if (live && (now < last || now - last > OffMs)) {
+            live = false;
+            since = 0;
+        }
+        return live;
+    }
+};
 // Gaze aim for vehicles ([Vehicles] EyeAim): the head's aim turned toward the gaze.
 // Both are directions in one space; the result keeps the gaze when it is plausible
 // for that head and is the head's forward otherwise. Unit length.
