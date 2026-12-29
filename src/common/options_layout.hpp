@@ -6,8 +6,8 @@
 #include <cmath>
 
 namespace ss2vr::options_layout {
-constexpr unsigned MaxRows = 10;
-constexpr float TitleBottom = .09f, TabTop = .10f, TabBottom = .17f, RowsTop = .19f, RowHeight = .058f,
+constexpr unsigned MaxRows = 11;
+constexpr float TitleBottom = .09f, TabTop = .10f, TabBottom = .17f, RowsTop = .19f, RowHeight = .053f,
                 HelpTop = .785f, HelpBottom = .865f, FooterTop = .885f, FooterBottom = .965f;
 constexpr float Margin = .03f, ValueLeft = .52f, ArrowWidth = .07f;
 constexpr float ResetLeft = .03f, ResetRight = .30f, CloseLeft = .78f, CloseRight = .97f;

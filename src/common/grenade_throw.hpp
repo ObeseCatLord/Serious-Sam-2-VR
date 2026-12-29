@@ -3,8 +3,8 @@
 #include <cmath>
 #include <cstdint>
 
-// Immersive hand grenades. The grenade button puts a grenade in a hand (the game
-// passes the right one, its weapon put away meanwhile);
+// Immersive hand grenades. The grenade button puts a grenade in a hand
+// ([Grenades] LeftHand, or the hand that opened the wheel; its weapon put away meanwhile);
 // a throwing motion of that hand (fast and away from the body) releases it, and
 // it flies where the arm swung, or to the other hand's laser when that points the
 // same way (swingTowards). Pressing the button again
@@ -29,9 +29,9 @@ struct GrenadeThrow {
 
     bool holding() const { return state != State::Idle; }
     void clear() { state = State::Idle; count = next = 0; triggerReady = byTrigger = false; }
-    // The grenade button: take a grenade into `offHand`, or put it away.
-    void press(unsigned offHand) {
-        if (state == State::Idle) { state = State::Held; hand = offHand & 1; count = next = 0; triggerReady = byTrigger = false; }
+    // The grenade button: take a grenade into `takeHand`, or put it away.
+    void press(unsigned takeHand) {
+        if (state == State::Idle) { state = State::Held; hand = takeHand & 1; count = next = 0; triggerReady = byTrigger = false; }
         else if (state == State::Held) clear();
     }
     // The hand's velocity over the last Window, from the recorded samples.

@@ -1287,16 +1287,24 @@ void reportDiagnostics() noexcept {
     unsigned negotiated = 0;
     for (const auto &peer : peers) negotiated += peer.validation.serverNonce != 0;
     const auto &r = lastRelayPose;
-    log("Multiplayer %s: in hello=%u pose=%u voice=%u ack=%u relay=%u voiceRelay=%u out hello=%u pose=%u voice=%u "
+    char line[512];
+    std::snprintf(line, sizeof line, "Multiplayer %s: in hello=%u pose=%u voice=%u ack=%u relay=%u voiceRelay=%u out hello=%u pose=%u voice=%u "
         "peers=%u negotiated=%d relayAvatar=%08x head=%.2f,%.2f,%.2f grip0=%.2f,%.2f,%.2f grip1=%.2f,%.2f,%.2f",
         isSrv ? "server" : "client", seenHello.load(), seenPose.load(), seenVoice.load(), seenAck.load(), seenRelay.load(),
         seenVoiceRelay.load(), sentHello.load(), sentPose.load(), sentVoice.load(), negotiated, int(local.serverNonce != 0),
         lastRelayAvatar, double(r.head.p.x), double(r.head.p.y), double(r.head.p.z), double(r.grip[0].p.x),
         double(r.grip[0].p.y), double(r.grip[0].p.z), double(r.grip[1].p.x), double(r.grip[1].p.y), double(r.grip[1].p.z));
-    if (const uint64_t worst = worstPoseGap.exchange(0); isSrv && (worst || refusedPose.load()))
+    // An idle server repeats nothing: its log grew 100 MB of the same line.
+    static char shown[512];
+    if (std::strcmp(shown, line)) { std::memcpy(shown, line, sizeof shown); log("%s", line); }
+    static unsigned refusedShown = 0;
+    const unsigned refused = refusedPose.load();
+    if (const uint64_t worst = worstPoseGap.exchange(0); isSrv && (worst || refused != refusedShown)) {
+        refusedShown = refused;
         log("Multiplayer server input: gaps over100ms=%u overAuthority=%u worst=%llums (authority %llums) refused=%u "
             "presses served=%u acks=%u", poseGapsOver100.load(), poseGapsOverAuthority.load(), (unsigned long long)worst,
-            (unsigned long long)network::AuthorityPoseAgeMs, refusedPose.load(), servedPresses.load(), sentAcks.load());
+            (unsigned long long)network::AuthorityPoseAgeMs, refused, servedPresses.load(), sentAcks.load());
+    }
     if (isCli && sentPose.load())
         log("Multiplayer client input: stream rate=%uHz (upload limit %d) presses counted=%u", network::inputStreamHz(
             poseStreamHz.load(), clientUploadLimit ? *clientUploadLimit : 0), clientUploadLimit ? int(*clientUploadLimit) : -1,

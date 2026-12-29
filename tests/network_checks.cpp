@@ -450,7 +450,7 @@ static void captureBootstrapChecks() {
     }
 }
 static void rawCaptureChecks() {
-    static_assert(WireVersion == 11);
+    static_assert(WireVersion == 13);
     for (unsigned active = 0; active < 2; ++active) {
         auto packet = validPose();
         packet.validMask = uint8_t(1u | (2u << active));
@@ -857,6 +857,35 @@ int main() {
                       decoded.pose.grenadeFrom.x == -51 && decoded.pose.grenadeDirection.y == .6f && decoded.pose.carrySerial == 7,
                   "a carried throw and a grenade throw round trip");
             check(thrown.size() + 2 + 30 <= InputPoseWireBytes + ThrowExtraWireBytes, "a throw costs little while it repeats");
+            auto ride = m; // Wire 12: a riding client's laser end.
+            ride.throwMask = RideAim;
+            ride.rideTarget = {22.5f, 4.5f, -125.5f};
+            const auto rode = encodePose(ride);
+            check(parse(rode, decoded) == ParseResult::Valid && decoded.pose.throwMask == RideAim &&
+                      decoded.pose.rideTarget.x == 22.5f && decoded.pose.rideTarget.z == -125.5f,
+                  "a ride's aim point round trips");
+            check(rode.size() + 2 + 30 <= InputPoseWireBytes, "a ride's aim point fits the stream budget");
+            auto seated = m; // Wire 13: the client's Instant rides option, no payload.
+            seated.throwMask = SkipRideAnimation;
+            const auto skipped = encodePose(seated);
+            check(parse(skipped, decoded) == ParseResult::Valid && decoded.pose.throwMask == SkipRideAnimation &&
+                      skipped.size() == encodePose(m).size(), "the instant rides wish round trips and costs nothing");
+            seated.throwMask = 16;
+            check(!validatePose(seated), "an unknown throw bit is refused");
+            Vec3 to;
+            const Vec3 muzzle{12.5f, 1.75f, -92}, look{.24f, .11f, -.965f};
+            check(rideAimDirection(ride, muzzle, look, .5f, to) && std::abs(muzzle.x + to.x / to.z * -33.5f - 22.5f) < .01f &&
+                      std::abs(dot(to, to) - 1) < 1e-4f,
+                  "the shot meets the laser's end from the muzzle");
+            check(!rideAimDirection(ride, muzzle, {0, 0, 1}, .5f, to), "an aim point behind the look is ignored");
+            check(!rideAimDirection(ride, {22.5f, 4.5f, -123}, look, .5f, to), "an aim point on the ride itself is ignored");
+            check(!rideAimDirection(m, muzzle, look, .5f, to), "no aim point, no direction");
+            auto badRide = ride;
+            badRide.rideTarget.y = std::numeric_limits<float>::infinity();
+            check(!validatePose(badRide), "a ride's aim point must be finite");
+            badRide = ride;
+            badRide.throwMask = 0;
+            check(!validatePose(badRide), "an aim point without its flag is refused");
             auto badThrow = t;
             badThrow.throwVelocity.x = 61;
             check(!validatePose(badThrow), "a throw over the wire cap is refused");

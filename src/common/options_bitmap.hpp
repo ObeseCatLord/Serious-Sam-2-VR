@@ -121,6 +121,11 @@ struct OptionsBitmap {
               const options_layout::Focus &focus, const options_layout::Hit &hover) {
         namespace L = options_layout;
         using L::Target;
+        static_assert([] {
+            for (unsigned p = 0; p < options_model::OptionsPageCount; ++p)
+                if (options_model::OptionsPageStart[p + 1] - options_model::OptionsPageStart[p] > L::MaxRows) return false;
+            return true;
+        }(), "an options page has more rows than the panel shows");
         const unsigned count = unsigned(std::min<size_t>(rows.size(), L::MaxRows));
         const LONG W = LONG(width), H = LONG(height);
         box({0, 0, W, H}, RGB(16, 20, 26));

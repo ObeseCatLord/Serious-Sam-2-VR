@@ -1,4 +1,5 @@
 #include "common/grenade_throw.hpp"
+#include "common/ride_hand.hpp"
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -8,6 +9,22 @@ static bool near(Vec3 a, Vec3 b, float e = 1e-3f) {
 }
 int main() {
     const Vec3 forward{0, 0, -1};
+    {
+        // A dinosaur's aiming hand: the one firing alone, if tracked, until the other fires alone.
+        RideHand r;
+        const bool none[2]{}, left[2]{true, false}, right[2]{false, true}, both[2]{true, true};
+        assert(r.hand == 1 && !r.update(right, both, 10) && !r.update(left, right, 20) && r.hand == 1);
+        assert(r.update(left, both, 30) && r.hand == 0 && r.since == 30);
+        assert(!r.update(none, both, 40) && !r.update(both, both, 50) && r.hand == 0 && r.since == 30);
+        assert(r.update(right, both, 60) && r.hand == 1 && r.since == 60);
+    }
+    {
+        // The left hand holds and throws the same way.
+        GrenadeThrow q;
+        q.press(0);
+        q.trigger(0, true, 10);
+        assert(q.trigger(1, true, 20) && q.hand == 0 && q.state == GrenadeThrow::State::Launching);
+    }
     {
         // Quick throw: launches at once from the given hand, and times out like a throw.
         GrenadeThrow q;

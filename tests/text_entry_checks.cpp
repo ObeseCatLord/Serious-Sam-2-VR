@@ -16,16 +16,16 @@ int main() {
     check(classifyRefusal(nullptr) == Refusal::None, "null");
 
     // Server keys.
-    check(addressKey(0x81d5a143u, 26600) == "129.213.161.67:26600", "address key");
+    check(addressKey(0xcb007143u, 26600) == "203.0.113.67:26600", "address key");
     check(addressKey(0, 26600).empty() && addressKey(0x0a000001u, 0).empty() && addressKey(1, 70000).empty(), "no key");
     check(steamKey(90071992547409920ull) == "steam:90071992547409920", "steam key");
     check(steamKey(0).empty(), "no steam key");
     check(quoteIniValue(" a\"b ") == "\" a\"b \"", "quoted");
-    check(storablePassword("sneed") && !storablePassword("") && !storablePassword("a\nb") &&
+    check(storablePassword("example") && !storablePassword("") && !storablePassword("a\nb") &&
           !storablePassword(std::string(256, 'x')), "storable");
 
     // A listed server's own address wins over the engine's (possibly stale) globals.
-    Endpoint listing{0x81d5a143u, 26600}, globals{0x645c6c52u, 26700};
+    Endpoint listing{0xcb007143u, 26600}, globals{0x645c6c52u, 26700};
     check(joinEndpoint(true, listing, globals).ip == listing.ip && joinEndpoint(true, listing, globals).port == 26600, "listed");
     check(joinEndpoint(false, listing, globals).ip == globals.ip, "not listed");
     check(joinEndpoint(true, Endpoint{}, globals).port == 26700, "listed without address");

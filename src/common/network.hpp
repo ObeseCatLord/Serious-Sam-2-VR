@@ -16,7 +16,7 @@ namespace ss2vr::network {
 
 constexpr std::string_view CarrierTag = "~SS2VR1~";
 constexpr size_t MaxCarrierAscii = 512;
-constexpr uint8_t WireVersion = 11;
+constexpr uint8_t WireVersion = 13;
 constexpr uint8_t HandMask = 0x03;
 constexpr uint8_t PoseValidMask = 0x07; // bit 0: head, bits 1/2: left/right grip.
 // Presentation and gesture freshness: a remote body or a gesture observation
@@ -137,7 +137,12 @@ enum MonkeMask : uint8_t { MonkeHold = 1, MonkeFling = 2 };
 // ThrowCarried: the carried prop leaves with throwVelocity (world, m/s).
 // ThrowGrenade: the native grenade throw starts at grenadeFrom (world metres)
 // along grenadeDirection (unit), which the authority's avatar cannot know.
-enum ThrowMask : uint8_t { ThrowCarried = 1, ThrowGrenade = 2 };
+// RideAim (wire 12): where a riding client's laser rests (rideTarget, world
+// metres). The replicated look is only an angle from the ride's eye; the shot
+// leaves the muzzle beside it and has to meet the laser's end.
+// SkipRideAnimation (wire 13): the client's Instant rides option; the server owns
+// the enter and exit sequence and skips it for that client. No payload.
+enum ThrowMask : uint8_t { ThrowCarried = 1, ThrowGrenade = 2, RideAim = 4, SkipRideAnimation = 8 };
 constexpr float ThrowWireMaxSpeed = 60;     // m/s: anything faster is malformed.
 constexpr unsigned ThrowExtraWireBytes = 60; // Over InputPoseWireBytes at most, only while a throw repeats.
 constexpr uint64_t GrenadePressMs = 200;    // A client's throw command is held this long.
@@ -204,7 +209,18 @@ struct PosePacket {
     uint8_t throwMask = 0;
     uint16_t throwSerial = 0, grenadeSerial = 0;
     Vec3 throwVelocity{}, grenadeFrom{}, grenadeDirection{};
+    Vec3 rideTarget{}; // Wire 12: see RideAim.
 };
+// The direction from a muzzle to that laser end, when it lies ahead of the look the
+// server itself has (at least `cosine` of it) and not on the ride's own body.
+inline bool rideAimDirection(const PosePacket &p, Vec3 from, Vec3 look, float cosine, Vec3 &out) {
+    if (!(p.throwMask & RideAim)) return false;
+    const Vec3 d = p.rideTarget - from;
+    const float n = std::sqrt(dot(d, d));
+    if (!std::isfinite(n) || n <= 4 || !(dot(d, look) > cosine * n)) return false;
+    out = d * (1 / n);
+    return true;
+}
 inline bool monkeSpeedValid(Vec3 v) {
     return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z) &&
            v.x * v.x + v.y * v.y + v.z * v.z <= MonkeWireMaxSpeed * MonkeWireMaxSpeed;
@@ -428,7 +444,8 @@ inline bool validatePose(PosePacket &p) {
                std::abs(v.y) <= limit && std::abs(v.z) <= limit;
     };
     const auto none = [](Vec3 v) { return !v.x && !v.y && !v.z; };
-    if ((p.throwMask & ~(ThrowCarried | ThrowGrenade)) ||
+    if ((p.throwMask & ~(ThrowCarried | ThrowGrenade | RideAim | SkipRideAnimation)) ||
+        ((p.throwMask & RideAim) ? !within(p.rideTarget, CarryWireMaxCoordinate) : !none(p.rideTarget)) ||
         ((p.throwMask & ThrowCarried) ? !p.throwSerial || !within(p.throwVelocity, ThrowWireMaxSpeed)
                                       : p.throwSerial || !none(p.throwVelocity)) ||
         ((p.throwMask & ThrowGrenade)
@@ -866,6 +883,7 @@ inline bool readPosePacket(Reader &r, PosePacket &p) {
     if ((p.throwMask & ThrowGrenade) &&
         !(r.u16(p.grenadeSerial) && vector(p.grenadeFrom) && vector(p.grenadeDirection)))
         return false;
+    if ((p.throwMask & RideAim) && !vector(p.rideTarget)) return false;
     return true;
 }
 inline void writePosePacket(std::vector<uint8_t> &out, const PosePacket &p) {
@@ -923,6 +941,7 @@ inline void writePosePacket(std::vector<uint8_t> &out, const PosePacket &p) {
     put8(out, p.throwMask);
     if (p.throwMask & ThrowCarried) { put16(out, p.throwSerial); vector(p.throwVelocity); }
     if (p.throwMask & ThrowGrenade) { put16(out, p.grenadeSerial); vector(p.grenadeFrom); vector(p.grenadeDirection); }
+    if (p.throwMask & RideAim) vector(p.rideTarget);
 }
 inline const char Base64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 inline int base64Value(char c) {

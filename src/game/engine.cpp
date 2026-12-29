@@ -10,9 +10,11 @@
 #include "common/two_hand.hpp"
 #include "common/grenade_throw.hpp"
 #include "common/carry_throw.hpp"
+#include "common/ride_hand.hpp"
 #include "common/video_choices.hpp"
 #include "common/throw_velocity.hpp"
 #include "common/bomb_fuse.hpp"
+#include "common/server_watchdog.hpp"
 #include "common/controls.hpp"
 #include "common/bindings.hpp"
 #include "common/session_focus.hpp"
@@ -774,6 +776,7 @@ static void pollSettingsFile() {
     settings.laserDistance = fresh.laserDistance;
     settings.ammoScreens = fresh.ammoScreens;
     settings.quickGrenade = fresh.quickGrenade;
+    settings.leftGrenade = fresh.leftGrenade;
     settings.scopeZoomByEye = fresh.scopeZoomByEye;
     settings.throwStrength = fresh.throwStrength;
     settings.snapTurn = fresh.snapTurn;
@@ -842,6 +845,7 @@ static void requestWheelAction(WheelBubble action) {
     wheelRequests[uint32_t(action)].store(GetTickCount64(), std::memory_order_relaxed);
     log("Weapon wheel requested %s", names[uint32_t(action)]);
 }
+static unsigned wheelGrenadeHand = 1; // Game thread: the wheel whose grenade bubble was chosen.
 static bool takeWheelRequest(WheelBubble action, uint64_t now) {
     if (action == WheelBubble::None) return false;
     const uint64_t tick = wheelRequests[uint32_t(action)].exchange(0, std::memory_order_relaxed);
@@ -889,6 +893,7 @@ static bool turnLatched = false;
 static int pendingSelection[2]{-1, -1};
 static uint64_t selectionTick[2]{}, physicalSequence = 0;
 static bool physicalDown[2]{};
+static int fuseFireSlot = -1; // Native slot of a bomb its lighter is firing (the other hand's trigger), or -1.
 static uint32_t releasedSerial[2]{};
 static uint32_t zoomReleasedSerial[2]{}, primaryInputGeneration[2]{};
 static void *sniperVtable = nullptr;
@@ -1190,8 +1195,8 @@ static bool rideOfClass(const RiderIdentity &rider, const uintptr_t *tables, uns
 }
 static bool aircraftRide(const RiderIdentity &rider) { return rideOfClass(rider, aircraftVtables, 3); }
 static bool ballRide(const RiderIdentity &rider) { return rider.seated() && rideOfClass(rider, ballVtables, 2); }
-// Dinosaurs (legged rides) aim where the right hand points ([Rides]
-// HandAimCreatures): a laser from the hand shows where shots land. Their body
+// Dinosaurs (legged rides) aim where the hand that fires points ([Rides]
+// HandAimCreatures, creatureHand): a laser from the hand shows where shots land. Their body
 // turns to the aim, so, as in the ball, the view keeps its own heading (the
 // right stick turns it) and the left stick walks where you face.
 static bool creatureAimRide(const RiderIdentity &rider) {
@@ -1200,6 +1205,9 @@ static bool creatureAimRide(const RiderIdentity &rider) {
     return settings.creatureHandAim && rider.seated() &&
            (rideOfClass(rider, dinoVtables, 2) || (labAny && !rideOfClass(rider, ballVtables, 2)));
 }
+// The hand that aims a dinosaur: the last whose trigger fired it (RideHand).
+static std::atomic<unsigned> creatureHand{1};
+static std::atomic<uint64_t> creatureHandSince{0};
 // The ball's centre: its placement (GetAbsPlacement, vtable +0x54; the ball's
 // override, Sam2Game 0x15aca0, reads its body entity's).
 static bool ballCentre(const RiderIdentity &rider, Vec3 &out) {
@@ -2176,11 +2184,42 @@ static void advertisePassword() {
         log("Steam server listing: password %s", locked ? "required" : "not required");
     }
 }
+// The dedicated server ends itself when its main loop is frozen, so that whatever
+// runs it (a container's restart policy, a service) can start it again.
+static std::atomic<uint32_t> serverLoopSteps{0};
+static void serverLoopStep() {
+    if (!++serverLoopSteps) serverLoopSteps = 1; // 0: not yet running.
+    // Lab (SS2VR_LAB_SERVER_HANG=<seconds>): freeze the main loop.
+    static const char *hang = std::getenv("SS2VR_LAB_SERVER_HANG");
+    static const uint64_t at = hang ? GetTickCount64() + uint64_t(std::atoi(hang)) * 1000 : 0;
+    if (at && GetTickCount64() >= at) {
+        log("Lab server loop frozen");
+        for (;;) YieldProcessor();
+    }
+}
+static DWORD WINAPI serverFrozenNote(void *) {
+    log("Server main loop frozen: ending the process so it can be restarted");
+    return 0;
+}
+static DWORD WINAPI serverWatchdog(void *) {
+    ServerWatchdog dog;
+    do Sleep(ServerWatchdog::CheckMs);
+    while (!dog.frozen(serverLoopSteps));
+    // Its own thread: the frozen loop may hold the log's lock.
+    if (HANDLE thread = CreateThread(nullptr, 0, serverFrozenNote, nullptr, 0, nullptr)) {
+        WaitForSingleObject(thread, 2000);
+        CloseHandle(thread);
+    }
+    TerminateProcess(GetCurrentProcess(), 1);
+    return 0;
+}
 static void __fastcall steamStep(void *self, void *) {
+    serverLoopStep();
     originalSteamStep(self);
     advertisePassword();
 }
 static void __fastcall serverNetStep(void *self, void *) {
+    serverLoopStep();
     originalServerNetStep(self);
     advertisePassword();
 }
@@ -2586,9 +2625,20 @@ static void updateClientCarry(void *player, const Snapshot &s, const bool gripDo
     else if (carrying && onFoot) sendClientThrow(player, clientReleaseVelocity(player, s), "grip");
     c = {}; // The request clears from the stream: the server drops the prop.
 }
-static void fillCarryPose(network::PosePacket &packet) {
+static bool rideAimPoint(const Snapshot &s, Vec3 &out);
+// Lab (SS2VR_LAB_NO_INSTANT=1): the native animated transitions.
+static bool labNoInstantRides() {
+    static const bool off = [] { wchar_t v[2]{}; return GetEnvironmentVariableW(L"SS2VR_LAB_NO_INSTANT", v, 2) == 1 && v[0] == L'1'; }();
+    return off;
+}
+static void fillCarryPose(const Snapshot &s, network::PosePacket &packet) {
     if (!multiplayer::remoteClient()) return;
     fillThrowPose(packet);
+    if (Vec3 target; rideAimPoint(s, target)) {
+        packet.throwMask |= network::RideAim;
+        packet.rideTarget = target;
+    }
+    if (settings.instantRides && !labNoInstantRides()) packet.throwMask |= network::SkipRideAnimation;
     packet.carrySerial = clientCarrySerial;
     const auto &c = clientCarry;
     if (c.hand < 0 || c.hand > 1 || !finite(Pose{{}, c.target})) return;
@@ -3674,6 +3724,7 @@ static void update(void *p) {
         if(ui.open && !wheels[h].keepMoving) s.wheelMoveMask |= 1u << h;
         ui.hover = wheels[h].hover;
         publishWheelPresentation(unsigned(h), wheels[h]);
+        if (wheels[h].action == WheelBubble::Grenade) wheelGrenadeHand = unsigned(h);
         requestWheelAction(wheels[h].action);
         const bool fireAllowed = rider.seated() || (rider.handheld() && wheelAllowed &&
             !wheels[h].open && pendingSelection[h] < 0 && weapon != nullptr);
@@ -3862,6 +3913,15 @@ static void update(void *p) {
             s.fire[m] = false;
         }
     updateCarryThrow(p, input, enabled && !resettingControls && rider.handheld());
+    if (creatureAimRide(rider)) {
+        static RideHand aimHand;
+        const bool tracked[2]{controllerTracked(input, 0), controllerTracked(input, 1)};
+        if (aimHand.update(s.fire, tracked, GetTickCount64())) {
+            creatureHandSince = aimHand.since;
+            creatureHand = aimHand.hand;
+            log("Creature aim hand=%u", aimHand.hand);
+        }
+    }
     // The hand holding a grenade has put its weapon away: it does not fire.
     for (unsigned n = 0; n < 2 && grenadeThrow.blocksFire(); ++n)
         if (mountHand(s, n) == grenadeThrow.hand) s.fire[n] = false;
@@ -3874,6 +3934,7 @@ static void update(void *p) {
         for (unsigned n = 0; n < 2; ++n)
             if (void *w = s.handle[n] && rider.handheld() && !aliased(s) ? resolve(s.handle[n]) : nullptr)
                 if (primaryField(w, 0xb4) == 11) bombSlot = int(n);
+        fuseFireSlot = -1;
         if (bombSlot < 0 || !enabled || resettingControls || grenadeThrow.holding()) fuse.clear();
         else {
             const unsigned bombHand = mountHand(s, unsigned(bombSlot)), lighter = 1 - bombHand;
@@ -3886,8 +3947,10 @@ static void update(void *p) {
             const bool tracked = controllerTracked(input, 0) && controllerTracked(input, 1) && input.handValid[lighter];
             const bool wasFiring = fuse.firing;
             if (fuse.update(tracked, input.trigger[lighter], weaponTracking(input, lighter), weaponTracking(input, bombHand),
-                            GetTickCount64()))
+                            GetTickCount64())) {
                 s.fire[bombSlot] = true;
+                fuseFireSlot = bombSlot;
+            }
             if (fuse.firing && !wasFiring) log("Bomb fuse lit by hand=%u", lighter);
         }
     }
@@ -4263,28 +4326,29 @@ static void update(void *p) {
         }
     }
     {
-        // The grenade action takes a grenade into the right hand (its weapon is
+        // The grenade action takes a grenade into its hand (whose weapon is
         // put away meanwhile) or puts it away; a throwing motion of that hand
-        // throws it where the arm swung or the left hand aims (the native throw,
+        // throws it where the arm swung or the other hand aims (the native throw,
         // plcmdTertFire, aimed by grenadeAim), its trigger at where it points. On
         // release of the button.
         static bool previousButton = false, armed = false;
         const bool button = enabled && !resettingControls && rider.handheld() && (contextualButtons & Button::Grenade);
         if (button && !previousButton) armed = true;
         if (recenterHeld(input) || !enabled) armed = false;
-        const bool pressed = (!button && previousButton && armed) ||
-            (enabled && !resettingControls && rider.handheld() && takeWheelRequest(WheelBubble::Grenade, GetTickCount64()));
+        const bool bubble = enabled && !resettingControls && rider.handheld() &&
+            takeWheelRequest(WheelBubble::Grenade, GetTickCount64());
+        const bool pressed = (!button && previousButton && armed) || bubble;
         if (!button) armed = false;
         previousButton = button;
-        constexpr unsigned offHand = 1; // The right hand throws; the left aims.
+        const unsigned takeHand = bubble ? wheelGrenadeHand : settings.leftGrenade ? 0u : 1u;
         const int32_t grenades = grenadesHeld(p);
         if (!enabled || resettingControls || !rider.handheld() || wheels[0].open || wheels[1].open)
             grenadeThrow.clear();
         else if (pressed && settings.quickGrenade && grenades > 0 && !grenadeThrow.holding()) {
-            grenadeThrow.launchNow(offHand, input.tickMs);
-            log("Grenade quick throw hand=%u grenades=%d", offHand, grenades);
+            grenadeThrow.launchNow(takeHand, input.tickMs);
+            log("Grenade quick throw hand=%u grenades=%d", takeHand, grenades);
         } else if (pressed && !settings.quickGrenade && (grenades > 0 || grenadeThrow.holding()))
-            grenadeThrow.press(offHand);
+            grenadeThrow.press(takeHand);
         if (grenadeTaken.exchange(false)) grenadeThrow.thrown();
         const unsigned g = grenadeThrow.hand;
         if (grenadeThrow.trigger(input.trigger[g], controllerTracked(input, g) && primaryActionEligible(input, g), input.tickMs))
@@ -4359,6 +4423,13 @@ static void update(void *p) {
                 packet.primaryNeutralSampleMask |= uint8_t(1u << n);
             if (physicalDown[h])
                 packet.physicalDownMask |= uint8_t(1u << n);
+            if (int(n) == fuseFireSlot && valid) {
+                // The lighter fires the bomb while the bomb hand's own trigger is up:
+                // to the server (and this client's own admission) that is a press.
+                packet.physicalDownMask |= uint8_t(1u << n);
+                packet.primaryNeutralSampleMask &= uint8_t(~(1u << n));
+                packet.fireMask |= uint8_t(1u << n);
+            }
             if (s.fire[n] && physicalDown[h] && valid) // Fire flags are already slot indexed.
                 packet.fireMask |= uint8_t(1u << n);
             if (!valid || s.ui.wheel[h].open || pendingSelection[h] >= 0 || recenterHeld(input))
@@ -4396,7 +4467,7 @@ static void update(void *p) {
                     packet.requestedWeapon[0] != lastNetworkPose.requestedWeapon[0] ||
                     packet.requestedWeapon[1] != lastNetworkPose.requestedWeapon[1];
         fillMonkePose(packet);
-        fillCarryPose(packet);
+        fillCarryPose(s, packet);
         if (multiplayer::submit(p, packet, edge, capture))
             lastNetworkPose = packet;
         for (unsigned h = 0; h < 2; ++h) {
@@ -6549,6 +6620,7 @@ static std::array<CarryRemote, 18> carryRemotes; // Simulation thread only.
 // whose centre lies at the requested point is taken: one prop per player, as the
 // stock carry, and a new take at most every 250 ms.
 static constexpr float CarryRequestReach = GripPointReach + 1.f, CarryRequestMatch = 1.f;
+static void labServerRide(void *p);
 static void carryServerStep(void *p) {
     // Lab (SS2VR_LAB_SERVER_GRENADES=<n>, the dedicated test server): each player's hand grenades, once.
     static const int labGrenades = [] { const char *v = std::getenv("SS2VR_LAB_SERVER_GRENADES"); return v ? std::atoi(v) : 0; }();
@@ -6558,6 +6630,44 @@ static void carryServerStep(void *p) {
         reinterpret_cast<int32_t *>(static_cast<uint8_t *>(p) + 0x8f8 + 0x14)[HandGrenadeAmmo] = labGrenades;
         log("Lab server grenades %d", labGrenades);
     }
+    // Lab (SS2VR_LAB_SERVER_WEAPONS=1): every weapon and ammunition, once per VR client.
+    static const bool labWeapons = std::getenv("SS2VR_LAB_SERVER_WEAPONS") != nullptr;
+    static void *labArmed = nullptr;
+    if (labWeapons && p && labArmed != p && isAlive(p) && multiplayer::authority(p).negotiated) { // Only a VR client.
+        static const auto giveAll = loadProc<void(__thiscall *)(void *, int)>(GetModuleHandleW(L"Sam2Game.dll"),
+                                                                              "?OnGiveAll@CPlayerPuppetEntity@SeriousEngine@@QAEXH@Z");
+        labArmed = p;
+        if (giveAll) giveAll(p, 1);
+        *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(p) + 0x904) |= 1u << 11; // That leaves out the serious bomb.
+        for (int type = 0; type < 12; ++type)
+            reinterpret_cast<int32_t *>(static_cast<uint8_t *>(p) + 0x8f8 + 0x14)[type] = 50;
+        log("Lab server weapons given=%d", int(giveAll != nullptr));
+    }
+    // SS2VR_LAB_SERVER_WEAPONS=<id,id,...>: then each of them in the left and the right
+    // hand for 6 s, from 12 s after the player arrived.
+    if (labWeapons && p && labArmed == p && isAlive(p) && multiplayer::authority(p).valid) {
+        static const std::vector<int> ids = [] {
+            std::vector<int> out;
+            for (const char *at = std::getenv("SS2VR_LAB_SERVER_WEAPONS"); *at;) {
+                out.push_back(std::atoi(at));
+                while (*at && *at != ',') ++at;
+                if (*at == ',') ++at;
+            }
+            return out;
+        }();
+        static uint64_t next = GetTickCount64() + 12000;
+        static size_t step = 0;
+        if (ids.size() > 1 && step < ids.size() * 2 && GetTickCount64() >= next && canChange(p, int(step & 1))) {
+            const int id = ids[step / 2], hand = int(step & 1);
+            next = GetTickCount64() + 6000;
+            ++step;
+            log("Lab server weapon id=%d hand=%d", id, hand);
+            setWeapon(p, id, hand, 1);
+        }
+    }
+    // Lab (SS2VR_LAB_RIDE + SS2VR_LAB_CHAPTER on the test server): starts the chapter
+    // for the first player, then puts them beside the ride.
+    if (labRideKind() >= 2 && p && multiplayer::server() && !local(p) && isAlive(p) && nativeTeleport) labServerRide(p);
     if (!multiplayer::server() || local(p) || !hullsInRange || !hullOwner || !hullBody || !deleteArray ||
         !preDeleteArray || !postDeleteArray)
         return;
@@ -6577,7 +6687,7 @@ static void carryServerStep(void *p) {
             break;
         }
     if (!r) {
-        if (!pose.carryMask && !pose.throwMask) return;
+        if (!pose.carryMask && !(pose.throwMask & (network::ThrowCarried | network::ThrowGrenade))) return;
         for (auto &entry : carryRemotes)
             if (!entry.avatar || !resolve(entry.avatar)) {
                 entry = {sample.avatar, sample.incarnation, uint16_t(pose.carrySerial - 1),
@@ -7459,6 +7569,49 @@ void setSinglePassWorld(bool on, const Request *real) noexcept {
     if (singlePassRealValid) singlePassReal = *real;
 }
 static uintptr_t viewRayCameraReturn = 0; // CPlayerBrainEntity's view ray search (usable objects, auto-aim).
+// Where a co-op VR client on foot looks. The server decides what its Use acts on,
+// and its avatar there keeps the native look, which a headset does not turn.
+static bool authorityHead(void *p, Pose &out) {
+    // Lab (SS2VR_LAB_NATIVE_USE=1): the native look, as before.
+    static const bool native = std::getenv("SS2VR_LAB_NATIVE_USE") != nullptr;
+    if (native || !p || !multiplayer::server() || local(p)) return false;
+    const auto sample = multiplayer::authority(p);
+    RiderIdentity rider;
+    Pose body;
+    if (!sample.negotiated || !sample.valid || !(sample.pose.validMask & 1) || !readNativeRider(p, rider) ||
+        !rider.handheld() || !bodyAnchor(p, body))
+        return false;
+    const Pose head = compose(body, sample.pose.head);
+    if (!finite(head)) return false;
+    out = head;
+    return true;
+}
+// The dedicated server draws nothing: only the search for what Use acts on.
+static Pose *__fastcall serverCamera(void *p, void *, Pose *out) {
+#ifdef _MSC_VER
+    const auto caller = reinterpret_cast<uintptr_t>(_ReturnAddress());
+#else
+    const auto caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+#endif
+    originalCamera(p, out);
+    if (!caller || caller != viewRayCameraReturn) return out;
+    const Pose flat = *out;
+    const bool head = authorityHead(p, *out);
+    // Lab (SS2VR_LAB_USE_TRACE=1): what the ray before this one found (brain +0x1f4).
+    static const bool trace = std::getenv("SS2VR_LAB_USE_TRACE") != nullptr;
+    static uint64_t last = 0;
+    static uint32_t shown = ~0u;
+    void *brain = trace ? resolve(primaryField(p, 0x38c)) : nullptr;
+    const uint32_t usable = brain ? primaryField(brain, 0x1f4) : 0;
+    if (trace && (usable != shown || GetTickCount64() - last > 2000)) {
+        shown = usable;
+        last = GetTickCount64();
+        const Vec3 a = rotate(normalize(out->q), Vec3{0, 0, -1}), b = rotate(normalize(flat.q), Vec3{0, 0, -1});
+        log("Lab server use head=%d target=%08x from=%.2f,%.2f,%.2f dir=%.2f,%.2f,%.2f flat=%.2f,%.2f,%.2f", int(head), usable,
+            out->p.x, out->p.y, out->p.z, a.x, a.y, a.z, b.x, b.y, b.z);
+    }
+    return out;
+}
 static Pose *__fastcall camera(void *p, void *, Pose *out) {
 #ifdef _MSC_VER
     const auto caller = reinterpret_cast<uintptr_t>(_ReturnAddress());
@@ -7650,9 +7803,10 @@ static FireProjectile originalFireProjectile = nullptr;
 static bool creatureShotDirection(const Snapshot &s, Vec3 from, Vec3 &out) {
     Pose body;
     if (!creatureAimRide(s.rider) || !fresh(s.input) || !trackingAnchor(s.player, body)) return false;
-    const bool hand = controllerTracked(s.input, 1);
+    const unsigned h = creatureHand.load();
+    const bool hand = controllerTracked(s.input, h);
     if (!hand && !s.input.headValid) return false;
-    const Pose aim = hand ? worldHandTracking(body, s.origin, s.turn, s.input.head, s.input.hand[1])
+    const Pose aim = hand ? worldHandTracking(body, s.origin, s.turn, s.input.head, s.input.hand[h])
                           : worldHeadTracking(body, s.origin, s.turn, s.input.head);
     if (!finite(aim)) return false;
     const Vec3 ray = rotate(normalize(aim.q), Vec3{0, 0, -1});
@@ -7661,7 +7815,7 @@ static bool creatureShotDirection(const Snapshot &s, Vec3 from, Vec3 &out) {
     ReleaseSRWLockShared(&laserLock);
     const uint64_t now = GetTickCount64();
     const bool dot3 = hand && beam.valid && beam.kind == LaserSourceKind::Vehicle && beam.weapon == s.rider.ride &&
-        beam.owner == s.playerHandle && now >= beam.tickMs && now - beam.tickMs < 250;
+        beam.owner == s.playerHandle && now >= beam.tickMs && now - beam.tickMs < 250 && beam.tickMs > creatureHandSince.load();
     // A dot nearer than the mount's own head is no target: shoot along the hand.
     for (const Vec3 target : {dot3 ? beam.end : aim.p + ray * 60, aim.p + ray * 60}) {
         const Vec3 d = target - from;
@@ -7671,6 +7825,30 @@ static bool creatureShotDirection(const Snapshot &s, Vec3 from, Vec3 &out) {
     return false;
 }
 static bool rideLookDirection(void *ride, Vec3 &out);
+// Where this player's ride laser rests (a dinosaur's without one: far along the
+// hand), for a co-op server, whose shot leaves the muzzle (network::RideAim).
+static bool rideAimPoint(const Snapshot &s, Vec3 &out) {
+    if (!s.rider.seated() || !vrSession(s) || !fresh(s.input) || !resolve) return false;
+    const bool creature = creatureAimRide(s.rider);
+    Vec3 look;
+    if (!creature && !rideLookDirection(resolve(s.rider.ride), look)) return false;
+    AcquireSRWLockShared(&laserLock);
+    const LaserAim beam = laserAim[1];
+    ReleaseSRWLockShared(&laserLock);
+    const uint64_t now = GetTickCount64();
+    if (beam.valid && beam.kind == LaserSourceKind::Vehicle && beam.weapon == s.rider.ride && beam.owner == s.playerHandle &&
+        now >= beam.tickMs && now - beam.tickMs < 250 && (!creature || beam.tickMs > creatureHandSince.load()))
+        out = beam.end;
+    else {
+        Pose body;
+        const unsigned h = creatureHand.load();
+        if (!creature || !controllerTracked(s.input, h) || !trackingAnchor(s.player, body)) return false;
+        const Pose aim = worldHandTracking(body, s.origin, s.turn, s.input.head, s.input.hand[h]);
+        if (!finite(aim)) return false;
+        out = aim.p + rotate(normalize(aim.q), Vec3{0, 0, -1}) * 60;
+    }
+    return finite(Pose{{0, 0, 0, 1}, out});
+}
 // The shot of a ride a VR player drives, from `from`: this player's, or on the
 // server a co-op client's.
 static bool rideShotDirection(const Snapshot &s, void *ride, uint32_t handle, Vec3 from, Vec3 &out) {
@@ -7701,7 +7879,12 @@ static bool rideShotDirection(const Snapshot &s, void *ride, uint32_t handle, Ve
     void *driver = resolve(primaryField(brain, 0x28));
     if (!driver || driver == ride || local(driver)) return false; // On foot the player is no ride.
     const auto sample = multiplayer::authority(driver);
-    return sample.negotiated && sample.valid && rideLookDirection(ride, out);
+    Vec3 look;
+    if (!sample.negotiated || !sample.valid || !rideLookDirection(ride, look)) return false;
+    const auto vtable = *static_cast<uintptr_t *>(ride);
+    const bool creature = vtable == dinoVtables[0] || vtable == dinoVtables[1];
+    if (!network::rideAimDirection(sample.pose, from, look, creature ? .5f : .98f, out)) out = look;
+    return true;
 }
 static void __fastcall fireProjectile(void *shooter, void *, void *params, float a, float b) {
     const auto s = copySnapshot();
@@ -7841,6 +8024,39 @@ static bool labPlacement(void *puppet, Pose &out) {
     reinterpret_cast<AbsPlacement>(table[0x54 / 4])(puppet, &out);
     return finite(out);
 }
+static void labServerRide(void *p) {
+    static uint64_t joined = 0;
+    static int stage = 0;
+    const uint64_t now = GetTickCount64();
+    if (!joined) joined = now;
+    // The client-only symbols are unset on a dedicated server.
+    if (!nativeWorldInfo)
+        nativeWorldInfo = loadProc<void *(__cdecl *)()>(GetModuleHandleW(L"Sam2Game.dll"),
+                                                        "?samGetWorldInfo@SeriousEngine@@YAPAVCWorldInfoEntity@1@XZ");
+    if (stage == 0 && now - joined > 8000) {
+        stage = 1;
+        const char *v = std::getenv("SS2VR_LAB_CHAPTER");
+        const int chapters = v ? std::atoi(v) : 0;
+        void *info = nativeWorldInfo ? nativeWorldInfo() : nullptr;
+        uint32_t handle = info ? primaryField(info, 0x24) : 0; // The first chapter.
+        void *chapter = handle ? resolve(handle) : nullptr;
+        for (int n = 1; chapter && n < chapters; ++n) {
+            handle = primaryField(chapter, 0x28);
+            chapter = handle ? resolve(handle) : nullptr;
+        }
+        const auto start = reinterpret_cast<void(__thiscall *)(void *, int)>(
+            GetProcAddress(GetModuleHandleW(L"Sam2Game.dll"), "?MarkStarted@CChapterInfoEntity@SeriousEngine@@UAEXH@Z"));
+        log("Lab server chapter %d info=%p entity=%p", chapters, info, chapter);
+        if (chapters > 0 && chapter && start) start(chapter, 0);
+    } else if (stage == 1 && now - joined > 14000) {
+        void *ride = labFindTurret();
+        Pose at{};
+        if (!ride || !labPlacement(ride, at)) return;
+        stage = 2;
+        const Pose beside{yaw(Pi / 2), at.p + Vec3{3.f, .5f, 0}};
+        log("Lab server teleport to the ride at %.2f,%.2f,%.2f result=%d", at.p.x, at.p.y, at.p.z, nativeTeleport(p, beside));
+    }
+}
 // Sample abrupt stops on the main thread once per simulation step.
 static void updateRideFeedback(const Snapshot &s) {
     static uint32_t lastRide = 0;
@@ -7916,7 +8132,9 @@ using BrainStep = void(__thiscall *)(void *);
 static BrainStep originalViewRayCasting = nullptr;
 static void __fastcall viewRayCasting(void *brain, void *) {
     originalViewRayCasting(brain);
-    if (labRideKind() < 2 || !nativeMainThread || !nativeMainThread()) return;
+    // Lab (SS2VR_LAB_USE_TRACE=1): Use picks its own target.
+    static const bool real = std::getenv("SS2VR_LAB_USE_TRACE") != nullptr;
+    if (real || labRideKind() < 2 || !nativeMainThread || !nativeMainThread()) return;
     void *ride = labFindTurret();
     const uint32_t playerHandle = primaryField(brain, 0x28);
     void *player = playerHandle ? resolve(playerHandle) : nullptr;
@@ -8012,6 +8230,7 @@ static Pose *__fastcall playerViewOrigin(void *p, void *, Pose *out, int purpose
         return out;
     }
     if (caller != boardingSeatReturn && caller != useSeatReturn) return out;
+    if (authorityHead(p, *out)) return out;
     if (labTurretMode() && nativeMainThread && nativeMainThread() && labTurretView(*out)) return out;
     const auto s = copySnapshot();
     if (p == s.player && s.rider.handheld() && nativeRiderCurrent(p, s.rider) && vrSession(s) && fresh(s.input) &&
@@ -8387,8 +8606,21 @@ static MuzzleContext muzzleContext(void *weapon, const Snapshot &s, bool explici
                 const uint64_t now = GetTickCount64();
                 const uint64_t age = now >= value.sample.receivedMs ? now - value.sample.receivedMs : 0;
                 ++(age > network::AuthorityPoseAgeMs ? authorityStale : authorityIneligible);
+                static const bool trace = std::getenv("SS2VR_LAB_SHOT_LOG") != nullptr; // Lab: why.
+                static unsigned traced = 0;
+                static int tracedId = -1;
+                const int id = int(primaryField(weapon, 0xb4));
+                if (trace && (id != tracedId || traced < 6)) {
+                    traced = id == tracedId ? traced + 1 : 0;
+                    tracedId = id;
+                    log("Lab authority refused weapon=%d handle=%08x bound=%08x,%08x held=%08x,%08x pose ids=%d,%d mask=%u blocked=%u epoch=%u,%u live=%u,%u valid=%d,%d age=%llu",
+                        id, context.handle, value.hand[0], value.hand[1], nativeHandle(player, 0), nativeHandle(player, 1),
+                        value.sample.pose.nativeWeaponId[0], value.sample.pose.nativeWeaponId[1], unsigned(value.sample.pose.validMask),
+                        unsigned(value.sample.pose.wheelOrEquipBlockedMask), value.sample.pose.intentEpoch[0], value.sample.pose.intentEpoch[1],
+                        peer.liveIntentEpoch[0], peer.liveIntentEpoch[1], int(value.sample.valid), int(peer.valid), (unsigned long long)age);
+                }
                 uint64_t worst = authorityWorstAgeMs.load();
-                while (age > worst && !authorityWorstAgeMs.compare_exchange_weak(worst, age)) {}
+                while (value.sample.receivedMs && age > worst && !authorityWorstAgeMs.compare_exchange_weak(worst, age)) {}
             }
             return context; // Rejected authority cannot fall through to local tracking.
         }
@@ -9245,8 +9477,8 @@ static void trackedRayInitBody(uintptr_t caller, bool outermost) {
             if (!sourced)
                 { laserTraceValue(LaserTraceStage::Sample,"rejected",s,h,queryRequest.sequence,2);continue; }
             if (creatureAimRide(s.rider)) {
-                // A hand-aimed dinosaur: the beam leaves the right hand along its aim.
-                const Pose hand = worldHandTracking(body, s.origin, s.turn, s.input.head, s.input.hand[1]);
+                // A hand-aimed dinosaur: the beam leaves its aiming hand.
+                const Pose hand = worldHandTracking(body, s.origin, s.turn, s.input.head, s.input.hand[creatureHand.load()]);
                 if (!finite(hand)) { laserTraceValue(LaserTraceStage::Sample,"rejected",s,h,queryRequest.sequence,2);continue; }
                 muzzle = {normalize(hand.q), hand.p};
                 direction = rotate(muzzle.q, Vec3{0, 0, -1});
@@ -9470,12 +9702,13 @@ static void freezeLasers(const Request &request) {
         a.body = eyeAnchor;
         if (!finite(a.muzzle) || !std::isfinite(a.end.x) || !std::isfinite(a.end.y) || !std::isfinite(a.end.z)) a.valid = false;
     }
-    // A hand-aimed dinosaur's beam starts at this frame's right hand, to the
+    // A hand-aimed dinosaur's beam starts at this frame's aiming hand, to the
     // sampled end (where the hand's ray hit).
     if (frame.kind == LaserSourceKind::Vehicle && creatureAimRide(eyeSnapshot.rider) && pair[1].valid) {
         auto &a = pair[1];
-        const Pose hand = worldHandTracking(eyeAnchor, eyeSnapshot.origin, eyeSnapshot.turn, request.input.head, request.input.hand[1]);
-        if (finite(hand) && request.input.handValid[1]) a.muzzle = {normalize(hand.q), hand.p};
+        const unsigned h = creatureHand.load();
+        const Pose hand = worldHandTracking(eyeAnchor, eyeSnapshot.origin, eyeSnapshot.turn, request.input.head, request.input.hand[h]);
+        if (finite(hand) && request.input.handValid[h]) a.muzzle = {normalize(hand.q), hand.p};
         else a.valid = false;
     }
     std::copy(pair.begin(), pair.end(), eyeLasers);
@@ -11857,6 +12090,9 @@ static bool currentControls(int index, const Snapshot &snapshot, const ControlSa
     if (index == 5 && active && !snapshot.fire[1] && snapshot.fire[0] && captured.rider.handheld() &&
         coupledNativeFire.load(std::memory_order_relaxed))
         hand = 0;
+    // A hand-aimed dinosaur: either trigger drives native Fire (see poll).
+    if (index == 5 && creatureAimRide(captured.rider))
+        hand = active ? (snapshot.fire[1] ? 1u : 0u) : creatureHand.load();
     // fire[] is native-slot indexed; the trigger is on the controller holding that slot's weapon.
     const unsigned controller = captured.rider.handheld() ? mountHand(snapshot, hand) : hand;
     if ((active && !snapshot.fire[hand]) || !primaryActionEligible(captured.input, controller) ||
@@ -14904,7 +15140,7 @@ static int __fastcall weaponsListRender(void *element, void *, void *a, void *b)
 // (step index past the list), so the game's own completion runs at once: the
 // seat snap and DoStartRiding on entry; on exit the rider is first put at the
 // ride's enter point, where the native lerp ends. Only where the game is the
-// authority (single player, host).
+// authority (single player, host, and a server for its VR clients).
 using RideSequenceState = void(__thiscall *)(void *);
 using RideEnterPoint = Pose *(__thiscall *)(void *ride, Pose *out, uint32_t seat, int32_t way); // ride vt+0x220
 using RiderDetach = void(__thiscall *)(void *rider, Pose placement);                            // rider vt+0x648
@@ -14913,9 +15149,16 @@ static RideSequenceState originalRideSequence = nullptr;
 static void __fastcall rideSequence(void *p, void *) {
     const auto field = [p](unsigned offset) { uint32_t v; std::memcpy(&v, static_cast<uint8_t *>(p) + offset, 4); return v; };
     const auto s = copySnapshot();
-    // Lab (SS2VR_LAB_NO_INSTANT=1): the native animated transitions.
-    static const bool labNoInstant = [] { wchar_t v[2]{}; return GetEnvironmentVariableW(L"SS2VR_LAB_NO_INSTANT", v, 2) == 1 && v[0] == L'1'; }();
-    if (!settings.instantRides || labNoInstant || !vrInputLive() || p != s.player || !(singlePlayer() || multiplayer::server()) ||
+    // A co-op client is no authority over its ride: the server skips it for a
+    // client whose own option asks for that.
+    const auto asked = [p] {
+        if (!multiplayer::server() || local(p)) return false;
+        const auto sample = multiplayer::authority(p);
+        return sample.negotiated && sample.valid && (sample.pose.throwMask & network::SkipRideAnimation) != 0;
+    };
+    const bool own = settings.instantRides && !labNoInstantRides() && vrInputLive() && p == s.player &&
+        (singlePlayer() || multiplayer::server());
+    if (!(own || asked()) ||
         field(0x7d0) != 2 || field(0x7d4) != 0) {
         originalRideSequence(p);
         return;
@@ -15481,13 +15724,13 @@ static void __fastcall mountedLookClamp(void *brain, void *, Vec3 &look) {
                 if (!rideToken) nativeRiderCurrent(snapshot.player, captured.rider, &rideToken);
             } else if (steeringWheelHeading(look)) {
                 nativeRiderCurrent(snapshot.player, captured.rider, &rideToken);
-            } else if (creatureAimRide(captured.rider) && fresh(captured.input) && controllerTracked(captured.input, 1)) {
+            } else if (creatureAimRide(captured.rider) && fresh(captured.input) && controllerTracked(captured.input, creatureHand.load())) {
                 // Aim at the hand laser's end from the dinosaur's eye (where its shots
                 // start), so shots land on the dot; the hand's direction until the
                 // laser has sampled. Native aim: heading as ours, pitch up positive
                 // (CLeggedPuppetEntity::GetFrontDirection, Sam2Game 0x61060).
                 const Pose hand = worldHandTracking(anchor, captured.origin, captured.turn, captured.input.head,
-                                                    captured.input.hand[1]);
+                                                    captured.input.hand[creatureHand.load()]);
                 Vec3 dir = rotate(normalize(hand.q), Vec3{0, 0, -1});
                 AcquireSRWLockShared(&laserLock);
                 const LaserAim beam = laserAim[1];
@@ -15495,7 +15738,8 @@ static void __fastcall mountedLookClamp(void *brain, void *, Vec3 &look) {
                 const uint64_t now = GetTickCount64();
                 void *ride = resolve(captured.rider.ride);
                 if (ride && beam.valid && beam.kind == LaserSourceKind::Vehicle && beam.weapon == captured.rider.ride &&
-                    beam.owner == snapshot.playerHandle && now >= beam.tickMs && now - beam.tickMs < 250) {
+                    beam.owner == snapshot.playerHandle && now >= beam.tickMs && now - beam.tickMs < 250 &&
+                    beam.tickMs > creatureHandSince.load()) {
                     Pose eye{};
                     reinterpret_cast<ViewOrigin>((*static_cast<uintptr_t **>(ride))[0xac / 4])(ride, &eye, 1);
                     // Only a dot well ahead along the hand's ray: one on something close
@@ -15737,10 +15981,10 @@ static void __fastcall poll(void *b, void *) {
     std::copy_n(s.gripPoseGeneration,2,sampledControls.gripPoseGeneration);
     std::fill(std::begin(values), std::end(values), 0);
     if (enabled) {
-        // A hand-aimed dinosaur moves relative to its aim (the right hand): the
+        // A hand-aimed dinosaur moves relative to its aim (the aiming hand): the
         // stick is turned by the head's heading from it, so forward is where you face.
-        const bool handAim = creatureAimRide(s.rider) && s.input.headValid && controllerTracked(s.input, 1);
-        const float creatureOffset = handAim ? std::remainder(yawAngle(s.input.head.q) - yawAngle(s.input.hand[1].q), 2 * Pi) : 0.f;
+        const bool handAim = creatureAimRide(s.rider) && s.input.headValid && controllerTracked(s.input, creatureHand.load());
+        const float creatureOffset = handAim ? std::remainder(yawAngle(s.input.head.q) - yawAngle(s.input.hand[creatureHand.load()].q), 2 * Pi) : 0.f;
         auto direction = horizontalStickMovement(s.input, s.wheelMoveMask,
                                                 s.rider.seated() ? (std::isfinite(creatureOffset) ? creatureOffset : 0.f)
                                                                  : moveHeading(s));
@@ -15765,6 +16009,10 @@ static void __fastcall poll(void *b, void *) {
         const bool carrying = gripCarrying.load(std::memory_order_relaxed);
         values[5] = (!carrying && (fire[1] || (coupled && fire[0]))) ? 1 : 0;
         values[6] = (!carrying && fire[0] && !coupled) ? 1 : 0;
+        if (creatureAimRide(s.rider)) { // Either hand's trigger shoots, along that hand.
+            values[5] = !carrying && (fire[0] || fire[1]) ? 1 : 0;
+            values[6] = 0;
+        }
         values[7] = s.use ? 1 : 0;
         values[8] = s.sprint ? 1 : 0;
         const uint32_t buttons = s.input.buttons[0] | s.input.buttons[1];
@@ -17472,6 +17720,8 @@ bool attach(bool headless) {
     symbol(e, "?cldGetHullsInRange@SeriousEngine@@YAXABVVector3f@1@MAAV?$CDynamicContainer@VCHull@SeriousEngine@@@1@@Z", hullsInRange);
     symbol(e, "?GetOwner@CAspect@SeriousEngine@@QAEPAVCEntity@2@XZ", hullOwner);
     symbol(e, "?GetBody@CHull@SeriousEngine@@QAEPAVCBody@2@XZ", hullBody);
+    symbol(e, "?SetVelocity@CMechanism@SeriousEngine@@QAEXABVVector3f@2@@Z", mechanismVelocity); // A thrown prop of several parts.
+    symbol(e, "?GetMechanism@CHull@SeriousEngine@@QAEPAVCMechanism@2@XZ", hullMechanism);
     symbol(c, "?memPreDeleteArrayRC_internal@SeriousEngine@@YAXPBXPAVCDataType@1@@Z", preDeleteArray);
     symbol(c, "?memDeleteArray_internal@SeriousEngine@@YAXPAX@Z", deleteArray);
     symbol(c, "?memPostDeleteArrayRC_internal@SeriousEngine@@YAXPAVCDataType@1@@Z", postDeleteArray);
@@ -17496,8 +17746,6 @@ bool attach(bool headless) {
         symbol(e, "?SetMaxTorque@CManipulatorJoint@SeriousEngine@@QAEXM@Z", jointMaxTorque);
         symbol(e, "?SetAbsPlacement@CMechanism@SeriousEngine@@QAEHABVQuatVect@2@K@Z", mechanismPlace);
         symbol(e, "?GetAbsPlacement@CMechanism@SeriousEngine@@QAE?AVQuatVect@2@XZ", mechanismPlacement);
-        symbol(e, "?SetVelocity@CMechanism@SeriousEngine@@QAEXABVVector3f@2@@Z", mechanismVelocity);
-        symbol(e, "?GetMechanism@CHull@SeriousEngine@@QAEPAVCMechanism@2@XZ", hullMechanism);
         symbol(e, "?AddToIgnoreList@CMechanism@SeriousEngine@@QAEXPAV12@@Z", mechanismIgnore);
         symbol(e, "?RemoveFromIgnoreList@CMechanism@SeriousEngine@@QAEXPAV12@@Z", mechanismUnignore);
         symbol(e, "?IsIgnored@CMechanism@SeriousEngine@@QAEHPAV12@@Z", mechanismIgnored);
@@ -17758,9 +18006,13 @@ bool attach(bool headless) {
         hook(e, "?Step@CServerInterface@SeriousEngine@@UAEXXZ", reinterpret_cast<void *>(serverNetStep),
              reinterpret_cast<void **>(&originalServerNetStep));
         H(g, "?InitializeHeadUpDisplay@CPlayerPuppetEntity@SeriousEngine@@QAEXXZ", serverInitializeHud, originalInitializeHud);
-        ok = symbol(g, "?GetCameraPlacement@CPuppetEntity@SeriousEngine@@UAE?AVQuatVect@2@XZ",
-                    originalCamera) &&
-             ok;
+        H(g, "?GetCameraPlacement@CPuppetEntity@SeriousEngine@@UAE?AVQuatVect@2@XZ", serverCamera, originalCamera);
+        // Optional: not without a loop step to watch (a server is never ended for that).
+        static bool watched = false;
+        if (!watched && originalServerNetStep) {
+            watched = true;
+            if (HANDLE thread = CreateThread(nullptr, 0, serverWatchdog, nullptr, 0, nullptr)) CloseHandle(thread);
+        }
         ok = symbol(g, "?GetWeaponAbsPlacement@CBaseWeaponEntity@SeriousEngine@@QAEHABVMatrix34f@2@AAV32@@Z",
                     originalWeaponAbs) &&
              ok;

@@ -61,6 +61,9 @@ Every player and the server need the same mod version. Desktop players can join 
 players. Run the dedicated server with `+mod SS2VR`. Turn on **USE COMBO WEAPONS**
 in the co-op settings for independent dual weapons.
 
+A dedicated server whose main loop freezes for two minutes ends itself. Run it under
+something that restarts it, such as Docker's `--restart unless-stopped`.
+
 ## Settings
 
 In VR, open **VR options** from the weapon wheel's options bubble or the button under
@@ -102,9 +105,11 @@ The grip only grabs.
 | Menus: select (A), back (B) | The game's menus, the VR options panel, Netricsa | Right A, right B |
 | Menus: X function, Y function | The menus' X and Y prompts; Y also turns Netricsa's page | Left A, left B |
 
-**Throwing.** Press Grenade to take one in the right hand. Pull that hand's trigger
+**Throwing.** Press Grenade to take one in the right hand (or the left:
+**VR options → Movement → Grenade hand**). Pull that hand's trigger
 to throw it where the hand points, or swing the hand to throw it that way. Without
-a Grenade button (Touch and Vive by default) the weapon wheel has a grenade bubble.
+a Grenade button (Touch and Vive by default) the weapon wheel has a grenade bubble,
+for the hand that opened the wheel.
 An object picked up with the grip is thrown by letting go during a swing. Any
 carried object is thrown where the hand points by the trigger, and Use puts it down.
 
@@ -163,7 +168,8 @@ The right trigger fires. The weapon wheel's bubbles open
 Netricsa, the game menu, VR options, quick save/load and recenter. They are
 also there on a ride, without the weapons.
 
-Dinosaurs shoot where the right hand points; a laser shows where. The left stick
+Dinosaurs shoot where your hand points; a laser shows where. Either trigger shoots
+and makes its hand the aiming one. The left stick
 walks and the right stick turns.
 
 Other controllers (defaults):

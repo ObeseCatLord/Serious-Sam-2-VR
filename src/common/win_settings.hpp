@@ -144,6 +144,7 @@ inline VrSettings loadSettings(const std::wstring &filename) {
     settings.weaponScale = number(L"Weapons", L"Scale", 0, 0, 4);
     settings.ammoScreens = number(L"Weapons", L"AmmoScreens", 1, 0, 1) >= .5f;
     settings.quickGrenade = number(L"Grenades", L"QuickThrow", 0, 0, 1) >= .5f;
+    settings.leftGrenade = number(L"Grenades", L"LeftHand", 0, 0, 1) >= .5f;
     settings.roomscale = number(L"Roomscale", L"Enabled", 0, 0, 1) >= .5f;
     settings.physicalMelee = number(L"Melee", L"Enabled", 0, 0, 1) >= .5f;
     settings.immersiveSwimming = number(L"Swimming", L"Immersive", 0, 0, 1) >= .5f;

@@ -12,7 +12,8 @@ struct VrSettings {
     float fireHaptic = .35f, damageHaptic = .55f;
     bool lasers = true;
     float laserDistance = 100.f;
-    bool quickGrenade = false; // [Grenades] QuickThrow: the grenade action throws a grenade at once from the right hand.
+    bool quickGrenade = false; // [Grenades] QuickThrow: the grenade action throws a grenade at once.
+    bool leftGrenade = false;  // [Grenades] LeftHand: the grenade action uses the left hand.
     bool ammoScreens = true; // [Weapons] AmmoScreens: ammo counts on the guns (ammo_screen.hpp).
     float renderScale = 1.f; // Multiplier on the runtime's recommended per-eye size.
     FoveationSettings foveation;
@@ -97,7 +98,7 @@ struct VrSettings {
     monke::Config monkeConfig;
     bool immersiveVehicleGrips = true;
     bool instantRides = true; // [Rides] InstantTransitions: mount and dismount without the animation.
-    bool creatureHandAim = true; // [Rides] HandAimCreatures: dinosaurs aim where the right hand points.
+    bool creatureHandAim = true; // [Rides] HandAimCreatures: dinosaurs aim where the hand that fires points.
     // [Audio] Spatial: the game's sound on OpenAL Soft with HRTF and the tracked
     // head as the listener; Occlusion: sounds behind walls are muffled.
     bool spatialAudio = true, audioOcclusion = true;

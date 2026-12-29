@@ -27,7 +27,7 @@ struct OptionsRow {
 
 enum OptionsItem : unsigned {
     // Movement
-    OptMoveDirection, OptTurning, OptTurnSpeed, OptSnapAngle, OptSwimming, OptMonke, OptQuickGrenade, OptScopeEye,
+    OptMoveDirection, OptTurning, OptTurnSpeed, OptSnapAngle, OptSwimming, OptMonke, OptQuickGrenade, OptGrenadeHand, OptScopeEye,
     OptCutscenes, OptBodyMode,
     // Graphics
     OptScale, OptFoveation, OptInset, OptPeriphery, OptWaterMirror, OptMirrorScale, OptScopeLive, OptScopeZoom,
@@ -51,7 +51,7 @@ struct OptionKey { const wchar_t *section, *key; };
 inline constexpr OptionKey OptionKeys[OptCount] = {
     {L"Comfort", L"MoveDirection"}, {L"Comfort", L"SnapTurn"}, {L"Comfort", L"SmoothTurnDegreesPerSecond"},
     {L"Comfort", L"SnapTurnDegrees"}, {L"Swimming", L"Immersive"}, {L"Monke", L"Enabled"},
-    {L"Grenades", L"QuickThrow"}, {L"Scope", L"ZoomByEye"}, {L"Cutscenes", L"StereoCameras"}, {L"Comfort", L"FullBody"},
+    {L"Grenades", L"QuickThrow"}, {L"Grenades", L"LeftHand"}, {L"Scope", L"ZoomByEye"}, {L"Cutscenes", L"StereoCameras"}, {L"Comfort", L"FullBody"},
     {L"Render", L"Scale"}, {L"Render", L"Foveation"}, {L"Render", L"FoveationInset"}, {L"Render", L"FoveationPeriphery"},
     {L"Render", L"WaterMirror"}, {L"Render", L"WaterMirrorScale"}, {L"Scope", L"AlwaysLive"}, {L"Scope", L"IdleMagnification"},
     {L"Render", L"DesktopWorld"}, {L"Render", L"SinglePassInstancing"},
@@ -106,7 +106,10 @@ inline OptionsRow vrOptionRow(unsigned item, const VrSettings &settings, const V
                 L"Move like a gorilla: a hand on the floor or a wall stays put and pushing it moves you; let go while moving to fling yourself. The stick still walks, slower. In co-op the server must allow it."};
     case OptQuickGrenade:
         return {L"Quick grenades", onOff(settings.quickGrenade),
-                L"The grenade action throws a grenade at once where the right hand points. Off: it takes one in hand; the trigger or a swing of the hand throws it, the action again puts it away."};
+                L"The grenade action throws a grenade at once where the hand points. Off: it takes one in hand; the trigger or a swing of the hand throws it, the action again puts it away."};
+    case OptGrenadeHand:
+        return {L"Grenade hand", settings.leftGrenade ? L"Left" : L"Right",
+                L"The hand the grenade button uses. The weapon wheel's grenade bubble uses the hand that opened the wheel."};
     case OptScopeEye:
         return {L"Scope by eye", onOff(settings.scopeZoomByEye),
                 L"A sniper rifle zooms (its stronger scoped shot) while your eye is close behind its scope looking down it. Off: the zoom button only. The scope's crosshair turns bold and its picture bright while zoomed."};
@@ -358,6 +361,7 @@ inline bool changeOption(unsigned item, int direction, VrSettings &settings, con
     case OptLaserRange: number(settings.laserDistance, 10, 10, 200); break;
     case OptAmmoScreens: toggle(settings.ammoScreens); break;
     case OptQuickGrenade: toggle(settings.quickGrenade); break;
+    case OptGrenadeHand: toggle(settings.leftGrenade); break;
     case OptScopeEye: toggle(settings.scopeZoomByEye); break;
     case OptMenuDistance: number(settings.menuDistance, .1f, 1.5f, 3); break;
     case OptMenuSize: number(settings.menuWidth, .1f, 1.4f, 2.8f); break;
