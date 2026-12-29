@@ -9,6 +9,8 @@
 #include "common/turret_look.hpp"
 #include "common/two_hand.hpp"
 #include "common/grenade_throw.hpp"
+#include "common/carry_throw.hpp"
+#include "common/video_choices.hpp"
 #include "common/throw_velocity.hpp"
 #include "common/bomb_fuse.hpp"
 #include "common/controls.hpp"
@@ -768,6 +770,7 @@ static void pollSettingsFile() {
     settings.flightStick = fresh.flightStick;
     settings.vehicleEyeAim = fresh.vehicleEyeAim;
     settings.lasers = fresh.lasers;
+    settings.ownVideoOptions = fresh.ownVideoOptions;
     settings.laserDistance = fresh.laserDistance;
     settings.ammoScreens = fresh.ammoScreens;
     settings.quickGrenade = fresh.quickGrenade;
@@ -834,7 +837,7 @@ static void pollSettingsFile() {
 // game menu) consumes it once. Stale requests expire instead of firing late.
 static std::atomic<uint64_t> wheelRequests[WheelBubbleCount]{};
 static void requestWheelAction(WheelBubble action) {
-    static const char *const names[WheelBubbleCount] = {"Netricsa", "game menu", "quick save", "quick load", "VR options", "recenter"};
+    static const char *const names[WheelBubbleCount] = {"Netricsa", "game menu", "quick save", "quick load", "VR options", "recenter", "grenade"};
     if (action == WheelBubble::None) return;
     wheelRequests[uint32_t(action)].store(GetTickCount64(), std::memory_order_relaxed);
     log("Weapon wheel requested %s", names[uint32_t(action)]);
@@ -847,13 +850,18 @@ static bool takeWheelRequest(WheelBubble action, uint64_t now) {
 bool wheelMenuRequested(uint64_t now) noexcept {
     return takeWheelRequest(WheelBubble::Menu, now);
 }
+static int32_t grenadesHeld(void *player);
 // Netricsa, the game menu, VR options and recenter are always offered; native
 // quick save/load only in single player, where the game owns the save.
-static uint32_t wheelBubbles() {
+// A ride gets the same bubbles without weapons. The grenade is offered on foot when
+// no button is bound to it (Touch and Vive by default).
+static uint32_t wheelBubbles(const Input &input, bool grenade) {
     uint32_t mask = wheelBubbleBit(WheelBubble::Netricsa) | wheelBubbleBit(WheelBubble::Menu) |
         wheelBubbleBit(WheelBubble::VrOptions) | wheelBubbleBit(WheelBubble::Recenter);
     if (singlePlayer && singlePlayer())
         mask |= wheelBubbleBit(WheelBubble::QuickSave) | wheelBubbleBit(WheelBubble::QuickLoad);
+    if (grenade && (input.promptGlyphs & PromptGlyphsKnown) && !input.bindingNames[unsigned(PromptName::Grenade)][0])
+        mask |= wheelBubbleBit(WheelBubble::Grenade);
     return mask;
 }
 // Native weapon-menu direction/order (samGetWeaponsMenuDir/Order) groups related
@@ -1362,6 +1370,20 @@ static void updateRideSteadying(void *player, const RiderIdentity &rider) {
             std::memcpy(&aimPitch, static_cast<uint8_t *>(legged) + 0x61c, 4);
             log("Dino ride body heading=%.3f pos=%.2f,%.2f,%.2f aim=%.3f,%.3f riderHeading=%.3f", horizontalHeading(placement.q),
                 placement.p.x, placement.p.y, placement.p.z, aimHeading, aimPitch, rawHeading);
+            // What GetExactShootTarget (Sam2Game 0x90260) would use: the brain (+0x38C), its
+            // foe (+0x164) and look (+0x138), else the traced target (+0x3A4).
+            Vec3 target{}, brainLook{}, shot{};
+            std::memcpy(&target, static_cast<uint8_t *>(legged) + 0x3a4, sizeof target);
+            void *brain = resolve(primaryField(legged, 0x38c));
+            if (brain) std::memcpy(&brainLook, static_cast<uint8_t *>(brain) + 0x138, sizeof brainLook);
+            using ShootTarget = Vec3 *(__thiscall *)(void *, Vec3 *, float);
+            reinterpret_cast<ShootTarget>((*static_cast<uintptr_t **>(legged))[0x5a8 / 4])(legged, &shot, 100.f);
+            Pose eye{}, camera{};
+            reinterpret_cast<ViewOrigin>((*static_cast<uintptr_t **>(legged))[0xac / 4])(legged, &eye, 1);
+            reinterpret_cast<AbsPlacement>((*static_cast<uintptr_t **>(legged))[0x5ec / 4])(legged, &camera);
+            log("Dino ride shot target=%.2f,%.2f,%.2f stored=%.2f,%.2f,%.2f eye=%.2f,%.2f,%.2f camera=%.2f,%.2f,%.2f brain=%d foe=%08x look=%.3f,%.3f operator=%08x",
+                shot.x, shot.y, shot.z, target.x, target.y, target.z, eye.p.x, eye.p.y, eye.p.z, camera.p.x, camera.p.y, camera.p.z,
+                brain != nullptr, brain ? primaryField(brain, 0x164) : 0, brainLook.x, brainLook.y, primaryField(legged, 0x544));
         }
     }
     SteadyState st;
@@ -1873,6 +1895,9 @@ static GrenadeThrow grenadeThrow;
 static std::atomic<int> grenadeShownHand{-1};
 static std::atomic<unsigned> grenadeLaunchHand{0};
 static std::atomic<bool> grenadeLaunching{false}, grenadeTaken{false};
+struct Snapshot;
+static void sendClientGrenade(const Snapshot &s, void *p);
+static std::atomic<float> grenadeSwing[3]{}; // The swing's direction (tracking space).
 static std::atomic<bool> grenadeQuick{false}; // Quick throw: aimed where the throwing hand itself points.
 using AmmoQuantity = int32_t(__thiscall *)(void *, int);
 static AmmoQuantity grenadeAmmoQuantity = nullptr; // CPlayerInventory::GetAmmoQuantity
@@ -2456,10 +2481,82 @@ static bool clientCarrying(void *player) {
     const uint32_t carried = player ? primaryField(player, 0x564) : 0;
     return carried && resolve(carried);
 }
+// A co-op client's throws: its own hand's motion and aim, sent with the Pose
+// (network.hpp ThrowMask) because the server's avatar cannot know them.
+static ThrowTracker clientCarryMotion; // Game thread only, as all below.
+static uint64_t clientMotionSequence = 0;
+static struct { uint16_t throwSerial = 0, grenadeSerial = 0; uint64_t throwAt = 0, grenadeAt = 0;
+                Vec3 velocity{}, from{}, direction{}; } clientThrows;
+static Snapshot clientMotionSnapshot(const Input &input) {
+    auto s = copySnapshot();
+    s.input = input;
+    return s;
+}
+static void sampleClientCarry(void *player, const Snapshot &s, const Input &input) {
+    const int h = clientCarry.hand;
+    if (h < 0) {
+        if (clientCarryMotion.handCount()) clientCarryMotion.reset();
+        return;
+    }
+    const double now = fineSeconds();
+    if (input.sequence != clientMotionSequence && input.handValid[h]) {
+        clientMotionSequence = input.sequence;
+        const bool gripPose = input.gripValid[h] && finite(input.grip[h]);
+        ThrowHandSample sample;
+        sample.tick = now;
+        sample.poseTime = s.inputTime > 0 ? double(s.inputTime) * 1e-9 : now;
+        sample.hand = gripPose ? input.grip[h] : input.hand[h];
+        if (gripPose) {
+            sample.linear = s.gripVelocity[h].linear;
+            sample.angular = s.gripVelocity[h].angular;
+            sample.valid = s.gripVelocity[h].valid;
+        }
+        clientCarryMotion.addHand(sample);
+    }
+    Pose anchor;
+    if (trackingAnchor(player, anchor)) clientCarryMotion.addBody(now, anchor.p);
+}
+static Vec3 clientReleaseVelocity(void *player, const Snapshot &s) {
+    Pose anchor;
+    const ThrowMotion peak = clientCarryMotion.peak(fineSeconds(), .2); // ThrowPeakWindow, as the host's release.
+    if (!peak.valid || !trackingAnchor(player, anchor)) return clientCarryMotion.bodyVelocity();
+    // About the hand itself: the prop is held in front of the avatar, not in the hand.
+    return throwVelocity(peak, referenceToWorld(anchor, s.origin, s.turn), {}, {}, clientCarryMotion.bodyVelocity(),
+                         1.63f * settings.throwStrength); // ThrowGravityMatch.
+}
+static void sendClientThrow(void *, Vec3 velocity, const char *how) {
+    const float n = std::sqrt(dot(velocity, velocity)), most = network::ThrowWireMaxSpeed * .5f;
+    if (!std::isfinite(n)) return;
+    if (n > most) velocity = velocity * (most / n);
+    if (!++clientThrows.throwSerial) clientThrows.throwSerial = 1;
+    clientThrows.velocity = velocity;
+    clientThrows.throwAt = GetTickCount64();
+    log("Grip carry (client): throw %u by %s velocity=%.2f,%.2f,%.2f", unsigned(clientThrows.throwSerial), how, velocity.x,
+        velocity.y, velocity.z);
+}
+static void fillThrowPose(network::PosePacket &packet) {
+    const uint64_t now = GetTickCount64();
+    if (clientThrows.throwAt && now - clientThrows.throwAt < network::ThrowRepeatMs) {
+        packet.throwMask |= network::ThrowCarried;
+        packet.throwSerial = clientThrows.throwSerial;
+        packet.throwVelocity = clientThrows.velocity;
+    }
+    if (clientThrows.grenadeAt && now - clientThrows.grenadeAt < network::GrenadeRepeatMs) {
+        packet.throwMask |= network::ThrowGrenade;
+        packet.grenadeSerial = clientThrows.grenadeSerial;
+        packet.grenadeFrom = clientThrows.from;
+        packet.grenadeDirection = clientThrows.direction;
+    }
+}
+static int32_t grenadesHeld(void *player) {
+    return grenadeAmmoQuantity ? grenadeAmmoQuantity(static_cast<uint8_t *>(player) + 0x8f8, HandGrenadeAmmo) : 1;
+}
+static CarryThrow carryThrow; // Game thread only.
+static bool triggerThrowVelocity(void *player, const Snapshot &s, unsigned h, float speed, Vec3 &out);
 // Grip state for the client carry; called every update after the grab scan.
 // Only a live sample (controls on, hand tracked, input focused) with the grip
 // up is a release: a pause, a tracking drop or lost focus keeps the carry.
-static void updateClientCarry(void *player, const bool gripDown[2], const bool live[2], bool onFoot) {
+static void updateClientCarry(void *player, const Snapshot &s, const bool gripDown[2], const bool live[2], bool onFoot) {
     auto &c = clientCarry;
     if (c.hand < 0) return;
     const uint64_t now = GetTickCount64();
@@ -2480,10 +2577,18 @@ static void updateClientCarry(void *player, const bool gripDown[2], const bool l
     }
     if (!live[c.hand] || (gripDown[c.hand] && onFoot)) return; // Still held, or not a release.
     log("Grip carry (client): grip released hand=%d carrying=%d", c.hand, int(carrying));
+    const float speed = carryThrow.letGo(c.hand, s.input.tickMs);
+    const Vec3 swing = clientCarryMotion.peak(fineSeconds(), .2).linear;
+    Vec3 velocity;
+    if (carrying && onFoot && speed > 0 && dot(swing, swing) < CarryThrow::Swing * CarryThrow::Swing &&
+        triggerThrowVelocity(player, s, unsigned(c.hand), speed, velocity))
+        sendClientThrow(player, velocity + clientCarryMotion.bodyVelocity(), "trigger");
+    else if (carrying && onFoot) sendClientThrow(player, clientReleaseVelocity(player, s), "grip");
     c = {}; // The request clears from the stream: the server drops the prop.
 }
 static void fillCarryPose(network::PosePacket &packet) {
     if (!multiplayer::remoteClient()) return;
+    fillThrowPose(packet);
     packet.carrySerial = clientCarrySerial;
     const auto &c = clientCarry;
     if (c.hand < 0 || c.hand > 1 || !finite(Pose{{}, c.target})) return;
@@ -2619,6 +2724,60 @@ static void releaseGripCarry(void *puppet, const Snapshot &s, bool throwIt) {
     if (carryIgnore.active && !carryIgnore.releasedAt) carryIgnore.releasedAt = GetTickCount64();
     endGripCarry();
 }
+// The trigger throws whatever is carried, taken with Use or the grip: hold to wind
+// up, release to throw where that hand points. The game's own throw (Fire) needs
+// a trigger that counts without a weapon and follows its own look direction,
+// which does not turn with the headset.
+static bool triggerThrowVelocity(void *player, const Snapshot &s, unsigned h, float speed, Vec3 &out) {
+    Pose body;
+    if (h > 1 || !controllerTracked(s.input, h) || !trackingAnchor(player, body)) return false;
+    const Pose aim = worldHandTracking(body, s.origin, s.turn, s.input.head, s.input.hand[h]);
+    // A little upward, as an arm throws: a level aim still carries the object away.
+    const Vec3 direction = rotate(normalize(aim.q), Vec3{0, 0, -1}) + Vec3{0, .12f, 0};
+    const float n = std::sqrt(dot(direction, direction));
+    if (!finite(aim) || !std::isfinite(n) || n < 1e-3f) return false;
+    out = direction * (speed * settings.throwStrength / 2.5f / n);
+    return true;
+}
+static struct { int hand = -1; float speed = 0; } carryThrowRequest; // Game thread only.
+static void updateCarryThrow(void *player, const Input &input, bool enabled) {
+    const bool client = player && enabled && clientUseCarryAvailable(player);
+    const uint32_t carried = client || (player && enabled && gripCarryAuthority(player)) ? primaryField(player, 0x564) : 0;
+    const bool live[2]{controllerTracked(input, 0) && primaryActionEligible(input, 0),
+                       controllerTracked(input, 1) && primaryActionEligible(input, 1)};
+    const int hand = carryThrow.hand;
+    const float speed = carryThrow.update(carried && resolve(carried), input.trigger, live, input.tickMs);
+    if (!(speed > 0)) return;
+    if (!client) { carryThrowRequest = {hand, speed}; return; }
+    const auto s = clientMotionSnapshot(input);
+    Vec3 velocity;
+    if (!triggerThrowVelocity(player, s, unsigned(hand), speed, velocity)) return;
+    sendClientThrow(player, velocity + clientCarryMotion.bodyVelocity(), "trigger");
+    clientCarry = {};
+}
+static void throwCarried(void *puppet, const Snapshot &s) {
+    const auto request = carryThrowRequest;
+    carryThrowRequest = {};
+    Vec3 velocity;
+    if (request.hand < 0 || !primaryField(puppet, 0x564) ||
+        !triggerThrowVelocity(puppet, s, unsigned(request.hand), request.speed, velocity))
+        return;
+    velocity = velocity + gripCarry.motion.bodyVelocity();
+    const uint32_t bodyHandle = primaryField(puppet, 0x36c);
+    void *mechanism = gripCarry.hand >= 0 ? carriedMechanism(gripCarry.carriedHull) : nullptr;
+    const bool gripped = gripCarry.hand >= 0;
+    virtualCall<void>(puppet, 0x29c); // DropObject: stock ObjectThrown events and weapon restore.
+    if (finite(Pose{{}, velocity})) {
+        if (mechanism && mechanismVelocity) mechanismVelocity(mechanism, velocity);
+        if (void *object = bodyHandle ? resolve(bodyHandle) : nullptr) {
+            virtualCall<void>(object, 0x4c, &velocity); // CBody::SetVelocity
+            virtualCall<void>(object, 0x2c);            // Wake the body.
+        }
+    }
+    log("Carried object thrown by trigger hand=%d gripped=%d speed=%.1f velocity=%.2f,%.2f,%.2f body=%d", request.hand,
+        int(gripped), request.speed, velocity.x, velocity.y, velocity.z, int(bodyHandle && resolve(bodyHandle)));
+    if (gripped) endGripCarry();
+}
 static void __fastcall carryStep(void *puppet, void *) {
     const auto s = copySnapshot();
     const bool ours = puppet == s.player && gripCarryAuthority(puppet);
@@ -2678,9 +2837,18 @@ static void __fastcall carryStep(void *puppet, void *) {
             log("Grip carry release: session=%d fresh=%d gameplay=%d recenter=%d grip=%d buttons=%x recent=%d", int(vrSession(s)),
                 int(fresh(s.input)), int(s.ui.gameplay != 0), int(recenterHeld(s.input)), int(grip),
                 unsigned(s.input.buttons[g.hand]), int(recent));
-            releaseGripCarry(puppet, s, recent);
+            const float wound = carryThrow.letGo(g.hand, s.input.tickMs);
+            const float speed = carryThrowRequest.hand == g.hand ? carryThrowRequest.speed : wound;
+            const Vec3 swing = g.motion.peak(tickNow, ThrowPeakWindow).linear;
+            carryThrowRequest = {};
+            if (live && speed > 0 && dot(swing, swing) < CarryThrow::Swing * CarryThrow::Swing) {
+                carryThrowRequest = {g.hand, speed};
+                throwCarried(puppet, s);
+            }
+            if (g.hand >= 0) releaseGripCarry(puppet, s, recent);
         }
     }
+    if (carryThrowRequest.hand >= 0) throwCarried(puppet, s);
     if (g.requestHand >= 0) {
         const unsigned h = unsigned(g.requestHand);
         g.requestHand = -1;
@@ -3480,8 +3648,12 @@ static void update(void *p) {
         }
         gripCarry.gripDown[h] = gripDown;
         clientCarryLive[h] = valid && inputFocused(input);
-        if (h == 1) updateClientCarry(p, gripCarry.gripDown, clientCarryLive, rider.handheld());
-        int selected = wheels[h].sample(input, unsigned(h), ui.weapon, ui.count, wheelAllowed, wheelBubbles(), ui.usable);
+        if (h == 1) sampleClientCarry(p, s, input);
+        if (h == 1) updateClientCarry(p, s, gripCarry.gripDown, clientCarryLive, rider.handheld());
+        if (rider.seated()) ui.count = 0; // A ride's wheel has the bubbles only.
+        int selected = wheels[h].sample(input, unsigned(h), ui.weapon, ui.count,
+            wheelAllowed || (valid && rider.seated() && !(input.blockedWheels & (1u << h))),
+            wheelBubbles(input, rider.handheld() && grenadesHeld(p) > 0), ui.usable, rider.seated());
         if (wheels[h].refused >= 0)
             log("Weapon wheel hand=%d refused id=%d: not enough ammo to fire", h, wheels[h].refused);
         if (settings.labWeaponAudit) {
@@ -3505,7 +3677,10 @@ static void update(void *p) {
         requestWheelAction(wheels[h].action);
         const bool fireAllowed = rider.seated() || (rider.handheld() && wheelAllowed &&
             !wheels[h].open && pendingSelection[h] < 0 && weapon != nullptr);
-        s.fire[h] = gates[h].update(input.trigger[h], valid && primaryActionEligible(input, unsigned(h)) &&
+        // A ride's trigger needs no tracked hand: the ride does not aim by it, and a
+        // dinosaur then shoots along the view.
+        const bool fireValid = valid || (enabled && !resettingControls && rider.seated());
+        s.fire[h] = gates[h].update(input.trigger[h], fireValid && primaryActionEligible(input, unsigned(h)) &&
             fireAllowed);
         if (settings.labWeaponAudit) {
             // Bounded transition trace of every fire admission term, per hand.
@@ -3686,8 +3861,9 @@ static void update(void *p) {
             s.fire[n] = s.fire[m];
             s.fire[m] = false;
         }
+    updateCarryThrow(p, input, enabled && !resettingControls && rider.handheld());
     // The hand holding a grenade has put its weapon away: it does not fire.
-    for (unsigned n = 0; n < 2 && grenadeThrow.holding(); ++n)
+    for (unsigned n = 0; n < 2 && grenadeThrow.blocksFire(); ++n)
         if (mountHand(s, n) == grenadeThrow.hand) s.fire[n] = false;
     {
         // The serious bomb is lit by hand (common/bomb_fuse.hpp): the other
@@ -3752,6 +3928,30 @@ static void update(void *p) {
                 DeleteFileA("Temp\\SS2VR\\next-level-request");
                 log("Lab next level requested");
                 labNextLevelPending = true;
+            }
+            // Lab (SS2VR_LAB_CHAPTER=<1..17>): starts that chapter of the level 4 s into
+            // play, as its script does (its event spawns the chapter's puppets).
+            static const int labChapter = [] {
+                wchar_t v[4]{};
+                return GetEnvironmentVariableW(L"SS2VR_LAB_CHAPTER", v, 4) ? _wtoi(v) : 0;
+            }();
+            static uint64_t labChapterAt = 0;
+            if (labChapter > 0 && labChapter <= 17 && labChapterAt != UINT64_MAX) {
+                if (!labChapterAt) labChapterAt = GetTickCount64() + 4000;
+                else if (GetTickCount64() >= labChapterAt) {
+                    labChapterAt = UINT64_MAX;
+                    void *info = nativeWorldInfo ? nativeWorldInfo() : nullptr;
+                    uint32_t handle = info ? primaryField(info, 0x30) : 0; // The current chapter; +0x28 is its next one.
+                    void *chapter = handle && resolve ? resolve(handle) : nullptr;
+                    for (int n = 1; chapter && n < labChapter; ++n) {
+                        handle = primaryField(chapter, 0x28);
+                        chapter = handle ? resolve(handle) : nullptr;
+                    }
+                    const auto start = reinterpret_cast<void(__thiscall *)(void *, int)>(
+                        GetProcAddress(GetModuleHandleW(L"Sam2Game.dll"), "?MarkStarted@CChapterInfoEntity@SeriousEngine@@UAEXH@Z"));
+                    log("Lab chapter %d: info=%p handle=%08x entity=%p start=%d", labChapter, info, handle, chapter, start != nullptr);
+                    if (chapter && start) start(chapter, 0);
+                }
             }
             // Lab (SS2VR_LAB_GOD=1): the game's god cheat for each new player (the lab
             // runs with cheats enabled), to look around a fight without dying.
@@ -3941,8 +4141,10 @@ static void update(void *p) {
     refreshOwnership(s, p);
     prepareLocalGestureSource(s); // Current physical input, before the one native transport submission.
     if (settings.scopeZoomByEye) {
-        // Scope by eye: a sniper's zoom input is the eye behind its scope, not the
-        // zoom button, which goes back to its own use (sprint).
+        // Scope by eye: the eye behind a sniper's scope zooms it. A zoom
+        // button of its own works too; one that shares its press (the stick clicks:
+        // sprint, grenade) keeps that use. Zoom by eye needs no bound button: a hand without one
+        // (Touch's right) samples with its Fire input, the shot the zoom charges.
         const uint64_t now = GetTickCount64();
         for (unsigned h = 0; h < 2; ++h) {
             void *weapon = s.handle[h] ? resolve(s.handle[h]) : nullptr;
@@ -3950,8 +4152,14 @@ static void update(void *p) {
             const unsigned physical = mountHand(s, h);
             if (physical >= 2) continue;
             const uint32_t bit = 1u << physical;
-            input.zoomDownMask = scopeEyeAligned(h, s.handle[h], now) ? input.zoomDownMask | bit : input.zoomDownMask & ~bit;
+            if (!(input.zoomActiveMask & bit) && (input.primaryActiveMask & bit) && input.primaryInputGeneration[physical]) {
+                input.zoomActiveMask |= bit;
+                input.zoomInputGeneration[physical] = input.primaryInputGeneration[physical];
+                input.zoomDownMask &= ~bit;
+            }
+            if (input.zoomSharedButtons[physical]) input.zoomDownMask &= ~bit;
             input.zoomSharedButtons[physical] = 0;
+            if (scopeEyeAligned(h, s.handle[h], now)) input.zoomDownMask |= bit;
         }
     }
     for (unsigned h = 0; h < 2; ++h) {
@@ -4057,18 +4265,19 @@ static void update(void *p) {
     {
         // The grenade action takes a grenade into the right hand (its weapon is
         // put away meanwhile) or puts it away; a throwing motion of that hand
-        // throws it at where the left hand aims (the native throw, plcmdTertFire,
-        // aimed in playerViewOrigin). On release of the button.
+        // throws it where the arm swung or the left hand aims (the native throw,
+        // plcmdTertFire, aimed by grenadeAim), its trigger at where it points. On
+        // release of the button.
         static bool previousButton = false, armed = false;
         const bool button = enabled && !resettingControls && rider.handheld() && (contextualButtons & Button::Grenade);
         if (button && !previousButton) armed = true;
         if (recenterHeld(input) || !enabled) armed = false;
-        const bool pressed = !button && previousButton && armed;
+        const bool pressed = (!button && previousButton && armed) ||
+            (enabled && !resettingControls && rider.handheld() && takeWheelRequest(WheelBubble::Grenade, GetTickCount64()));
         if (!button) armed = false;
         previousButton = button;
         constexpr unsigned offHand = 1; // The right hand throws; the left aims.
-        const int32_t grenades = grenadeAmmoQuantity ? grenadeAmmoQuantity(static_cast<uint8_t *>(p) + 0x8f8,
-                                                                               HandGrenadeAmmo) : 1;
+        const int32_t grenades = grenadesHeld(p);
         if (!enabled || resettingControls || !rider.handheld() || wheels[0].open || wheels[1].open)
             grenadeThrow.clear();
         else if (pressed && settings.quickGrenade && grenades > 0 && !grenadeThrow.holding()) {
@@ -4076,18 +4285,26 @@ static void update(void *p) {
             log("Grenade quick throw hand=%u grenades=%d", offHand, grenades);
         } else if (pressed && !settings.quickGrenade && (grenades > 0 || grenadeThrow.holding()))
             grenadeThrow.press(offHand);
-        grenadeQuick = settings.quickGrenade;
         if (grenadeTaken.exchange(false)) grenadeThrow.thrown();
         const unsigned g = grenadeThrow.hand;
+        if (grenadeThrow.trigger(input.trigger[g], controllerTracked(input, g) && primaryActionEligible(input, g), input.tickMs))
+            log("Grenade trigger throw hand=%u grenades=%d", g, grenades);
+        grenadeQuick = settings.quickGrenade || grenadeThrow.byTrigger;
         const Vec3 forward = rotate(normalize(input.head.q), Vec3{0, 0, -1});
         if (grenadeThrow.update(controllerTracked(input, g), weaponTracking(input, g).p, input.tickMs, forward))
-            log("Grenade throw motion hand=%u grenades=%d", g, grenades);
+            { log("Grenade throw motion hand=%u grenades=%d", g, grenades);
+              grenadeSwing[0] = grenadeThrow.swing.x; grenadeSwing[1] = grenadeThrow.swing.y; grenadeSwing[2] = grenadeThrow.swing.z; }
+        static GrenadeThrow::State previousState = GrenadeThrow::State::Idle;
         const bool launching = grenadeThrow.state == GrenadeThrow::State::Launching;
         grenadeLaunchHand = g;
         grenadeLaunching = launching;
         grenadeShownHand = grenadeThrow.state == GrenadeThrow::State::Held ? int(g) : -1;
-        s.grenade = launching;
-        static GrenadeThrow::State previousState = GrenadeThrow::State::Idle;
+        if (launching && previousState != GrenadeThrow::State::Launching && multiplayer::remoteClient()) sendClientGrenade(s, p);
+        // A client predicts its throw within a tick, sooner than its input is sent: the
+        // server then missed the press. Held a little longer (the throw's own cooldown
+        // is longer still, so it throws once).
+        s.grenade = launching || (multiplayer::remoteClient() && clientThrows.grenadeAt &&
+                                  GetTickCount64() - clientThrows.grenadeAt < network::GrenadePressMs);
         if (grenadeThrow.state != previousState) {
             static unsigned traced = 0;
             if (traced++ < 120) log("Grenade state=%u hand=%u grenades=%d", unsigned(grenadeThrow.state), g, grenades);
@@ -6320,9 +6537,10 @@ static void monkeServerStep(void *p) {
 // The request clearing drops it (DropObject), unless the carry already ended.
 struct CarryRemote {
     uint32_t avatar = 0, incarnation = 0;
-    uint16_t serial = 0;
+    uint16_t serial = 0, thrown = 0; // thrown: the newest throw already applied.
     uint32_t takenHandle = 0;
     uint64_t lastTakeMs = 0;
+    uint32_t hull = 0; // The prop taken for it (takenHandle is the carried entity).
 };
 static std::array<CarryRemote, 18> carryRemotes; // Simulation thread only.
 // A client's grab reaches GripReach at the hand or points out to GripPointReach;
@@ -6332,6 +6550,14 @@ static std::array<CarryRemote, 18> carryRemotes; // Simulation thread only.
 // stock carry, and a new take at most every 250 ms.
 static constexpr float CarryRequestReach = GripPointReach + 1.f, CarryRequestMatch = 1.f;
 static void carryServerStep(void *p) {
+    // Lab (SS2VR_LAB_SERVER_GRENADES=<n>, the dedicated test server): each player's hand grenades, once.
+    static const int labGrenades = [] { const char *v = std::getenv("SS2VR_LAB_SERVER_GRENADES"); return v ? std::atoi(v) : 0; }();
+    static void *labGiven = nullptr;
+    if (labGrenades > 0 && p && labGiven != p && isAlive(p)) {
+        labGiven = p;
+        reinterpret_cast<int32_t *>(static_cast<uint8_t *>(p) + 0x8f8 + 0x14)[HandGrenadeAmmo] = labGrenades;
+        log("Lab server grenades %d", labGrenades);
+    }
     if (!multiplayer::server() || local(p) || !hullsInRange || !hullOwner || !hullBody || !deleteArray ||
         !preDeleteArray || !postDeleteArray)
         return;
@@ -6345,14 +6571,20 @@ static void carryServerStep(void *p) {
             if (entry.incarnation != sample.incarnation) {
                 entry.incarnation = sample.incarnation;
                 entry.serial = entry.takenHandle ? pose.carrySerial : uint16_t(pose.carrySerial - 1);
+                entry.thrown = pose.throwSerial;
             }
             r = &entry;
             break;
         }
     if (!r) {
-        if (!pose.carryMask) return;
+        if (!pose.carryMask && !pose.throwMask) return;
         for (auto &entry : carryRemotes)
-            if (!entry.avatar || !resolve(entry.avatar)) { entry = {sample.avatar, sample.incarnation, uint16_t(pose.carrySerial - 1)}; r = &entry; break; }
+            if (!entry.avatar || !resolve(entry.avatar)) {
+                entry = {sample.avatar, sample.incarnation, uint16_t(pose.carrySerial - 1),
+                         uint16_t((pose.throwMask & network::ThrowCarried) ? pose.throwSerial - 1 : pose.throwSerial)};
+                r = &entry;
+                break;
+            }
         if (!r) return;
     }
     const uint32_t carriedHandle = primaryField(p, 0x564);
@@ -6360,6 +6592,25 @@ static void carryServerStep(void *p) {
     if (r->takenHandle && (!carrying || carriedHandle != r->takenHandle)) {
         log("Grip carry (server): avatar=%08x carry ended natively", unsigned(sample.avatar));
         r->takenHandle = 0;
+    }
+    if ((pose.throwMask & network::ThrowCarried) && pose.throwSerial != r->thrown) {
+        // The client's hand threw what it carries, taken by grip or with Use.
+        r->thrown = pose.throwSerial;
+        if (carrying && isAlive(p)) {
+            const uint32_t bodyHandle = primaryField(p, 0x36c);
+            void *mechanism = r->takenHandle ? carriedMechanism(r->hull) : nullptr;
+            r->takenHandle = 0;
+            virtualCall<void>(p, 0x29c); // DropObject: stock ObjectThrown events and weapon restore.
+            const Vec3 velocity = pose.throwVelocity;
+            if (mechanism && mechanismVelocity) mechanismVelocity(mechanism, velocity);
+            if (void *object = bodyHandle ? resolve(bodyHandle) : nullptr) {
+                virtualCall<void>(object, 0x4c, &velocity); // CBody::SetVelocity
+                virtualCall<void>(object, 0x2c);            // Wake the body.
+            }
+            log("Grip carry (server): avatar=%08x throw %u velocity=%.2f,%.2f,%.2f mechanism=%d", unsigned(sample.avatar),
+                unsigned(pose.throwSerial), velocity.x, velocity.y, velocity.z, int(mechanism != nullptr));
+            return;
+        }
     }
     const uint64_t nowMs = GetTickCount64();
     const auto action = network::carryStep(pose, r->serial, carrying, r->takenHandle != 0, nowMs, r->lastTakeMs);
@@ -6397,6 +6648,7 @@ static void carryServerStep(void *p) {
         r->lastTakeMs = nowMs;
         virtualCall<void>(p, 0x290, hull, grab); // TakeObject(hull, world grab pose), as the hand carry.
         r->takenHandle = primaryField(p, 0x564);
+        r->hull = hull;
         log("Grip carry (server): avatar=%08x request %u %s object=%u at %.2f,%.2f,%.2f", unsigned(sample.avatar),
             unsigned(pose.carrySerial), r->takenHandle ? "taken" : "not taken", primaryField(p, 0x564), grab.p.x, grab.p.y,
             grab.p.z);
@@ -7389,6 +7641,125 @@ static void __fastcall airStep(void *ride, void *) {
 }
 static void __fastcall ballReset(void *ride, void *) { originalBallReset(ride); labNoteRide(ride); }
 static void __fastcall hoverCreate(void *ride, void *, void *properties) { originalHoverCreate(ride, properties); labNoteRide(ride); }
+// CShooterEntity::FireProjectile (Sam2Game 0x161EB0) launches along the shooter's
+// own placement (+0x24 rotation, +0x34 position); its owner puppet is +0x50.
+using FireProjectile = void(__thiscall *)(void *, void *, float, float);
+static FireProjectile originalFireProjectile = nullptr;
+// Where the player's dinosaur should shoot from `from`: the hand laser's end, or
+// along the hand (untracked: along the view) while the laser has no such dot.
+static bool creatureShotDirection(const Snapshot &s, Vec3 from, Vec3 &out) {
+    Pose body;
+    if (!creatureAimRide(s.rider) || !fresh(s.input) || !trackingAnchor(s.player, body)) return false;
+    const bool hand = controllerTracked(s.input, 1);
+    if (!hand && !s.input.headValid) return false;
+    const Pose aim = hand ? worldHandTracking(body, s.origin, s.turn, s.input.head, s.input.hand[1])
+                          : worldHeadTracking(body, s.origin, s.turn, s.input.head);
+    if (!finite(aim)) return false;
+    const Vec3 ray = rotate(normalize(aim.q), Vec3{0, 0, -1});
+    AcquireSRWLockShared(&laserLock);
+    const LaserAim beam = laserAim[1];
+    ReleaseSRWLockShared(&laserLock);
+    const uint64_t now = GetTickCount64();
+    const bool dot3 = hand && beam.valid && beam.kind == LaserSourceKind::Vehicle && beam.weapon == s.rider.ride &&
+        beam.owner == s.playerHandle && now >= beam.tickMs && now - beam.tickMs < 250;
+    // A dot nearer than the mount's own head is no target: shoot along the hand.
+    for (const Vec3 target : {dot3 ? beam.end : aim.p + ray * 60, aim.p + ray * 60}) {
+        const Vec3 d = target - from;
+        const float n = std::sqrt(dot(d, d));
+        if (std::isfinite(n) && n > 2 && dot(d, ray) > .5f * n) { out = d * (1 / n); return true; }
+    }
+    return false;
+}
+static bool rideLookDirection(void *ride, Vec3 &out);
+// The shot of a ride a VR player drives, from `from`: this player's, or on the
+// server a co-op client's.
+static bool rideShotDirection(const Snapshot &s, void *ride, uint32_t handle, Vec3 from, Vec3 &out) {
+    if (!nativeMainThread || !nativeMainThread()) return false;
+    if (s.rider.seated() && handle == s.rider.ride) {
+        if (creatureShotDirection(s, from, out)) return true;
+        Vec3 line;
+        if (!vrSession(s) || !fresh(s.input) || !rideLookDirection(ride, line)) return false;
+        AcquireSRWLockShared(&laserLock);
+        const LaserAim beam = laserAim[1];
+        ReleaseSRWLockShared(&laserLock);
+        const uint64_t now = GetTickCount64();
+        out = line;
+        // The guns sit beside the beam: meet it at its end.
+        if (beam.valid && beam.kind == LaserSourceKind::Vehicle && beam.weapon == handle && beam.owner == s.playerHandle &&
+            now >= beam.tickMs && now - beam.tickMs < 250) {
+            const Vec3 d = beam.end - from;
+            const float n = std::sqrt(dot(d, d));
+            if (std::isfinite(n) && n > 4 && dot(d, line) > .98f * n) out = d * (1 / n);
+        }
+        return true;
+    }
+    if (!multiplayer::server()) return false;
+    // Every enemy's shot comes here too: only a ride whose brain is a client's.
+    if (!ride || !readableMemory(static_cast<uint8_t *>(ride) + 0x38c, 4)) return false;
+    void *brain = resolve(primaryField(ride, 0x38c));
+    if (!brain || !readableMemory(static_cast<uint8_t *>(brain) + 0x28, 0x11c)) return false;
+    void *driver = resolve(primaryField(brain, 0x28));
+    if (!driver || driver == ride || local(driver)) return false; // On foot the player is no ride.
+    const auto sample = multiplayer::authority(driver);
+    return sample.negotiated && sample.valid && rideLookDirection(ride, out);
+}
+static void __fastcall fireProjectile(void *shooter, void *, void *params, float a, float b) {
+    const auto s = copySnapshot();
+    const uint32_t handle = shooter ? primaryField(shooter, 0x50) : 0;
+    void *ride = handle && resolve ? resolve(handle) : nullptr;
+    Vec3 want;
+    Pose from{};
+    if (ride && (multiplayer::server() || (s.rider.seated() && handle == s.rider.ride))) {
+        std::memcpy(&from, static_cast<uint8_t *>(shooter) + 0x24, sizeof from);
+        static const bool rideTrace = std::getenv("SS2VR_LAB_SHOT_LOG") != nullptr;
+        if (rideTrace && !creatureAimRide(s.rider)) { // Lab: any other ride's shot beside its laser.
+            AcquireSRWLockShared(&laserLock);
+            const LaserAim beam = laserAim[1];
+            ReleaseSRWLockShared(&laserLock);
+            const Vec3 d = rotate(normalize(from.q), Vec3{0, 0, -1}), to = beam.end - from.p;
+            const float n = std::sqrt(dot(to, to));
+            static unsigned count = 0;
+            if (count++ < 120)
+                log("Lab ride shot from=%.2f,%.2f,%.2f dir=%.3f,%.3f,%.3f laser=%d end=%.2f,%.2f,%.2f apart=%.1f deg", from.p.x, from.p.y,
+                    from.p.z, d.x, d.y, d.z, int(beam.valid), beam.end.x, beam.end.y, beam.end.z,
+                    n > .1f ? std::acos(std::clamp(dot(d, to) / n, -1.f, 1.f)) * 180 / Pi : -1.f);
+            if (count <= 120) {
+                auto *table = *reinterpret_cast<uintptr_t **>(ride);
+                Pose view{}, body{};
+                Vec3 shoot{}, target{};
+                using View = Pose *(__thiscall *)(void *, Pose *, int);
+                using Shoot = Vec3 *(__thiscall *)(void *, Vec3 *);
+                using Target = Vec3 *(__thiscall *)(void *, Vec3 *, float);
+                reinterpret_cast<View>(table[0xac / 4])(ride, &view, 1);
+                reinterpret_cast<Shoot>(table[0x5a4 / 4])(ride, &shoot);
+                reinterpret_cast<Target>(table[0x5a8 / 4])(ride, &target, 200.f);
+                labPlacement(ride, body);
+                const Vec3 v = rotate(normalize(view.q), Vec3{0, 0, -1}), b = rotate(normalize(body.q), Vec3{0, 0, -1});
+                log("Lab ride aim view=%.3f,%.3f,%.3f at=%.2f,%.2f,%.2f body=%.3f,%.3f,%.3f shoot=%.3f,%.3f,%.3f target=%.2f,%.2f,%.2f stored=%.2f,%.2f,%.2f",
+                    v.x, v.y, v.z, view.p.x, view.p.y, view.p.z, b.x, b.y, b.z, shoot.x, shoot.y, shoot.z, target.x, target.y, target.z,
+                    std::bit_cast<float>(primaryField(ride, 0x3a4)), std::bit_cast<float>(primaryField(ride, 0x3a8)),
+                    std::bit_cast<float>(primaryField(ride, 0x3ac)));
+            }
+        }
+        if (finite(from) && rideShotDirection(s, ride, handle, from.p, want)) {
+            // The game aims it at what its own third-person camera ray meets first
+            // (rideLookDirection). The launch itself takes the driver's aim.
+            const Vec3 native = rotate(normalize(from.q), Vec3{0, 0, -1});
+            const float pitch = std::asin(std::clamp(want.y, -1.f, 1.f));
+            const Quat aimed = normalize(multiply(yaw(std::atan2(-want.x, -want.z)), Quat{std::sin(pitch / 2), 0, 0, std::cos(pitch / 2)}));
+            static unsigned traced = 0;
+            if (traced++ < 80)
+                log("Ride shot from=%.2f,%.2f,%.2f native=%.3f,%.3f,%.3f aimed=%.3f,%.3f,%.3f apart=%.1f deg", from.p.x,
+                    from.p.y, from.p.z, native.x, native.y, native.z, want.x, want.y, want.z,
+                    std::acos(std::clamp(dot(native, want), -1.f, 1.f)) * 180 / Pi);
+            std::memcpy(static_cast<uint8_t *>(shooter) + 0x24, &aimed, sizeof aimed);
+            originalFireProjectile(shooter, params, a, b);
+            std::memcpy(static_cast<uint8_t *>(shooter) + 0x24, &from.q, sizeof from.q);
+            return;
+        }
+    }
+    originalFireProjectile(shooter, params, a, b);
+}
 // Lab dinosaurs: legged puppets (not the player) that can be ridden.
 static EntityStep originalLeggedStep = nullptr;
 static void __fastcall leggedStep(void *ride, void *) {
@@ -7414,7 +7785,8 @@ static void *labFindTurret() {
         const uint32_t handle = labSeenRide.load(std::memory_order_relaxed);
         void *ride = handle && resolve ? resolve(handle) : nullptr;
         if (handle && !ride) labSeenRide = 0; // Gone (a load): take the next one.
-        return ride;
+        // A dinosaur far away does not step: the world info's puppet array has it.
+        if (labRideKind() != 4 || ride) return ride;
     }
     void *info = nativeWorldInfo ? nativeWorldInfo() : nullptr;
     if (!info || !laserTurretVtable) return nullptr;
@@ -7451,7 +7823,11 @@ static void *labFindTurret() {
         // puppet/character (0x2b9240, 0x2b98f0).
         const uintptr_t rva = table - laserTurretVtable + 0x2b39e8;
         const bool match = labRideKind() == 2 ? rva == 0x2a8558 || rva == 0x2b8420 :
-                           labRideKind() == 3 ? rva == 0x2b9240 || rva == 0x2b98f0 : rva == 0x2b39e8 || rva == 0x2b9fe0;
+                           labRideKind() == 3 ? rva == 0x2b9240 || rva == 0x2b98f0 :
+                           labRideKind() == 4 ? (rva == 0x29e180 || rva == 0x2b8ac8) &&
+                               reinterpret_cast<int(__thiscall *)(void *)>(reinterpret_cast<uintptr_t *>(table)[0x1fc / 4])(candidate) :
+                           rva == 0x2b39e8 || rva == 0x2b9fe0;
+        if (match && labRideKind() == 4) labNoteRide(candidate);
         if (match && !turret) turret = candidate;
     }
     static unsigned found = 0;
@@ -7548,6 +7924,53 @@ static void __fastcall viewRayCasting(void *brain, void *) {
     const uint32_t handle = pointerHandle(ride);
     std::memcpy(static_cast<uint8_t *>(brain) + 0x1f4, &handle, 4);
 }
+// A hand grenade's start (at the grenade) and aim. The trigger and a quick throw
+// aim where the throwing hand points. A swing goes where the arm swung, or to the
+// other hand's laser dot when that lies the same way (swingTowards).
+static bool grenadeAim(const Snapshot &s, void *p, const Pose &native, Pose &launch, bool &targetValid) {
+    Pose body;
+    const unsigned g = grenadeLaunchHand.load() & 1u;
+    const bool pointed = grenadeQuick.load();
+    const unsigned aim = pointed ? g : 1u - g;
+    targetValid = false;
+    if (!s.rider.handheld() || !vrSession(s) || !fresh(s.input) || !trackingAnchor(p, body) || !controllerTracked(s.input, g))
+        return false;
+    const Vec3 from = worldHandTracking(body, s.origin, s.turn, s.input.head, weaponTracking(s.input, g)).p;
+    const Vec3 swing = rotate(referenceToWorld(body, s.origin, s.turn),
+                              Vec3{grenadeSwing[0].load(), grenadeSwing[1].load(), grenadeSwing[2].load()});
+    Vec3 target{};
+    for (unsigned n = 0; n < 2; ++n)
+        if (s.handle[n] && mountHand(s, n) == aim) {
+            AcquireSRWLockShared(&laserLock);
+            const LaserAim beam = laserAim[n];
+            ReleaseSRWLockShared(&laserLock);
+            const uint64_t now = GetTickCount64();
+            if (beam.valid && beam.owner == s.playerHandle && now >= beam.tickMs && now - beam.tickMs < 250 &&
+                (pointed || swingTowards(from, beam.end, swing))) {
+                target = beam.end;
+                targetValid = true;
+            }
+        }
+    Vec3 fallback = swingDirection(swing);
+    if (pointed || dot(fallback, fallback) < .5f)
+        fallback = rotate(normalize(pointed ? worldHandTracking(body, s.origin, s.turn, s.input.head, s.input.hand[g]).q
+                                            : native.q), Vec3{0, 0, -1});
+    launch = grenadeLaunchPose(from, target, targetValid, fallback);
+    return finite(launch);
+}
+static void sendClientGrenade(const Snapshot &s, void *p) {
+    Pose native, launch;
+    bool targetValid = false;
+    if (!originalViewOrigin) return;
+    originalViewOrigin(p, &native, 0);
+    if (!grenadeAim(s, p, native, launch, targetValid)) return;
+    if (!++clientThrows.grenadeSerial) clientThrows.grenadeSerial = 1;
+    clientThrows.from = launch.p;
+    clientThrows.direction = rotate(launch.q, Vec3{0, 0, -1});
+    clientThrows.grenadeAt = GetTickCount64();
+    log("Grenade (client): throw %u from %.2f,%.2f,%.2f dir=%.2f,%.2f,%.2f", unsigned(clientThrows.grenadeSerial), launch.p.x,
+        launch.p.y, launch.p.z, clientThrows.direction.x, clientThrows.direction.y, clientThrows.direction.z);
+}
 static Pose *__fastcall playerViewOrigin(void *p, void *, Pose *out, int purpose) {
 #ifdef _MSC_VER
     const auto caller = reinterpret_cast<uintptr_t>(_ReturnAddress());
@@ -7555,37 +7978,32 @@ static Pose *__fastcall playerViewOrigin(void *p, void *, Pose *out, int purpose
     const auto caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
 #endif
     originalViewOrigin(p, out, purpose);
+    if (caller == grenadeViewReturn && multiplayer::server() && !local(p)) {
+        // A co-op client's grenade: its own start and direction (its avatar here
+        // looks along the native look, which a headset does not turn).
+        const auto sample = multiplayer::authority(p);
+        const auto &pose = sample.pose;
+        const Vec3 gap = pose.grenadeFrom - out->p;
+        if (sample.negotiated && sample.valid && (pose.throwMask & network::ThrowGrenade) &&
+            dot(gap, gap) < network::GrenadeReach * network::GrenadeReach) {
+            const Pose launch = grenadeLaunchPose(pose.grenadeFrom, {}, false, pose.grenadeDirection);
+            if (finite(launch)) *out = launch;
+            log("Grenade (server): avatar=%08x throw %u from %.2f,%.2f,%.2f dir=%.2f,%.2f,%.2f", unsigned(sample.avatar),
+                unsigned(pose.grenadeSerial), launch.p.x, launch.p.y, launch.p.z, pose.grenadeDirection.x,
+                pose.grenadeDirection.y, pose.grenadeDirection.z);
+        }
+        return out;
+    }
     if (caller == grenadeViewReturn) {
         // The hand-grenade throw (after its cooldown and ammo checks) takes its
-        // start and direction from here: start at the grenade in the right hand,
-        // aimed at the end of the left hand's laser (its aim if it has none).
+        // start and direction from here (grenadeAim).
         // The game then adds its throw pitch and picks the speed from the pitch.
         if (!grenadeLaunching.load() || !nativeMainThread || !nativeMainThread()) return out;
         const auto s = copySnapshot();
-        Pose body;
-        // A quick throw aims where the throwing (right) hand itself points.
-        const unsigned g = grenadeLaunchHand.load() & 1u, aim = grenadeQuick.load() ? g : 1u - g;
-        if (p != s.player || !s.rider.handheld() || !vrSession(s) || !fresh(s.input) || !trackingAnchor(p, body) ||
-            !controllerTracked(s.input, g))
-            return out;
-        const Vec3 from = worldHandTracking(body, s.origin, s.turn, s.input.head, weaponTracking(s.input, g)).p;
-        Vec3 target{};
+        Pose launch;
         bool targetValid = false;
-        for (unsigned n = 0; n < 2; ++n)
-            if (s.handle[n] && mountHand(s, n) == aim) {
-                AcquireSRWLockShared(&laserLock);
-                const LaserAim beam = laserAim[n];
-                ReleaseSRWLockShared(&laserLock);
-                const uint64_t now = GetTickCount64();
-                if (beam.valid && beam.owner == s.playerHandle && now >= beam.tickMs && now - beam.tickMs < 250) {
-                    target = beam.end;
-                    targetValid = true;
-                }
-            }
-        const Pose aimPose = worldHandTracking(body, s.origin, s.turn, s.input.head, s.input.hand[aim]);
-        const Vec3 fallback = controllerTracked(s.input, aim) ? rotate(normalize(aimPose.q), Vec3{0, 0, -1})
-                                                              : rotate(normalize(out->q), Vec3{0, 0, -1});
-        const Pose launch = grenadeLaunchPose(from, target, targetValid, fallback);
+        if (p != s.player || !grenadeAim(s, p, *out, launch, targetValid)) return out;
+        const Vec3 from = launch.p;
         if (finite(launch)) *out = launch;
         grenadeTaken = true;
         const Vec3 d = rotate(launch.q, Vec3{0, 0, -1});
@@ -8488,6 +8906,33 @@ static float aircraftTargetRange(const VehicleLaserSource &source) {
     }
     return settings.laserDistance;
 }
+// Where a ride's driver aims it, from its brain's look (+0x138: heading, pitch up),
+// which a co-op client's driver replicates to the server. A dinosaur shoots along
+// the look; a hover-bike or saucer along its own heading, pitched as the look. The
+// game instead aims at what its third-person camera ray meets first: the ground or
+// a slope near the ride. Turrets, aircraft and the ball have their own aim.
+static bool rideLookDirection(void *ride, Vec3 &out) {
+    if (!ride || !resolve || !turretShootDirection) return false;
+    auto *table = *static_cast<uintptr_t **>(ride);
+    const uintptr_t vtable = reinterpret_cast<uintptr_t>(table);
+    if (!readableMemory(table + 0x5a4 / 4, 4) || table[0x5a4 / 4] == turretShootDirection || vtable == ballVtables[0] ||
+        vtable == ballVtables[1])
+        return false;
+    void *brain = resolve(primaryField(ride, 0x38c));
+    if (!brain) return false;
+    Vec3 look{};
+    std::memcpy(&look, static_cast<uint8_t *>(brain) + 0x138, sizeof look);
+    if (!finite(Pose{{0, 0, 0, 1}, look}) || std::abs(look.y) > 1.5f) return false;
+    float heading = look.x;
+    if (vtable != dinoVtables[0] && vtable != dinoVtables[1]) {
+        Vec3 own{};
+        reinterpret_cast<ShootDirection>(table[0x5a4 / 4])(ride, &own);
+        if (!(own.x * own.x + own.z * own.z > 1e-4f)) return false;
+        heading = std::atan2(-own.x, -own.z);
+    }
+    out = {-std::sin(heading) * std::cos(look.y), std::sin(look.y), -std::cos(heading) * std::cos(look.y)};
+    return std::isfinite(out.x) && std::isfinite(out.y) && std::isfinite(out.z);
+}
 static Vec3 genericBeamOffset{};
 static bool vehicleLaserMuzzle(const Snapshot &s, const Request &request, VehicleLaserSource &source,
                                Pose &muzzle, Vec3 &rayDirection) {
@@ -8522,6 +8967,8 @@ static bool vehicleLaserMuzzle(const Snapshot &s, const Request &request, Vehicl
         reinterpret_cast<ViewOrigin>(table[0xac / 4])(ride, &origin, 1);
         Vec3 direction;
         reinterpret_cast<ShootDirection>(table[0x5a4 / 4])(ride, &direction);
+        // The hover-bike and saucer: pitched as their shots (fireProjectile).
+        if (Vec3 aimed; hoverBeam(source.rider.ride) && rideLookDirection(ride, aimed)) direction = aimed;
         if (!vehicleLaserCurrent(s, request, source) || !nativeLaserPose(origin, direction, muzzle, &rayDirection))
             return false;
         // The ray is cast from the eye along the aim (where shots go); the beam
@@ -11413,7 +11860,8 @@ static bool currentControls(int index, const Snapshot &snapshot, const ControlSa
     // fire[] is native-slot indexed; the trigger is on the controller holding that slot's weapon.
     const unsigned controller = captured.rider.handheld() ? mountHand(snapshot, hand) : hand;
     if ((active && !snapshot.fire[hand]) || !primaryActionEligible(captured.input, controller) ||
-        !primaryActionEligible(snapshot.input, controller) || !trackedHandCurrent(captured.input, snapshot.input, controller) ||
+        !primaryActionEligible(snapshot.input, controller) ||
+        (!captured.rider.seated() && !trackedHandCurrent(captured.input, snapshot.input, controller)) ||
         captured.input.primaryInputGeneration[controller] != snapshot.input.primaryInputGeneration[controller])
         return false;
     if (captured.rider.seated())
@@ -13704,6 +14152,9 @@ static void drawWheelSymbol(WheelBubble bubble,const WheelBillboard &b,float s) 
         box(-.1f,-.1f,.1f,.1f);
         box(-.08f,.34f,.08f,.62f);box(-.08f,-.62f,.08f,-.34f);box(.34f,-.08f,.62f,.08f);box(-.62f,-.08f,-.34f,.08f);
         break;
+    case WheelBubble::Grenade: // A grenade: its body, neck and lever.
+        box(-.34f,-.6f,.34f,.18f);box(-.14f,.18f,.14f,.42f);box(-.14f,.42f,.44f,.56f);
+        break;
     case WheelBubble::VrOptions: // Three sliders.
         for(const auto [v,knob]:{std::pair{.36f,.22f},std::pair{0.f,-.28f},std::pair{-.36f,.08f}}) {
             box(-.58f,v-.05f,.58f,v+.05f);box(knob-.12f,v-.16f,knob+.12f,v+.16f);
@@ -13747,7 +14198,7 @@ static void drawWeaponWheel(unsigned hand,const Pose &head) {
     wheelBatch.ring(0xffffff38u,WheelBillboard{frame.p,ringRight,ringUp},cancel-.0015f,cancel+.0015f,40);
     constexpr uint32_t gold=0xffc23affu;
     const uint32_t handColour=hand ? 0x40dfffffu : 0x60ff40ffu; // Laser colours.
-    constexpr uint32_t bubbleFill[WheelBubbleCount]{0x1d7891d8u,0x6a44a8d8u,0x2f8a46d8u,0xb37a1cd8u,0x4a5566d8u,0x8a3a3ad8u};
+    constexpr uint32_t bubbleFill[WheelBubbleCount]{0x1d7891d8u,0x6a44a8d8u,0x2f8a46d8u,0xb37a1cd8u,0x4a5566d8u,0x8a3a3ad8u,0x4a6a2ad8u};
     const int inHand=weaponOnController(eyeSnapshot,hand); // Not the slot: a lone weapon can be in the other hand.
     const auto drawItem=[&](uint32_t i) {
         const auto &slot=ring.slot[i];
@@ -13807,7 +14258,8 @@ static void drawWeaponWheel(unsigned hand,const Pose &head) {
                 title=wheelBubbleName(slot.bubble);
                 hint=slot.bubble==WheelBubble::QuickSave ? "Release to save" :
                      slot.bubble==WheelBubble::QuickLoad ? "Release to load" :
-                     slot.bubble==WheelBubble::Recenter ? "Release to recenter" : "Release to open";
+                     slot.bubble==WheelBubble::Recenter ? "Release to recenter" :
+                     slot.bubble==WheelBubble::Grenade ? "Release to take or put away" : "Release to open";
             } else {
                 title=weaponName(slot.weapon);
                 empty=!wheelWeaponUsable(ui.usable,slot.weapon);
@@ -14650,7 +15102,7 @@ struct Scaled {
     }
 };
 static Scaled lod, clutter;
-static void frame() {
+static void frame(bool optionsUp) { // The game's video options show and change the unscaled values.
     static bool resolved = false;
     if (!resolved) {
         resolved = true;
@@ -14661,7 +15113,7 @@ static void frame() {
         log("Draw distance cvars lod=%d clutter=%d", lod.cvar != nullptr, clutter.cvar != nullptr);
     }
     const float scale = settings.drawDistance;
-    if (!vrInputLive() || !(scale > 1.001f)) { lod.restore(); clutter.restore(); return; }
+    if (optionsUp || !vrInputLive() || !(scale > 1.001f)) { lod.restore(); clutter.restore(); return; }
     lod.apply(scale, true, .05f, 4.f);
     clutter.apply(scale, false, .2f, 5.f);
     static float noted = 0;
@@ -14681,6 +15133,7 @@ template <class T> struct Override {
     T *cvar = nullptr;
     T configured{}, written{};
     bool active = false;
+    VideoChoice<T> choice; // The player's own choice in the game's video options.
     void apply(T value) {
         if (!cvar) return;
         if (!active || *cvar != written) configured = *cvar;
@@ -14702,7 +15155,22 @@ static void restore() {
     shadows.restore(); anisotropy.restore(); refractions.restore(); forceFlat.restore(); fastFlat.restore();
     offsetMapping.restore(); density.restore(); lod.restore(); distance.restore();
 }
-static void frame() {
+// The game's video options show and change the player's own values: the profile's
+// are taken off while those pages are up (the advanced page reads the settings as
+// it opens and showed the profile's, "reset to lowest"). What is changed there is
+// the player's from then on ([Render] OwnVideoOptions, a bit per setting below).
+static bool chosen(bool optionsUp) {
+    unsigned own = unsigned(settings.ownVideoOptions);
+    const auto note = [&](auto &o, unsigned bit) { if (o.cvar) own = o.choice.note(optionsUp, *o.cvar, own, 1u << bit); };
+    note(shadows, 0); note(anisotropy, 1); note(refractions, 2); note(forceFlat, 3); note(fastFlat, 3);
+    note(offsetMapping, 4); note(density, 5); note(lod, 6); note(distance, 7);
+    if (own == unsigned(settings.ownVideoOptions)) return false;
+    settings.ownVideoOptions = int(own);
+    WritePrivateProfileStringW(L"Render", L"OwnVideoOptions", std::to_wstring(own).c_str(), userSettingsFile(settingsFile).c_str());
+    log("Video options changed by the player: own settings %02x", own);
+    return true;
+}
+static void frame(bool optionsUp) {
     static bool resolved = false;
     if (!settings.lowSpec) { restore(); return; }
     if (!resolved) {
@@ -14721,17 +15189,25 @@ static void frame() {
             forceFlat.cvar != nullptr, fastFlat.cvar != nullptr, offsetMapping.cvar != nullptr, density.cvar != nullptr,
             distance.cvar != nullptr);
     }
-    shadows.apply(0);
-    if (anisotropy.cvar && (!anisotropy.active ? *anisotropy.cvar : anisotropy.configured) > 4) anisotropy.apply(4);
-    refractions.apply(0);
-    forceFlat.apply(1);
-    fastFlat.apply(1);
-    offsetMapping.apply(1);
-    if (density.cvar) density.apply(std::min(.4f, density.active ? density.configured : *density.cvar));
+    if (optionsUp) restore(); // Before the values are compared: they are the player's.
+    chosen(optionsUp);
+    if (optionsUp) return;
+    const auto mine = [](auto &o, unsigned bit) { // Whether the player chose this one.
+        if (!(unsigned(settings.ownVideoOptions) >> bit & 1u)) return false;
+        o.restore();
+        return true;
+    };
+    if (!mine(shadows, 0)) shadows.apply(0);
+    if (!mine(anisotropy, 1) && anisotropy.cvar && (!anisotropy.active ? *anisotropy.cvar : anisotropy.configured) > 4) anisotropy.apply(4);
+    if (!mine(refractions, 2)) refractions.apply(0);
+    if (!mine(forceFlat, 3)) forceFlat.apply(1);
+    if (!mine(fastFlat, 3)) fastFlat.apply(1);
+    if (!mine(offsetMapping, 4)) offsetMapping.apply(1);
+    if (!mine(density, 5) && density.cvar) density.apply(std::min(.4f, density.active ? density.configured : *density.cvar));
     // Detail and clutter distance only while DrawDistance leaves them alone (1).
     if (settings.drawDistance <= 1.001f) {
-        if (lod.cvar) lod.apply(std::max(1.5f, lod.active ? lod.configured : *lod.cvar));
-        if (distance.cvar) distance.apply(std::min(.5f, distance.active ? distance.configured : *distance.cvar));
+        if (!mine(lod, 6) && lod.cvar) lod.apply(std::max(1.5f, lod.active ? lod.configured : *lod.cvar));
+        if (!mine(distance, 7) && distance.cvar) distance.apply(std::min(.5f, distance.active ? distance.configured : *distance.cvar));
     } else { lod.restore(); distance.restore(); }
 }
 } // namespace low_spec
@@ -14791,9 +15267,11 @@ void restoreDrawDistance() noexcept {
 }
 static int __cdecl appForeground() {
     pollSettingsFile(); // Menus too: the options panel opens over the game's menus.
-    draw_distance::frame();
-    low_spec::frame();
-    lens_flares::frame();
+    const bool optionsUp = menus::videoOptionsUp();
+    draw_distance::frame(optionsUp);
+    low_spec::frame(optionsUp);
+    if (optionsUp) lens_flares::restore();
+    else lens_flares::frame();
     applyEyeCanvas();  // In play too: the canvas changes between the front end (16:9) and a level (eye size).
     maintainSpatialAudio();
     voiceFrame();
@@ -17286,6 +17764,9 @@ bool attach(bool headless) {
         ok = symbol(g, "?GetWeaponAbsPlacement@CBaseWeaponEntity@SeriousEngine@@QAEHABVMatrix34f@2@AAV32@@Z",
                     originalWeaponAbs) &&
              ok;
+        // A co-op client's grenade takes its hand's aim here (playerViewOrigin).
+        H(g, "?GetViewOrigin@CPlayerPuppetEntity@SeriousEngine@@UAE?AVQuatVect@2@W4LOSRequestPurpose@2@@Z", playerViewOrigin,
+          originalViewOrigin);
     } else {
         H(g, "?GetCameraPlacement@CPuppetEntity@SeriousEngine@@UAE?AVQuatVect@2@XZ", camera, originalCamera);
         H(g, "?GetProjectionMatrix@CPuppetEntity@SeriousEngine@@QAE?AVMatrix44f@2@XZ", project,
@@ -17438,6 +17919,7 @@ bool attach(bool headless) {
         hud_wrist::install(g, e); // Wrist HUD element tags (no effect in [HUD] Mode=Head).
         hud_wrist::setAmmoSide(&hudAmmoSide);
     }
+    H(g, "?FireProjectile@CShooterEntity@SeriousEngine@@UAEXPAVCGenericProjectileParams@2@MM@Z", fireProjectile, originalFireProjectile);
     if (labRideKind() >= 2) {
         H(g, "?ProcessViewRayCasting@CPlayerBrainEntity@SeriousEngine@@QAEXXZ", viewRayCasting, originalViewRayCasting);
         if (labRideKind() == 2) {

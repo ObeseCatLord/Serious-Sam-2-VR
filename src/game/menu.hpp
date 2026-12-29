@@ -23,6 +23,8 @@ bool movieOnTop();
 bool worldHidden();
 // A menu that takes input is up (not a loading screen or a movie). Main thread.
 bool interactiveMenu();
+// The game's video options, or the page they open from, were opened in the menu now up.
+bool videoOptionsUp();
 // Co-op level films the last level change left waiting for the local player (main
 // thread, after a simulation step): queued once that player is live in the new level.
 void playPendingFilms();

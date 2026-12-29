@@ -422,6 +422,18 @@ void inputSample() {
     // The other hand's wheel is independent and mirrors its bubbles to the left.
     WeaponWheel left;
     assert(left.sample(input, 0, Ids, Count, true, WheelAllBubbles) == -1 && !left.open && left.outer < 0);
+    // A ride's wheel: bubbles only, and its stick steers without picking anything.
+    WeaponWheel ride;
+    Input seat{};
+    ride.sample(seat, 1, Ids, 0, true, WheelAllBubbles, ~0u, true);
+    seat.buttons[1] = WheelOpen;
+    ride.sample(seat, 1, Ids, 0, true, WheelAllBubbles, ~0u, true);
+    assert(ride.open && ride.ring.weapons == 0 && ride.ring.count == WheelBubbleCount);
+    seat.axis[1][0] = 1;
+    ride.sample(seat, 1, Ids, 0, true, WheelAllBubbles, ~0u, true);
+    assert(ride.open && ride.hoverSlot == -1);
+    seat.buttons[1] = 0;
+    assert(ride.sample(seat, 1, Ids, 0, true, WheelAllBubbles, ~0u, true) == -1 && ride.action == WheelBubble::None);
     // An invalid head leaves the wheel stick-only, never anchored at a stale pose.
     input.headValid = 0;
     input.buttons[1] = WheelOpen;

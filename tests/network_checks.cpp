@@ -450,7 +450,7 @@ static void captureBootstrapChecks() {
     }
 }
 static void rawCaptureChecks() {
-    static_assert(WireVersion == 10);
+    static_assert(WireVersion == 11);
     for (unsigned active = 0; active < 2; ++active) {
         auto packet = validPose();
         packet.validMask = uint8_t(1u | (2u << active));
@@ -843,6 +843,33 @@ int main() {
             badCarry = c;
             badCarry.carryTarget.y = std::numeric_limits<float>::infinity();
             check(!validatePose(badCarry), "a non-finite carry target is refused");
+            // Wire 11: a client's own throws, with everything else in the Pose.
+            auto t = c;
+            t.throwMask = ThrowCarried | ThrowGrenade;
+            t.throwSerial = 3;
+            t.grenadeSerial = 9;
+            t.throwVelocity = {4.5f, 6.25f, -12};
+            t.grenadeFrom = {-51, -2.5f, 246};
+            t.grenadeDirection = {0, .6f, -.8f};
+            const auto thrown = encodePose(t);
+            check(parse(thrown, decoded) == ParseResult::Valid && decoded.pose.throwMask == t.throwMask &&
+                      decoded.pose.throwSerial == 3 && decoded.pose.grenadeSerial == 9 && decoded.pose.throwVelocity.z == -12 &&
+                      decoded.pose.grenadeFrom.x == -51 && decoded.pose.grenadeDirection.y == .6f && decoded.pose.carrySerial == 7,
+                  "a carried throw and a grenade throw round trip");
+            check(thrown.size() + 2 + 30 <= InputPoseWireBytes + ThrowExtraWireBytes, "a throw costs little while it repeats");
+            auto badThrow = t;
+            badThrow.throwVelocity.x = 61;
+            check(!validatePose(badThrow), "a throw over the wire cap is refused");
+            badThrow = t;
+            badThrow.throwMask = ThrowGrenade;
+            badThrow.throwSerial = 0;
+            check(!validatePose(badThrow), "a throw velocity without its flag is refused");
+            badThrow = t;
+            badThrow.grenadeDirection = {};
+            check(!validatePose(badThrow), "a grenade without a direction is refused");
+            badThrow = t;
+            badThrow.throwSerial = 0;
+            check(!validatePose(badThrow), "a throw is counted");
         }
         auto bad = m;
         bad.monkeVelocity = {30, 0, 0};

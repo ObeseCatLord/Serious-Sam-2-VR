@@ -16,7 +16,7 @@ namespace ss2vr::network {
 
 constexpr std::string_view CarrierTag = "~SS2VR1~";
 constexpr size_t MaxCarrierAscii = 512;
-constexpr uint8_t WireVersion = 10;
+constexpr uint8_t WireVersion = 11;
 constexpr uint8_t HandMask = 0x03;
 constexpr uint8_t PoseValidMask = 0x07; // bit 0: head, bits 1/2: left/right grip.
 // Presentation and gesture freshness: a remote body or a gesture observation
@@ -132,6 +132,18 @@ enum MonkeMask : uint8_t { MonkeHold = 1, MonkeFling = 2 };
 // (carryMask), a count of requests (carrySerial: a new one is taken once) and
 // where the prop is (carryTarget, world metres). The server takes the prop
 // nearest that point for the client's player and drops it when the mask clears.
+// Thrown by a co-op client's hand (wire 11): the client's own throw, repeated in
+// the Pose for a while and counted, so a lost Pose neither drops nor repeats it.
+// ThrowCarried: the carried prop leaves with throwVelocity (world, m/s).
+// ThrowGrenade: the native grenade throw starts at grenadeFrom (world metres)
+// along grenadeDirection (unit), which the authority's avatar cannot know.
+enum ThrowMask : uint8_t { ThrowCarried = 1, ThrowGrenade = 2 };
+constexpr float ThrowWireMaxSpeed = 60;     // m/s: anything faster is malformed.
+constexpr unsigned ThrowExtraWireBytes = 60; // Over InputPoseWireBytes at most, only while a throw repeats.
+constexpr uint64_t GrenadePressMs = 200;    // A client's throw command is held this long.
+constexpr uint64_t ThrowRepeatMs = 500;     // A client repeats its newest throw this long.
+constexpr uint64_t GrenadeRepeatMs = 1000;  // The grenade's command and its aim travel separately.
+constexpr float GrenadeReach = 2.5f;        // The grenade starts within an arm's reach of the avatar's eyes.
 constexpr float CarryWireMaxCoordinate = 1e6f;
 constexpr float MonkeWireMaxSpeed = 20;    // m/s: anything faster is malformed.
 constexpr uint64_t MonkeHoldAgeMs = 100;   // A hold older than this is not applied.
@@ -188,6 +200,10 @@ struct PosePacket {
     uint8_t carryMask = 0;
     uint16_t carrySerial = 0;
     Vec3 carryTarget{};
+    // Throws (wire 11): see ThrowMask.
+    uint8_t throwMask = 0;
+    uint16_t throwSerial = 0, grenadeSerial = 0;
+    Vec3 throwVelocity{}, grenadeFrom{}, grenadeDirection{};
 };
 inline bool monkeSpeedValid(Vec3 v) {
     return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z) &&
@@ -406,6 +422,19 @@ inline bool validatePose(PosePacket &p) {
                          std::abs(p.carryTarget.y) <= CarryWireMaxCoordinate &&
                          std::abs(p.carryTarget.z) <= CarryWireMaxCoordinate)
                      : (p.carryTarget.x || p.carryTarget.y || p.carryTarget.z)))
+        return false;
+    const auto within = [](Vec3 v, float limit) {
+        return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z) && std::abs(v.x) <= limit &&
+               std::abs(v.y) <= limit && std::abs(v.z) <= limit;
+    };
+    const auto none = [](Vec3 v) { return !v.x && !v.y && !v.z; };
+    if ((p.throwMask & ~(ThrowCarried | ThrowGrenade)) ||
+        ((p.throwMask & ThrowCarried) ? !p.throwSerial || !within(p.throwVelocity, ThrowWireMaxSpeed)
+                                      : p.throwSerial || !none(p.throwVelocity)) ||
+        ((p.throwMask & ThrowGrenade)
+             ? !p.grenadeSerial || !within(p.grenadeFrom, CarryWireMaxCoordinate) || !within(p.grenadeDirection, 1.01f) ||
+                   dot(p.grenadeDirection, p.grenadeDirection) < .9f
+             : p.grenadeSerial || !none(p.grenadeFrom) || !none(p.grenadeDirection)))
         return false;
     for (unsigned hand = 0; hand != 2; ++hand) {
         if (!validGestureHand(p, hand)) return false;
@@ -832,6 +861,11 @@ inline bool readPosePacket(Reader &r, PosePacket &p) {
     if ((p.monkeMask & MonkeFling) && !vector(p.monkeFling)) return false;
     if (!r.u8(p.carryMask) || !r.u16(p.carrySerial)) return false;
     if (p.carryMask && !vector(p.carryTarget)) return false;
+    if (!r.u8(p.throwMask)) return false;
+    if ((p.throwMask & ThrowCarried) && !(r.u16(p.throwSerial) && vector(p.throwVelocity))) return false;
+    if ((p.throwMask & ThrowGrenade) &&
+        !(r.u16(p.grenadeSerial) && vector(p.grenadeFrom) && vector(p.grenadeDirection)))
+        return false;
     return true;
 }
 inline void writePosePacket(std::vector<uint8_t> &out, const PosePacket &p) {
@@ -884,7 +918,11 @@ inline void writePosePacket(std::vector<uint8_t> &out, const PosePacket &p) {
     if (p.monkeMask & MonkeFling) { putFloat(out, p.monkeFling.x); putFloat(out, p.monkeFling.y); putFloat(out, p.monkeFling.z); }
     put8(out, p.carryMask);
     put16(out, p.carrySerial);
-    if (p.carryMask) { putFloat(out, p.carryTarget.x); putFloat(out, p.carryTarget.y); putFloat(out, p.carryTarget.z); }
+    const auto vector = [&](Vec3 v) { putFloat(out, v.x); putFloat(out, v.y); putFloat(out, v.z); };
+    if (p.carryMask) vector(p.carryTarget);
+    put8(out, p.throwMask);
+    if (p.throwMask & ThrowCarried) { put16(out, p.throwSerial); vector(p.throwVelocity); }
+    if (p.throwMask & ThrowGrenade) { put16(out, p.grenadeSerial); vector(p.grenadeFrom); vector(p.grenadeDirection); }
 }
 inline const char Base64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 inline int base64Value(char c) {

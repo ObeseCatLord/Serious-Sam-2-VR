@@ -377,7 +377,7 @@ struct WeaponWheel {
     // `usable`: a bit per native weapon id the game would fire now. Others still
     // hover (their name and empty ring show) but releasing on them picks nothing.
     int sample(const Input &input, unsigned hand, const int *ids, uint32_t count, bool allowed,
-               uint32_t bubbles = 0, uint32_t usable = ~0u) {
+               uint32_t bubbles = 0, uint32_t usable = ~0u, bool pointOnly = false) {
         if (hand >= 2) { cancel(); return -1; }
         outer = hand ? 1.f : -1.f;
         // A move action already held when opening stays locomotion until
@@ -388,7 +388,10 @@ struct WeaponWheel {
             keepMoving = false;
         else if (!previousHold)
             keepMoving = true;
-        return update(held, keepMoving ? 0.f : input.axis[hand][0], keepMoving ? 0.f : input.axis[hand][1],
+        // pointOnly: the stick stays the ride's (on a pad that is also the wheel's
+        // button, steering must not pick anything).
+        const bool stick = !keepMoving && !pointOnly;
+        return update(held, stick ? input.axis[hand][0] : 0.f, stick ? input.axis[hand][1] : 0.f,
                       ids, count, allowed && !(input.blockedWheels & (1u << hand)), wheelPointer(input, hand),
                       bubbles, usable);
     }

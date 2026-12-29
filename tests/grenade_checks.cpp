@@ -18,6 +18,23 @@ int main() {
         q.thrown();
         assert(!q.holding());
     }
+    {
+        // The trigger throws the held grenade: a fresh pull only, and the weapon waits for its release.
+        GrenadeThrow q;
+        assert(!q.trigger(1, true, 100) && !q.blocksFire());
+        q.press(1);
+        assert(!q.trigger(1, true, 110) && q.state == GrenadeThrow::State::Held); // Down since before.
+        assert(!q.trigger(0, true, 120) && !q.trigger(.5f, true, 130));
+        assert(!q.trigger(1, false, 140) && !q.trigger(1, true, 150)); // Tracking lost: up again first.
+        q.trigger(0, true, 160);
+        assert(q.trigger(1, true, 170) && q.state == GrenadeThrow::State::Launching && q.byTrigger && q.hand == 1);
+        q.thrown();
+        assert(!q.holding() && !q.byTrigger && q.blocksFire());
+        assert(!q.trigger(1, true, 200) && q.blocksFire());
+        assert(!q.trigger(0, true, 210) && !q.blocksFire());
+        q.press(1);
+        assert(q.state == GrenadeThrow::State::Held && !q.triggerReady);
+    }
     GrenadeThrow g;
     // Idle: motion does nothing.
     assert(!g.update(true, {0, 1, 0}, 100, forward) && !g.holding());
@@ -57,5 +74,15 @@ int main() {
     assert(std::abs(rotate(up.q, {1, 0, 0}).y) < 1e-4f); // Right stays level.
     const Pose fallback = grenadeLaunchPose({0, 0, 0}, {NAN, 0, 0}, false, {-1, 0, 0});
     assert(near(rotate(fallback.q, {0, 0, -1}), {-1, 0, 0}));
+    // A swing keeps its own direction; the other hand's laser counts only the same way.
+    g.clear();
+    g.press(1);
+    for (int i = 0; i < 12 && g.state == GrenadeThrow::State::Held; ++i, t += 11) g.update(true, {0, 1, -.05f * i}, t, forward);
+    assert(near(g.swing, {0, 0, -1}));
+    assert(swingTowards({0, 1, 0}, {1, 1, -20}, g.swing));
+    assert(!swingTowards({0, 1, 0}, {.2f, 0, -.5f}, g.swing)); // The floor by a hanging hand.
+    assert(!swingTowards({0, 1, 0}, {20, 1, -1}, g.swing));
+    assert(near(swingDirection({0, -3, -3}), Vec3{0, -.1f, -1} * (1 / std::sqrt(1.01f)))); // The hand's fall is not the aim.
+    assert(near(swingDirection({0, 0, 0}), {0, 0, 0}));
     std::puts("Grenade throw checks passed");
 }

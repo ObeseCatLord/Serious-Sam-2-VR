@@ -227,6 +227,20 @@ static void __cdecl poll() {
 bool interactiveMenu() {
     return active() && interactive && interactive() && !movieOnTop();
 }
+bool videoOptionsUp() {
+    // CMSOptionsSelection opens CMSVideoOptions, which opens CMSAdvancedVideoOptions
+    // (Sam2Game vtables). Kept until the menus close: a question box over the pages
+    // is another menu, and Apply may still follow it.
+    static bool up = false;
+    const uintptr_t menu = active() ? current() : 0;
+    if (!menu) return up = false;
+    if (!up && readable(menu, 4)) {
+        const uintptr_t table = read32(menu) - base;
+        up = table == 0x2dc718 || table == 0x2de4c0 || table == 0x2d8ba8;
+        if (up) log("Video options up: the game's own graphics values are shown");
+    }
+    return up;
+}
 bool active() {
     bool result = hooksReady.load(std::memory_order_acquire) && current() != 0;
     if (!result) {

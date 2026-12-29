@@ -2782,6 +2782,13 @@ static void releaseEyeCanvas(const char *why) noexcept {
         }
     }
     canvasResizePending = true;
+    // Say so on the desktop: the game looks as if the mod were not there.
+    if (const HWND window = device ? gameWindow() : nullptr) {
+        wchar_t title[200];
+        _snwprintf(title, 199, L"Serious Sam 2 - VR did not start (%S). Start the headset's runtime first; details in Bin\\SS2VR.log", why);
+        title[199] = 0;
+        SetWindowTextW(window, title);
+    }
     log("VR unavailable (%s): desktop play with the game's own window canvas and resolution %dx%d", why,
         pixResWidth ? *pixResWidth : 0, pixResHeight ? *pixResHeight : 0);
 }

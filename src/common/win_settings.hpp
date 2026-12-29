@@ -124,6 +124,8 @@ inline VrSettings loadSettings(const std::wstring &filename) {
     settings.stereoCameras = number(L"Cutscenes", L"StereoCameras", 1, 0, 1) >= .5f;
     settings.followCameraPitch = number(L"Cutscenes", L"FollowCameraPitch", 0, 0, 1) >= .5f;
     settings.cutFade = number(L"Cutscenes", L"CutFade", 1, 0, 1) >= .5f;
+    settings.ownVideoOptions = int(number(L"Render", L"OwnVideoOptions", 0, 0, 255) + .5f);
+    settings.evenFrames = profiled(L"Render", L"EvenFrames", 0, 1, 0, 1) >= .5f;
     settings.refreshRate = profiled(L"Render", L"RefreshRate", 0, 72, 0, 240);
     settings.drawDistance = profiled(L"Render", L"DrawDistance", 2, 1, 1, 4);
     settings.throwStrength = number(L"Throwing", L"Strength", 2.5f, .5f, 5);

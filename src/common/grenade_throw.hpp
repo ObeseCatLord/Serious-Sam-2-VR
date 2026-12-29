@@ -6,7 +6,8 @@
 // Immersive hand grenades. The grenade button puts a grenade in a hand (the game
 // passes the right one, its weapon put away meanwhile);
 // a throwing motion of that hand (fast and away from the body) releases it, and
-// it flies toward where the other hand's laser points. Pressing the button again
+// it flies where the arm swung, or to the other hand's laser when that points the
+// same way (swingTowards). Pressing the button again
 // puts the grenade away. Positions are in tracking space (metres), times in ms.
 namespace ss2vr {
 struct GrenadeThrow {
@@ -22,12 +23,15 @@ struct GrenadeThrow {
     struct Sample { Vec3 p; uint64_t t; };
     Sample history[Samples]{};
     unsigned count = 0, next = 0;
+    bool triggerReady = false; // The holding hand's trigger was up while it held the grenade.
+    bool byTrigger = false;    // Thrown with the trigger: aimed where the throwing hand points.
+    bool triggerDown = false;  // Still down from that throw: the weapon must not fire.
 
     bool holding() const { return state != State::Idle; }
-    void clear() { state = State::Idle; count = next = 0; }
+    void clear() { state = State::Idle; count = next = 0; triggerReady = byTrigger = false; }
     // The grenade button: take a grenade into `offHand`, or put it away.
     void press(unsigned offHand) {
-        if (state == State::Idle) { state = State::Held; hand = offHand & 1; count = next = 0; }
+        if (state == State::Idle) { state = State::Held; hand = offHand & 1; count = next = 0; triggerReady = byTrigger = false; }
         else if (state == State::Held) clear();
     }
     // The hand's velocity over the last Window, from the recorded samples.
@@ -44,6 +48,8 @@ struct GrenadeThrow {
         }
         return false;
     }
+    // Where the swing went (tracking space), kept from the poll that started the throw.
+    Vec3 swing{};
     // One poll of the holding hand. `forward` is the body's horizontal forward.
     // Returns true on the poll the throw starts.
     bool update(bool tracked, Vec3 handPosition, uint64_t now, Vec3 forward) {
@@ -67,9 +73,23 @@ struct GrenadeThrow {
         if (dot(v, f) < ThrowForward * speed) return false;
         state = State::Launching;
         launchedAt = now;
+        swing = v * (1 / speed);
         return true;
     }
     // Quick throw ([Grenades] QuickThrow): launch at once from `fromHand`, no holding.
+    // The trigger of the hand that holds the grenade throws it as well (a fresh pull).
+    bool trigger(float value, bool live, uint64_t now) {
+        if (live && value < .2f) triggerDown = false;
+        if (state != State::Held) return false;
+        if (!live || !std::isfinite(value)) { triggerReady = false; return false; }
+        if (value < .2f) triggerReady = true;
+        if (!triggerReady || !(value > .65f)) return false;
+        launchNow(hand, now);
+        byTrigger = triggerDown = true;
+        return true;
+    }
+    // The hand's weapon is away, or the pull that threw the grenade is not over.
+    bool blocksFire() const { return holding() || triggerDown; }
     void launchNow(unsigned fromHand, uint64_t now) {
         clear();
         hand = fromHand & 1;
@@ -79,6 +99,22 @@ struct GrenadeThrow {
     // The game threw it (or refused, e.g. no grenades left).
     void thrown() { clear(); }
 };
+// A swung grenade goes to the other hand's laser dot only when that lies roughly
+// where the arm swung (45 degrees, seen from above): a hand hanging at the side
+// used to send it to the floor.
+inline bool swingTowards(Vec3 from, Vec3 target, Vec3 swing) {
+    const Vec3 d = target - from;
+    const float a = std::sqrt(d.x * d.x + d.z * d.z), b = std::sqrt(swing.x * swing.x + swing.z * swing.z);
+    return std::isfinite(a) && std::isfinite(b) && a > 2 && b > 1e-3f && (d.x * swing.x + d.z * swing.z) > .707f * a * b;
+}
+// A swing's own direction: the arm's heading, its height held to a throw's (the
+// hand comes down at the end of a swing; the game adds its throw pitch).
+inline Vec3 swingDirection(Vec3 swing) {
+    const float flat = std::sqrt(swing.x * swing.x + swing.z * swing.z);
+    if (!std::isfinite(flat) || flat < 1e-3f) return {};
+    const float rise = std::fmax(-.1f, std::fmin(.6f, swing.y / flat)), n = std::sqrt(1 + rise * rise);
+    return {swing.x / flat / n, rise / n, swing.z / flat / n};
+}
 // The throw's pose for the game: at the grenade, its -Z toward `target` (the
 // laser's end), level (no roll). Falls back to `fallback` as the direction.
 inline Pose grenadeLaunchPose(Vec3 from, Vec3 target, bool targetValid, Vec3 fallback) {

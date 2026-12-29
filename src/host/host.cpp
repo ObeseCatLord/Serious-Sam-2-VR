@@ -6,6 +6,7 @@
 #include "common/bindings.hpp"
 #include "common/color.hpp"
 #include "common/controls.hpp"
+#include "common/frame_cadence.hpp"
 #include "common/frame_policy.hpp"
 #include "common/gaze.hpp"
 #include "common/menu_key.hpp"
@@ -1582,6 +1583,7 @@ struct Host {
     uint64_t completed = 0, timeouts = 0, fullSlots = 0, discarded = 0, imageTimeouts = 0, invalidViews = 0, copyWaits = 0;
     uint64_t requestLoop = 0, lastCompletionLoop = 0, eagerRequests = 0, copyRetries = 0;
     bool retryRequest = false, retryEager = false;
+    FrameCadence cadence; // [Render] EvenFrames.
     Request retried{};
     uint64_t retired = 0, submissions = 0, reused = 0, lastSubmittedSequence = 0;
     ULONGLONG lastDiagnostics = 0, lastMutexDiagnostic = 0;
@@ -2782,6 +2784,16 @@ struct Host {
                 throw std::runtime_error("Image retirement before session stop timed out");
             Sleep(1);
         }
+    }
+    // A finished pair waits to be shown (it is not taken).
+    bool pairWaiting() {
+        Mutex lock(channel, 1);
+        if (!lock) return false;
+        for (int i = 0; i < 2; i++)
+            if (outstanding[i].active && !outstanding[i].expired &&
+                channel.shared->slot[i].state == SlotState::Ready && channel.shared->slot[i].gpuReady)
+                return true;
+        return false;
     }
     void pollEyes() {
         int candidate = -1;
@@ -4007,7 +4019,19 @@ struct Host {
                             hudAnchor.reset();
                     }
                     const uint64_t completedBefore = completed;
-                    pollEyes();
+                    // Even frames: a game slower than the display shows a new pair every
+                    // Nth display frame, and one pair is in flight at a time.
+                    const bool even = settings.evenFrames;
+                    if (!even || cadence.step(cadence.every > 1 && pairWaiting())) pollEyes();
+                    if (even) {
+                        if (completed != completedBefore) cadence.shown();
+                        if (cadence.decide()) {
+                            char line[120];
+                            std::snprintf(line, sizeof line, "Even frames: a new image every %u display frames (display %.1f Hz)",
+                                          cadence.every, frameState.predictedDisplayPeriod > 0 ? 1e9 / double(frameState.predictedDisplayPeriod) : 0.);
+                            log.write(line);
+                        }
+                    }
                     // A pair that took two display frames or more: the game is behind the
                     // display, so its next request is posted now (with the other still in
                     // flight) instead of a display frame later, which it spent idle. A game
@@ -4018,7 +4042,7 @@ struct Host {
                         behind = settings.eagerRequests && lastCompletionLoop && requestLoop - lastCompletionLoop >= 2;
                         lastCompletionLoop = requestLoop;
                     }
-                    const Admission admission = requestEyes(request, completed == completedBefore || behind);
+                    const Admission admission = requestEyes(request, (completed == completedBefore || behind) && cadence.every == 1);
                     if (behind && admission == Admission::Posted) ++eagerRequests;
                     // The slot just consumed is the only free one and its zero-copy eye copy
                     // was issued a moment ago: asked again once this frame is submitted.
@@ -4032,6 +4056,7 @@ struct Host {
                             layers.push_back(reinterpret_cast<const XrCompositionLayerBaseHeader *>(&insetLayer));
                     }
                 } else {
+                    cadence.pause();
                     invalidateCachedPair();
                     cancelRequests();
                     discardEyeAcquisitions();

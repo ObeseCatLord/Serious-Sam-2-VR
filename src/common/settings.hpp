@@ -54,6 +54,11 @@ struct VrSettings {
     // Low-spec profile (Steam Frame and other ARM64 machines running the game under
     // emulation): lower defaults and the game's costly effects off (see LowSpec).
     bool lowSpec = false;
+    // The graphics settings the player chose in the game's own video options while
+    // the low-spec profile was on (a bit each): the profile leaves those alone.
+    int ownVideoOptions = 0;
+    // A game slower than the display shows every image equally long (frame_cadence.hpp).
+    bool evenFrames = false;
     // A request posted in the same display frame as a finished pair when the game is
     // behind the display (the game never idles a display frame waiting for work).
     bool eagerRequests = false;

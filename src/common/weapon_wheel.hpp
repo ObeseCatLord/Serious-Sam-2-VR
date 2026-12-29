@@ -13,8 +13,8 @@ namespace ss2vr {
 // on it; the game only offers and draws the bubble). Recenter recentres the
 // tracking origin as the recenter action does (that action has no default
 // button on every controller).
-enum class WheelBubble : int32_t { None = -1, Netricsa, Menu, QuickSave, QuickLoad, VrOptions, Recenter };
-inline constexpr uint32_t WheelBubbleCount = 6, WheelSlotCount = WeaponCount + WheelBubbleCount;
+enum class WheelBubble : int32_t { None = -1, Netricsa, Menu, QuickSave, QuickLoad, VrOptions, Recenter, Grenade };
+inline constexpr uint32_t WheelBubbleCount = 7, WheelSlotCount = WeaponCount + WheelBubbleCount;
 inline constexpr uint32_t wheelBubbleBit(WheelBubble bubble) {
     return bubble == WheelBubble::None ? 0u : 1u << uint32_t(bubble);
 }
@@ -35,6 +35,7 @@ inline const wchar_t *wheelBubbleName(WheelBubble bubble) {
     case WheelBubble::QuickLoad: return L"Quick Load";
     case WheelBubble::VrOptions: return L"VR Options";
     case WheelBubble::Recenter: return L"Recenter";
+    case WheelBubble::Grenade: return L"Grenade";
     default: return L"";
     }
 }

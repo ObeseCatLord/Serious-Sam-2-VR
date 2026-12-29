@@ -106,10 +106,10 @@ inline OptionsRow vrOptionRow(unsigned item, const VrSettings &settings, const V
                 L"Move like a gorilla: a hand on the floor or a wall stays put and pushing it moves you; let go while moving to fling yourself. The stick still walks, slower. In co-op the server must allow it."};
     case OptQuickGrenade:
         return {L"Quick grenades", onOff(settings.quickGrenade),
-                L"The grenade action (by default the right stick click) throws a grenade straight from the right hand where it points, instead of taking one in hand to throw."};
+                L"The grenade action throws a grenade at once where the right hand points. Off: it takes one in hand; the trigger or a swing of the hand throws it, the action again puts it away."};
     case OptScopeEye:
         return {L"Scope by eye", onOff(settings.scopeZoomByEye),
-                L"A sniper rifle zooms (its stronger scoped shot) while your eye is close behind its scope looking down it. Off: the zoom button. The scope's crosshair turns bold and its picture bright while zoomed."};
+                L"A sniper rifle zooms (its stronger scoped shot) while your eye is close behind its scope looking down it. Off: the zoom button only. The scope's crosshair turns bold and its picture bright while zoomed."};
     case OptBodyMode:
         return {L"Player body", settings.fullBody ? L"Full body" : L"Standard",
                 L"Standard shows Sam's gloves and weapons. Full body adds a tracked torso, arms and legs, with seated poses in vehicles."};
@@ -136,7 +136,7 @@ inline OptionsRow vrOptionRow(unsigned item, const VrSettings &settings, const V
                 L"While driving or flying you see Sam's gloved hands at your controllers. Their fingers follow yours and close around the stick or wheel you hold."};
     case OptEyeAim:
         return {L"Eye-tracked vehicle aim", onOff(settings.vehicleEyeAim),
-                L"With eye tracking, a vehicle's guns and laser aim where your eyes look instead of where your head points (turrets and Air Fighter pitch still follow your head). Without a usable gaze the head aims.",
+                L"With eye tracking, a vehicle's guns and laser aim where your eyes look instead of where your head points (turrets and Air Fighter pitch still follow your head; the hover-bike and saucer only aim up and down). Without a usable gaze the head aims.",
                 settings.vehicleEyeAim && !eyeTracking ? L"No eye tracking right now: the head aims" : L""};
     case OptScale:
         return {L"Render resolution", format(L"%.0f%%", double(std::lround(settings.renderScale * 100))),

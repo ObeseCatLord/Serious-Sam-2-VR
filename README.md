@@ -3,7 +3,7 @@
 Serious Sam 2 VR is an OpenXR mod for the Steam version of Serious Sam 2, for PC VR
 (Windows or Linux) and the **Steam Frame standalone**.
 
-[Install](#installation) · [Install on Steam Frame (standalone)](#steam-frame-standalone)
+[Install](#installation)
 <p>
   <img src="docs/media/vr-combat.gif" width="360" height="360" alt="VR combat with tracked dual weapons">
   <img src="docs/media/vr-outdoors.gif" width="360" height="360" alt="VR gameplay outdoors">
@@ -68,6 +68,9 @@ the game's menus. Every setting is listed and explained in `Bin/SS2VR/SS2VR.ini`
 in the game folder. To change one by hand, put it (with its `[Section]`) in
 `Bin/SS2VR/SS2VR.user.ini`: that file wins and is kept by updates.
 
+On the Steam Frame, set SteamVR's refresh rate to 144 or 72 Hz: the mod shows an
+even 72 images a second at either.
+
 ### VR controllers
 
 Every control is its own named action, and nothing is tied to a button in the
@@ -79,17 +82,17 @@ The grip only grabs.
 
 | Action (SteamVR name) | What it does | Index default |
 | --- | --- | --- |
-| Fire | Fire that hand's weapon; click in menus | Trigger |
+| Fire | Fire that hand's weapon; throw a held grenade or carried object; click in menus | Trigger |
 | Move | Move (relative to where you look); navigate menus | Left stick |
 | Turn | Smooth or snap turn; steer and aim rides | Right stick |
-| Grab, Grab (analog) | Objects (and throw them), a second weapon hand, the steering wheel, the flight stick | Grip |
+| Grab, Grab (analog) | Objects (let go while swinging to throw), a second weapon hand, the steering wheel, the flight stick | Grip |
 | Weapon wheel (hold), (press, analog) | That hand's weapon wheel | Trackpad press |
 | Jump | Jump | Right A |
 | Use | Use, enter/leave vehicles and turrets | Right B |
 | Pause menu | Pause menu | Left B |
 | Reload | Reload | Left A |
 | Sprint (toggle) | Sprint | Left stick click |
-| Grenade | Take or put away a grenade | Right stick click |
+| Grenade | Take or put away a grenade (its trigger or a swing throws it) | Right stick click |
 | Sniper zoom | Zoom the sniper in that hand (or look through its scope) | Either stick click |
 | Recenter | Recenter; held 2 s also levels the view | None (wheel bubble) |
 | Netricsa | Open or close Netricsa | None (wheel bubble) |
@@ -98,6 +101,12 @@ The grip only grabs.
 | Aircraft: see-through window | Toggle the see-through cockpit window | Left A |
 | Menus: select (A), back (B) | The game's menus, the VR options panel, Netricsa | Right A, right B |
 | Menus: X function, Y function | The menus' X and Y prompts; Y also turns Netricsa's page | Left A, left B |
+
+**Throwing.** Press Grenade to take one in the right hand. Pull that hand's trigger
+to throw it where the hand points, or swing the hand to throw it that way. Without
+a Grenade button (Touch and Vive by default) the weapon wheel has a grenade bubble.
+An object picked up with the grip is thrown by letting go during a swing. Any
+carried object is thrown where the hand points by the trigger, and Use puts it down.
 
 Choose **VR options → Movement → Player body** to switch views during play.
 
@@ -114,8 +123,9 @@ In Standard, `EmptyHands` and `VehicleHands` under `[Vehicles]` control free
 and vehicle hands separately. The body mode is saved as `[Comfort] FullBody`.
 Other players’ views are unchanged.
 
-The sniper zoom shares a button with other actions by default: a hand holding a
-sniper takes that button's press for zoom, and only then. A translucent amber ring fills clockwise around the scope as the
+A sniper zooms while your eye is close behind its scope. With **Scope by eye** off
+it zooms on the Sniper zoom button instead: the hand holding the sniper then takes
+that press, even where the button is shared with another action. A translucent amber ring fills clockwise around the scope as the
 shot charges. The lens pulses gently at full charge.
 
 On the Air Fighter, ground hover-bike and saucer, squeeze to take the handles, then
@@ -150,7 +160,11 @@ aircraft laser's world-space endpoint. It shows the initial line of flight.
 Guided rounds may turn after launch. Set `SeeThroughCrosshair=0` to hide it.
 The marker shows viewing direction and does not predict projectile impact.
 The right trigger fires. The weapon wheel's bubbles open
-Netricsa, the game menu, VR options, quick save/load and recenter.
+Netricsa, the game menu, VR options, quick save/load and recenter. They are
+also there on a ride, without the weapons.
+
+Dinosaurs shoot where the right hand points; a laser shows where. The left stick
+walks and the right stick turns.
 
 Other controllers (defaults):
 
@@ -164,7 +178,7 @@ Other controllers (defaults):
 
 On every controller the left trigger descends in an aircraft, the left stick
 moves and the right stick turns. Sprint is the left stick click, grenade the right
-stick click (Touch: none by default), and the sniper zoom either stick click (Touch:
+stick click (Touch and Vive: the wheel's grenade bubble), and the sniper zoom either stick click (Touch:
 the left one only; Vive: the left pad click and the right menu button). The menu prompts show the button
 each menu action is bound to, and the game's "Press ..." prompts name the bound
 button.
