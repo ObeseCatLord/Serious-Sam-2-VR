@@ -16,7 +16,7 @@ namespace ss2vr::network {
 
 constexpr std::string_view CarrierTag = "~SS2VR1~";
 constexpr size_t MaxCarrierAscii = 512;
-constexpr uint8_t WireVersion = 13;
+constexpr uint8_t WireVersion = 14;
 constexpr uint8_t HandMask = 0x03;
 constexpr uint8_t PoseValidMask = 0x07; // bit 0: head, bits 1/2: left/right grip.
 // Presentation and gesture freshness: a remote body or a gesture observation

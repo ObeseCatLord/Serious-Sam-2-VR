@@ -40,7 +40,7 @@ enum OptionsItem : unsigned {
     // Interface
     OptHud, OptHudSize, OptWristMic, OptWristPlayers, OptWristPanelOffset, OptLasers, OptLaserRange, OptAmmoScreens, OptMenuDistance, OptMenuSize,
     // Vehicles
-    OptGripTurn, OptCockpits, OptSeeThrough, OptFlightStick, OptVehicleHands, OptEyeAim,
+    OptGripTurn, OptCockpits, OptSeeThrough, OptFlightStick, OptVehicleHands, OptEyeAim, OptHoverAim, OptHeadSteer,
     OptCount
 };
 inline constexpr unsigned OptionsPageCount = 6;
@@ -63,7 +63,7 @@ inline constexpr OptionKey OptionKeys[OptCount] = {
     {L"HUD", L"WristPanelOffsetCm"},     {L"Laser", L"Enabled"}, {L"Laser", L"MaxDistanceMeters"},
     {L"Weapons", L"AmmoScreens"}, {L"Comfort", L"MenuDistanceMeters"}, {L"Comfort", L"MenuWidthMeters"},
     {L"Vehicles", L"GripTurnRateDegrees"}, {L"Vehicles", L"Cockpits"}, {L"Vehicles", L"SeeThroughCockpit"}, {L"Vehicles", L"FlightStick"}, {L"Vehicles", L"VehicleHands"},
-    {L"Vehicles", L"EyeAim"}};
+    {L"Vehicles", L"EyeAim"}, {L"Rides", L"HovercraftAim"}, {L"Rides", L"HeadSteering"}};
 inline unsigned pageItems(unsigned page) { return page < OptionsPageCount ? OptionsPageStart[page + 1] - OptionsPageStart[page] : 0; }
 struct OptionsContext {
     bool vr = true;          // In VR; false on the desktop, where VR-only settings are greyed out.
@@ -139,8 +139,15 @@ inline OptionsRow vrOptionRow(unsigned item, const VrSettings &settings, const V
                 L"While driving or flying you see Sam's gloved hands at your controllers. Their fingers follow yours and close around the stick or wheel you hold."};
     case OptEyeAim:
         return {L"Eye-tracked vehicle aim", onOff(settings.vehicleEyeAim),
-                L"With eye tracking, a vehicle's guns and laser aim where your eyes look instead of where your head points (turrets and Air Fighter pitch still follow your head; the hover-bike and saucer only aim up and down). Without a usable gaze the head aims.",
+                L"With eye tracking, a vehicle's guns and laser aim where your eyes look instead of where your head points (turrets and Air Fighter pitch still follow your head). Without a usable gaze the head aims.",
                 settings.vehicleEyeAim && !eyeTracking ? L"No eye tracking right now: the head aims" : L""};
+    case OptHoverAim:
+        return {L"Hover-bike and saucer aim", settings.hoverAim == 0 ? L"With the vehicle" : settings.hoverAim == 1 ? L"Head" : L"Hand",
+                L"Head: the guns shoot where you look, however the vehicle turns. Hand: where the hand that fires points (your head while you hold the handles). With the vehicle: straight ahead of it, your head only aims up and down.",
+                settings.hoverAim == 1 && settings.vehicleEyeAim && eyeTracking ? L"Your eyes aim while eye-tracked vehicle aim is on" : L""};
+    case OptHeadSteer:
+        return {L"Steer with your head", onOff(settings.headSteering),
+                L"The hover-bike and saucer turn to where you look. The turn stick and the handles still work: they turn your view, and the vehicle with it. Off: only the stick and the handles steer."};
     case OptScale:
         return {L"Render resolution", format(L"%.0f%%", double(std::lround(settings.renderScale * 100))),
                 L"Each eye's resolution as a share of what the headset recommends. Lower is faster, higher is sharper.", L"",
@@ -307,6 +314,8 @@ inline bool changeOption(unsigned item, int direction, VrSettings &settings, con
     case OptFlightStick: toggle(settings.flightStick.enabled); break;
     case OptVehicleHands: toggle(settings.vehicleHands); break;
     case OptEyeAim: toggle(settings.vehicleEyeAim); break;
+    case OptHoverAim: cycle(settings.hoverAim, 3); break;
+    case OptHeadSteer: toggle(settings.headSteering); break;
     case OptBodyMode: toggle(settings.fullBody); break;
     case OptCutscenes: toggle(settings.stereoCameras); break;
     case OptScale: number(settings.renderScale, .1f, .5f, 2.f); break; // Applies at once: the eye size is republished every loop.

@@ -134,6 +134,8 @@ struct VrSettings {
     // ColdEffectStrength: its opacity at the edge when frozen through (0..1).
     bool coldEffect = true;
     float coldEffectStrength = .35f;
+    int hoverAim = 0; // [Rides] HovercraftAim (common/hover_aim.hpp): 0 with the vehicle, 1 head, 2 hand.
+    bool headSteering = false; // [Rides] HeadSteering: hovering vehicles turn to where the head faces.
     bool rideHeadPitch = true; // [Rides] HeadPitchAim: a ride's guns pitch with the head.
     // [Vehicles] GripTurnRateDegrees: holding a ride's own controls turned turns
     // it at up to this rate (a control stick); 0 turns it with the hands 1:1.

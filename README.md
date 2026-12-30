@@ -136,7 +136,8 @@ shot charges. The lens pulses gently at full charge.
 On the Air Fighter, ground hover-bike and saucer, squeeze to take the handles, then
 tilt your hands or push one forward and pull the other back. The position at
 grab is neutral. Push the left hand forward to turn right. Squeeze again to
-release. The thumbstick still turns and looking up or down aims vertically.
+release. The thumbstick still turns, and you aim the Air Fighter up and down by
+looking.
 On a steering wheel, hold both sides of the rim to use push-pull steering.
 You can still rotate the rim with one or both hands. The rolling ball keeps its
 existing head-relative movement and thumbstick controls.
@@ -167,6 +168,13 @@ The marker shows viewing direction and does not predict projectile impact.
 The right trigger fires. The weapon wheel's bubbles open
 Netricsa, the game menu, VR options, quick save/load and recenter. They are
 also there on a ride, without the weapons.
+
+The hover-bike and the saucer shoot straight ahead, as in the flat game: the turn
+stick or their handles aim them sideways and looking aims them up and down. Either
+trigger shoots. **VR options → Vehicles** has two options for them. *Aim* set to
+*Head* shoots where you look in every direction while the stick or handles only
+steer, and *Hand* shoots where your hand points. *Steer with your head* turns the
+vehicle to where you look.
 
 Dinosaurs shoot where your hand points; a laser shows where. Either trigger shoots
 and makes its hand the aiming one. The left stick

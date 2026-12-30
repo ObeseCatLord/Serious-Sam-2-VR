@@ -88,6 +88,8 @@ inline VrSettings loadSettings(const std::wstring &filename) {
     settings.singlePass = number(L"Render", L"SinglePass", 1, 0, 1) >= .5f;
     settings.instantRides = number(L"Rides", L"InstantTransitions", 1, 0, 1) >= .5f;
     settings.creatureHandAim = number(L"Rides", L"HandAimCreatures", 1, 0, 1) >= .5f;
+    settings.hoverAim = int(number(L"Rides", L"HovercraftAim", 0, 0, 2) + .5f);
+    settings.headSteering = number(L"Rides", L"HeadSteering", 0, 0, 1) >= .5f;
     settings.rideHeadPitch = number(L"Rides", L"HeadPitchAim", 1, 0, 1) >= .5f;
     settings.spatialAudio = number(L"Audio", L"Spatial", 1, 0, 1) >= .5f;
     settings.audioOcclusion = number(L"Audio", L"Occlusion", 1, 0, 1) >= .5f;

@@ -71,6 +71,7 @@ inline Matrix34 matrix(Pose p) {
              1 - 2 * (x * x + z * z), 2 * (y * z - x * w), p.p.y, 2 * (x * z - y * w), 2 * (y * z + x * w),
              1 - 2 * (x * x + y * y), p.p.z}};
 }
+inline Quat pitchRotation(float angle) { return {std::sin(angle / 2), 0, 0, std::cos(angle / 2)}; } // Up positive.
 inline float yawAngle(Quat q) {
     return std::atan2(2 * (q.w * q.y + q.x * q.z), 1 - 2 * (q.y * q.y + q.z * q.z));
 }

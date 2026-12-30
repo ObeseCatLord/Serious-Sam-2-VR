@@ -10,6 +10,7 @@
 #include "common/two_hand.hpp"
 #include "common/grenade_throw.hpp"
 #include "common/carry_throw.hpp"
+#include "common/hover_aim.hpp"
 #include "common/ride_hand.hpp"
 #include "common/video_choices.hpp"
 #include "common/throw_velocity.hpp"
@@ -813,6 +814,8 @@ static void pollSettingsFile() {
     text_entry::configure(fresh.vrKeyboard, fresh.savePasswords);
     setVrViewOnly(fresh.vrViewOnly);
     settings.creatureHandAim = fresh.creatureHandAim;
+    settings.hoverAim = fresh.hoverAim;
+    settings.headSteering = fresh.headSteering;
     settings.rideHeadPitch = fresh.rideHeadPitch;
     settings.gripTurnRateDegrees = fresh.gripTurnRateDegrees;
     settings.audioOcclusion = fresh.audioOcclusion; // [Audio] Spatial picks the sound backend at startup.
@@ -1184,7 +1187,7 @@ static float(__cdecl *ticksToSeconds)(int64_t) = nullptr;
 // turn), never by the ball. Following the ball's own heading shook the view
 // and made looking steer the view as well as the ball.
 static thread_local bool steadyBypass = false;
-static uintptr_t aircraftVtables[3]{}, ballVtables[2]{}, dinoVtables[2]{};
+static uintptr_t aircraftVtables[3]{}, ballVtables[2]{}, dinoVtables[2]{}, hoverVtables[2]{};
 static bool rideOfClass(const RiderIdentity &rider, const uintptr_t *tables, unsigned count) {
     void *ride = rider.ride && resolve ? resolve(rider.ride) : nullptr;
     uintptr_t table = 0;
@@ -1194,6 +1197,7 @@ static bool rideOfClass(const RiderIdentity &rider, const uintptr_t *tables, uns
     return false;
 }
 static bool aircraftRide(const RiderIdentity &rider) { return rideOfClass(rider, aircraftVtables, 3); }
+static bool rideHandlesHeld(uint32_t ride); // The hover-bike's or saucer's handles, in both hands.
 static bool ballRide(const RiderIdentity &rider) { return rider.seated() && rideOfClass(rider, ballVtables, 2); }
 // Dinosaurs (legged rides) aim where the hand that fires points ([Rides]
 // HandAimCreatures, creatureHand): a laser from the hand shows where shots land. Their body
@@ -1208,6 +1212,16 @@ static bool creatureAimRide(const RiderIdentity &rider) {
 // The hand that aims a dinosaur: the last whose trigger fired it (RideHand).
 static std::atomic<unsigned> creatureHand{1};
 static std::atomic<uint64_t> creatureHandSince{0};
+// The hover-bike and the saucer (CHovercraftPuppetEntity and its character class).
+static bool hoverRide(const RiderIdentity &rider) { return rider.seated() && rideOfClass(rider, hoverVtables, 2); }
+// What aims their guns (common/hover_aim.hpp), chosen by the input poll: a hand, or
+// HoverAim::Head (the eyes or the head); when; and the hand that fired last.
+static std::atomic<int> hoverSource{HoverAim::Head};
+static std::atomic<uint64_t> hoverSince{0};
+static std::atomic<unsigned> hoverTrigger{1};
+// [Rides] HeadSteering: these turn to where the head faces. The view then keeps its
+// own heading, as on a turret, turned by the stick and the handles (turretViewTurn).
+static bool headSteerRide(const RiderIdentity &rider) { return settings.headSteering && hoverRide(rider); }
 // The ball's centre: its placement (GetAbsPlacement, vtable +0x54; the ball's
 // override, Sam2Game 0x15aca0, reads its body entity's).
 static bool ballCentre(const RiderIdentity &rider, Vec3 &out) {
@@ -1334,8 +1348,11 @@ static void updateRideSteadying(void *player, const RiderIdentity &rider) {
     Vec3 centre{}, target = raw.p;
     // Rides aimed by head or hand keep the view's heading from boarding: the
     // aim turning the ride must not turn the frame the aim is measured in.
-    const bool fixedView = ball || creatureAimRide(rider) || seatedInTurret(rider);
-    if (fixedView && ride != rider.ride) {
+    const bool fixedView = ball || creatureAimRide(rider) || headSteerRide(rider) || seatedInTurret(rider);
+    static bool wasFixed = false; // Head steering can be switched on under way.
+    const bool begins = fixedView && (ride != rider.ride || !wasFixed);
+    wasFixed = fixedView;
+    if (begins) {
         ballHeading = rawHeading;
         turretViewTurn = 0;
         turretViewRide = rider.ride;
@@ -1401,7 +1418,7 @@ static void updateRideSteadying(void *player, const RiderIdentity &rider) {
     st.v = Vec3{axes[0].v, axes[1].v, axes[2].v};
     st.heading = trackedHeading;
     st.headingRate = heading.v;
-    st.fixedHeading = ballHeading + (seatedInTurret(rider) && turretViewRide.load() == rider.ride ? turretViewTurn.load() : 0.f);
+    st.fixedHeading = ballHeading + ((seatedInTurret(rider) || headSteerRide(rider)) && turretViewRide.load() == rider.ride ? turretViewTurn.load() : 0.f);
     st.fixed = fixedView;
     st.level = !aircraftRide(rider);
     st.stamp = now;
@@ -3920,6 +3937,20 @@ static void update(void *p) {
             creatureHandSince = aimHand.since;
             creatureHand = aimHand.hand;
             log("Creature aim hand=%u", aimHand.hand);
+        }
+    }
+    if (hoverRide(rider)) {
+        static HoverAim aim;
+        static uint32_t aimRide = 0;
+        if (aimRide != rider.ride) { aimRide = rider.ride; aim = {}; }
+        const bool tracked[2]{controllerTracked(input, 0), controllerTracked(input, 1)};
+        const bool changed = aim.update(s.fire, tracked, settings.hoverAim == int(HovercraftAim::Hand),
+                                        rideHandlesHeld(rider.ride), GetTickCount64());
+        hoverTrigger = aim.trigger.hand;
+        if (changed || hoverSource.load() != aim.source) {
+            hoverSince = GetTickCount64();
+            hoverSource = aim.source;
+            log("Hovercraft aim by %s", aim.source == HoverAim::Head ? "the head or eyes" : aim.source ? "the right hand" : "the left hand");
         }
     }
     // The hand holding a grenade has put its weapon away: it does not fire.
@@ -7824,11 +7855,69 @@ static bool creatureShotDirection(const Snapshot &s, Vec3 from, Vec3 &out) {
     }
     return false;
 }
+// A vehicle's aim direction in the world: the eye gaze ([Vehicles] EyeAim, a checked
+// gaze from the host) turned from the tracked head it came with into the world head `head`, or the
+// head's forward without one (common/gaze.hpp).
+static Vec3 vehicleAim(Vec3 gazeDirection, bool gazeValid, const Pose &gazeHead, const Pose &head) {
+    Vec3 gaze{};
+    const bool valid = settings.vehicleEyeAim && gazeValid && finite(gazeHead);
+    if (valid) gaze = rotate(normalize(head.q), rotate(inverse(normalize(gazeHead.q)), gazeDirection));
+    const Vec3 aim = gazeAimDirection(head.q, gaze, valid);
+    static unsigned traced = 0;
+    static bool lastValid = false;
+    if (valid != lastValid && traced < 40) {
+        ++traced; lastValid = valid;
+        log("Vehicle aim by %s", valid ? "the eyes (gaze)" : "the head");
+    }
+    return aim;
+}
+// The ray a hovercraft's guns are aimed along: from the aiming hand, or from the
+// head along the gaze or the view. `gazeHead` is the head the gaze came with. False
+// with [Rides] HovercraftAim=0: the guns then fire along the ride (rideLookDirection).
+static bool hoverAimRay(const Snapshot &s, const Input &input, const Pose &gazeHead, const Pose &body, Pose &from, Vec3 &ray) {
+    if (settings.hoverAim == int(HovercraftAim::Vehicle) || !hoverRide(s.rider)) return false;
+    const int source = hoverSource.load();
+    if (source >= 0) {
+        if (!input.handValid[source]) return false;
+        from = worldHandTracking(body, s.origin, s.turn, input.head, input.hand[source]);
+        ray = rotate(normalize(from.q), Vec3{0, 0, -1});
+    } else {
+        if (!input.headValid) return false;
+        from = worldHeadTracking(body, s.origin, s.turn, input.head);
+        ray = vehicleAim(s.gaze, s.gazeValid, gazeHead, from);
+    }
+    return finite(from) && std::isfinite(ray.x + ray.y + ray.z);
+}
+// Its laser's end, when that was sampled for the present aim.
+static bool hoverBeamEnd(const Snapshot &s, Vec3 &end) {
+    AcquireSRWLockShared(&laserLock);
+    const LaserAim beam = laserAim[1];
+    ReleaseSRWLockShared(&laserLock);
+    const uint64_t now = GetTickCount64();
+    end = beam.end;
+    return beam.valid && beam.kind == LaserSourceKind::Vehicle && beam.weapon == s.rider.ride && beam.owner == s.playerHandle &&
+           now >= beam.tickMs && now - beam.tickMs < 250 && beam.tickMs > hoverSince.load();
+}
+static bool hoverShotDirection(const Snapshot &s, Vec3 muzzle, Vec3 &out) {
+    Pose body, from;
+    Vec3 ray, end{};
+    if (!fresh(s.input) || !vrSession(s) || !trackingAnchor(s.player, body) || !hoverAimRay(s, s.input, s.input.head, body, from, ray))
+        return false;
+    const bool dot3 = hoverBeamEnd(s, end);
+    return aimFromMuzzle(muzzle, from, ray, dot3, end, out);
+}
 static bool rideLookDirection(void *ride, Vec3 &out);
 // Where this player's ride laser rests (a dinosaur's without one: far along the
 // hand), for a co-op server, whose shot leaves the muzzle (network::RideAim).
 static bool rideAimPoint(const Snapshot &s, Vec3 &out) {
     if (!s.rider.seated() || !vrSession(s) || !fresh(s.input) || !resolve) return false;
+    if (Pose body, from; hoverRide(s.rider) && trackingAnchor(s.player, body)) {
+        Vec3 ray, end{};
+        if (hoverAimRay(s, s.input, s.input.head, body, from, ray)) {
+            out = hoverBeamEnd(s, end) ? end : from.p + ray * 60;
+            return finite(Pose{{0, 0, 0, 1}, out});
+        }
+    }
     const bool creature = creatureAimRide(s.rider);
     Vec3 look;
     if (!creature && !rideLookDirection(resolve(s.rider.ride), look)) return false;
@@ -7854,7 +7943,7 @@ static bool rideAimPoint(const Snapshot &s, Vec3 &out) {
 static bool rideShotDirection(const Snapshot &s, void *ride, uint32_t handle, Vec3 from, Vec3 &out) {
     if (!nativeMainThread || !nativeMainThread()) return false;
     if (s.rider.seated() && handle == s.rider.ride) {
-        if (creatureShotDirection(s, from, out)) return true;
+        if (creatureShotDirection(s, from, out) || hoverShotDirection(s, from, out)) return true;
         Vec3 line;
         if (!vrSession(s) || !fresh(s.input) || !rideLookDirection(ride, line)) return false;
         AcquireSRWLockShared(&laserLock);
@@ -7883,7 +7972,9 @@ static bool rideShotDirection(const Snapshot &s, void *ride, uint32_t handle, Ve
     if (!sample.negotiated || !sample.valid || !rideLookDirection(ride, look)) return false;
     const auto vtable = *static_cast<uintptr_t *>(ride);
     const bool creature = vtable == dinoVtables[0] || vtable == dinoVtables[1];
-    if (!network::rideAimDirection(sample.pose, from, look, creature ? .5f : .98f, out)) out = look;
+    // A hovercraft's guns turn all the way round (hoverAimRay).
+    const bool hover = vtable == hoverVtables[0] || vtable == hoverVtables[1];
+    if (!network::rideAimDirection(sample.pose, from, look, hover ? -1.f : creature ? .5f : .98f, out)) out = look;
     return true;
 }
 static void __fastcall fireProjectile(void *shooter, void *, void *params, float a, float b) {
@@ -7906,6 +7997,7 @@ static void __fastcall fireProjectile(void *shooter, void *, void *params, float
                 log("Lab ride shot from=%.2f,%.2f,%.2f dir=%.3f,%.3f,%.3f laser=%d end=%.2f,%.2f,%.2f apart=%.1f deg", from.p.x, from.p.y,
                     from.p.z, d.x, d.y, d.z, int(beam.valid), beam.end.x, beam.end.y, beam.end.z,
                     n > .1f ? std::acos(std::clamp(dot(d, to) / n, -1.f, 1.f)) * 180 / Pi : -1.f);
+            if (count <= 120 && health && s.player) log("Lab ride health hull=%d driver=%d", health(ride), health(s.player));
             if (count <= 120) {
                 auto *table = *reinterpret_cast<uintptr_t **>(ride);
                 Pose view{}, body{};
@@ -7929,7 +8021,7 @@ static void __fastcall fireProjectile(void *shooter, void *, void *params, float
             // (rideLookDirection). The launch itself takes the driver's aim.
             const Vec3 native = rotate(normalize(from.q), Vec3{0, 0, -1});
             const float pitch = std::asin(std::clamp(want.y, -1.f, 1.f));
-            const Quat aimed = normalize(multiply(yaw(std::atan2(-want.x, -want.z)), Quat{std::sin(pitch / 2), 0, 0, std::cos(pitch / 2)}));
+            const Quat aimed = normalize(multiply(yaw(std::atan2(-want.x, -want.z)), pitchRotation(pitch)));
             static unsigned traced = 0;
             if (traced++ < 80)
                 log("Ride shot from=%.2f,%.2f,%.2f native=%.3f,%.3f,%.3f aimed=%.3f,%.3f,%.3f apart=%.1f deg", from.p.x,
@@ -9015,13 +9107,6 @@ static bool genericVehicleLaserSource(const Snapshot &s, VehicleLaserSource &out
 }
 static bool auditedVehicleLaserSource(const Snapshot &s, VehicleLaserSource &out);
 static bool attachedVehicleLaserSource(const Snapshot &s, VehicleLaserSource &out, bool turretOnly);
-// Positive identification from the rendered console, since the saucer
-// shares the fighter's hovercraft class. Expire after leaving the ride.
-static std::atomic<uint32_t> hoverConsoleRide{0};
-static std::atomic<uint64_t> hoverConsoleTick{0};
-static bool hoverBeam(uint32_t ride) {
-    return ride && hoverConsoleRide.load()==ride && GetTickCount64()-hoverConsoleTick.load()<500;
-}
 static bool readVehicleLaserSource(const Snapshot &s, VehicleLaserSource &out) {
     if (!s.rider.seated() || !nativeMainThread() || !nativeRiderCurrent(s.player, s.rider))
         return false;
@@ -9029,7 +9114,7 @@ static bool readVehicleLaserSource(const Snapshot &s, VehicleLaserSource &out) {
     // has its firing attachment (the beam then leaves the gun's muzzle, where
     // the old eye-level beam was hidden by the vehicle's own dashboard); else
     // generic.
-    if (hoverBeam(s.rider.ride)) return genericVehicleLaserSource(s,out);
+    if (hoverRide(s.rider)) return genericVehicleLaserSource(s,out);
     if (auditedVehicleLaserSource(s, out)) return true;
     VehicleLaserSource attached;
     if (attachedVehicleLaserSource(s, attached, false) && laserModelScratchIdle()) {
@@ -9200,7 +9285,7 @@ static bool vehicleLaserMuzzle(const Snapshot &s, const Request &request, Vehicl
         Vec3 direction;
         reinterpret_cast<ShootDirection>(table[0x5a4 / 4])(ride, &direction);
         // The hover-bike and saucer: pitched as their shots (fireProjectile).
-        if (Vec3 aimed; hoverBeam(source.rider.ride) && rideLookDirection(ride, aimed)) direction = aimed;
+        if (Vec3 aimed; hoverRide(source.rider) && rideLookDirection(ride, aimed)) direction = aimed;
         if (!vehicleLaserCurrent(s, request, source) || !nativeLaserPose(origin, direction, muzzle, &rayDirection))
             return false;
         // The ray is cast from the eye along the aim (where shots go); the beam
@@ -9375,9 +9460,10 @@ static void trackedRayInitBody(uintptr_t caller, bool outermost) {
     { LARGE_INTEGER sectionStart{}; QueryPerformanceCounter(&sectionStart); traceSoundOcclusion(); notePerfSection(3, sectionStart); }
     { LARGE_INTEGER sectionStart{}; QueryPerformanceCounter(&sectionStart); traceWaterSurroundings(); notePerfSection(4, sectionStart); }
     auto s = copySnapshot();
+    const Pose gazeHead = s.input.head; // The gaze belongs to this head, not to the request's below.
     const bool aircraftRay = s.rider.seated() && resolve && aimedAircraft(resolve(s.rider.ride));
-    const bool fixedAim=aircraftRay || (s.rider.seated() && hoverBeam(s.rider.ride));
-    if ((!settings.lasers && !(aircraftRay && settings.cockpit.crosshair) && !s.zoom[0] && !s.zoom[1]) ||
+    const bool hover = hoverRide(s.rider), fixedAim = aircraftRay || hover;
+    if ((!settings.lasers && !hover && !(aircraftRay && settings.cockpit.crosshair) && !s.zoom[0] && !s.zoom[1]) ||
         !vrSession(s) || !fresh(s.input) || !s.ui.gameplay || !livePlayer(s)) {
         laserTraceValue(LaserTraceStage::Query,"snapshot-rejected",s,2,0,2);return;
     }
@@ -9482,6 +9568,18 @@ static void trackedRayInitBody(uintptr_t caller, bool outermost) {
                 if (!finite(hand)) { laserTraceValue(LaserTraceStage::Sample,"rejected",s,h,queryRequest.sequence,2);continue; }
                 muzzle = {normalize(hand.q), hand.p};
                 direction = rotate(muzzle.q, Vec3{0, 0, -1});
+            }
+            if (hover) {
+                // A hovercraft: from the aiming hand, or from just below and ahead of the
+                // eyes along where they or the head look.
+                Pose from;
+                Vec3 ray;
+                if (hoverAimRay(s, s.input, gazeHead, body, from, ray)) {
+                    const Quat q = normalize(multiply(yaw(std::atan2(-ray.x, -ray.z)), pitchRotation(std::asin(std::clamp(ray.y, -1.f, 1.f)))));
+                    muzzle = {hoverSource.load() >= 0 ? normalize(from.q) : q, from.p};
+                    direction = ray;
+                    genericBeamOffset = hoverSource.load() >= 0 ? Vec3{} : ray * .5f + Vec3{0, -.25f, 0};
+                } else if (hoverSource.load() >= 0) { laserTraceValue(LaserTraceStage::Sample,"rejected",s,h,queryRequest.sequence,2);continue; }
             }
             sourceHandle = s.rider.ride;
             mechanism = resolve(vehicle.mechanism);
@@ -9670,7 +9768,7 @@ static void freezeLasers(const Request &request) {
         // Handheld beams are drawn from this request's grip pose, like the weapon
         // model, so only this request's tracking matters (a one-sample flicker of
         // the latest input no longer hides a drawn weapon's beam).
-        frame.handValid[h] = frame.kind == LaserSourceKind::Vehicle ? (hoverBeam(eyeSnapshot.rider.ride) || aimedAircraft(resolve(eyeSnapshot.rider.ride)) || trackedHandCurrent(request.input, live.input, m))
+        frame.handValid[h] = frame.kind == LaserSourceKind::Vehicle ? (hoverRide(eyeSnapshot.rider) || aimedAircraft(resolve(eyeSnapshot.rider.ride)) || trackedHandCurrent(request.input, live.input, m))
             : m < 2 && request.input.handValid[m] && finite(request.input.hand[m]) && request.input.gripValid[m];
         frame.wheel[h] = eyeSnapshot.ui.wheel[m].open != 0;
         frame.selecting[h] = eyeSnapshot.selecting[m];
@@ -9701,6 +9799,13 @@ static void freezeLasers(const Request &request) {
         a.end = rotate(eyeAnchor.q, a.localEnd) + eyeAnchor.p;
         a.body = eyeAnchor;
         if (!finite(a.muzzle) || !std::isfinite(a.end.x) || !std::isfinite(a.end.y) || !std::isfinite(a.end.z)) a.valid = false;
+    }
+    // So does a hand-aimed hovercraft's; aimed by the head, the seated beam above stays.
+    if (const int h = hoverSource.load(); frame.kind == LaserSourceKind::Vehicle && hoverRide(eyeSnapshot.rider) && h >= 0 && pair[1].valid) {
+        auto &a = pair[1];
+        const Pose hand = worldHandTracking(eyeAnchor, eyeSnapshot.origin, eyeSnapshot.turn, request.input.head, request.input.hand[h]);
+        if (finite(hand) && request.input.handValid[h] && a.tickMs > hoverSince.load()) a.muzzle = {normalize(hand.q), hand.p};
+        else a.valid = false;
     }
     // A hand-aimed dinosaur's beam starts at this frame's aiming hand, to the
     // sampled end (where the hand's ray hit).
@@ -12090,6 +12195,8 @@ static bool currentControls(int index, const Snapshot &snapshot, const ControlSa
     if (index == 5 && active && !snapshot.fire[1] && snapshot.fire[0] && captured.rider.handheld() &&
         coupledNativeFire.load(std::memory_order_relaxed))
         hand = 0;
+    if (index == 5 && hoverRide(captured.rider)) // So on a hovercraft.
+        hand = active ? (snapshot.fire[1] ? 1u : 0u) : hoverTrigger.load();
     // A hand-aimed dinosaur: either trigger drives native Fire (see poll).
     if (index == 5 && creatureAimRide(captured.rider))
         hand = active ? (snapshot.fire[1] ? 1u : 0u) : creatureHand.load();
@@ -12503,6 +12610,10 @@ static void noteRideHandleGrip(uint32_t ride, const Input &input, uint64_t now) 
     rideHandles.shownRide = ride;
     rideHandles.tick = now;
 }
+static bool rideHandlesHeld(uint32_t ride) {
+    const uint64_t tick = rideHandles.tick.load(), now = GetTickCount64();
+    return rideHandles.held.load() && rideHandles.shownRide.load() == ride && tick && now >= tick && now - tick < 300;
+}
 static void noteRideHandleSteer(float steer, uint64_t now) {
     rideHandles.steer = std::isfinite(steer) ? std::clamp(steer, -1.f, 1.f) : 0.f;
     rideHandles.tick = now;
@@ -12697,10 +12808,6 @@ void recordVehicleConsole(uint32_t ride,RideHandleProfile profile,const Matrix34
     if(eyeIndex<0 || !ride || ride!=eyeSnapshot.rider.ride || !eyeSnapshot.rider.seated())return;
     for(float f:model.m)if(!std::isfinite(f))return;
     consolePose={ride,eyeRequest.sequence,eyeRequest.session,profile,model};
-    if(profile==RideHandleProfile::Fighter) {
-        hoverConsoleTick.store(GetTickCount64());
-        hoverConsoleRide.store(ride);
-    } else hoverConsoleRide.store(0);
 }
 static bool currentConsole() {
     return consolePose.ride && consolePose.ride==eyeSnapshot.rider.ride &&
@@ -13769,6 +13876,17 @@ static void updateLocalSam(const Snapshot &s,uint64_t now) {
     }
     v.previous=anchor.p;v.last=now;v.player=s.playerHandle;
 }
+// The seat in the ride for the eye draw: with head steering the view keeps its own
+// heading (updateSteady's fixed view), so what belongs to the ride turns with it.
+static Quat rideSeatHeading() {
+    if (!headSteerRide(eyeSnapshot.rider)) return eyeAnchor.q;
+    AcquireSRWLockShared(&steadyLock);
+    const SteadyState st = steadyState;
+    ReleaseSRWLockShared(&steadyLock);
+    if (!st.valid || !st.fixed || st.ride != eyeSnapshot.rider.ride) return eyeAnchor.q;
+    const float late = std::clamp(float(qpcSeconds() - st.stamp), 0.f, .1f);
+    return yaw(st.heading + st.headingRate * late);
+}
 static void drawLocalSam(unsigned hands) {
     auto &v=localSam;
     const auto &s=eyeSnapshot;
@@ -13790,9 +13908,9 @@ static void drawLocalSam(unsigned hands) {
     const float scale=.90f;
     const float facing=yawAngle(eyeAnchor.q)+s.turn;
     const float neckYaw=std::remainder(yawAngle(head.q)-facing,2*Pi);
-    a.root.q=seated ? eyeAnchor.q : yaw(facing+neckYaw-std::clamp(neckYaw,-.8f,.8f));
+    a.root.q=seated ? rideSeatHeading() : yaw(facing+neckYaw-std::clamp(neckYaw,-.8f,.8f));
     const Vec3 seat=cockpitState.seatReady ? cockpitState.boardingHead : Vec3{};
-    Vec3 centre=eyeAnchor.p+rotate(eyeAnchor.q,seat);
+    Vec3 centre=eyeAnchor.p+rotate(seated ? a.root.q : eyeAnchor.q,seat);
     if(!seated) {
         const Vec3 horizontal{head.p.x-centre.x,0,head.p.z-centre.z};
         centre=head.p-boundTranslation(horizontal,.16f);
@@ -14213,7 +14331,8 @@ static void drawVehicleHull() {
         // steering column or lower rig, never attached to the headset.
         const auto &w=settings.steeringWheel;
         const Vec3 at=steeringWheel.visible ? w.offset+Vec3{0,.21f,-.085f} : Vec3{0,-.32f,-.65f};
-        b={eyeAnchor.p+rotate(eyeAnchor.q,at),rotate(eyeAnchor.q,{1,0,0}),rotate(eyeAnchor.q,{0,.94f,-.34f})};
+        const Quat q=rideSeatHeading();
+        b={eyeAnchor.p+rotate(q,at),rotate(q,{1,0,0}),rotate(q,{0,.94f,-.34f})};
         half=.095f;
     }
     const auto delta=b.centre-eyeAnchor.p;
@@ -15625,22 +15744,6 @@ static float __fastcall mouseControlValue(void *device, void *, long control) {
         (vrInputLive() || (eyeCanvasReported() && !menus::active()))) return 0.f;
     return originalMouseControl(device, control);
 }
-// A vehicle's aim direction in the world: the eye gaze ([Vehicles] EyeAim, a checked
-// gaze from the host) turned from the tracked head into the world head `head`, or the
-// head's forward without one (common/gaze.hpp).
-static Vec3 vehicleAim(const ControlSample &c, const Pose &head) {
-    Vec3 gaze{};
-    const bool valid = settings.vehicleEyeAim && c.gazeValid && finite(c.input.head);
-    if (valid) gaze = rotate(normalize(head.q), rotate(inverse(normalize(c.input.head.q)), c.gaze));
-    const Vec3 aim = gazeAimDirection(head.q, gaze, valid);
-    static unsigned traced = 0;
-    static bool lastValid = false;
-    if (valid != lastValid && traced < 40) {
-        ++traced; lastValid = valid;
-        log("Vehicle aim by %s", valid ? "the eyes (gaze)" : "the head");
-    }
-    return aim;
-}
 static void __fastcall mountedLookClamp(void *brain, void *, Vec3 &look) {
 #ifdef _MSC_VER
     const auto caller = reinterpret_cast<uintptr_t>(_ReturnAddress());
@@ -15684,7 +15787,7 @@ static void __fastcall mountedLookClamp(void *brain, void *, Vec3 &look) {
                 const Pose head = worldHeadTracking(anchor, captured.origin, captured.turn, captured.input.head);
                 // Aircraft (not turrets) aim where the eyes look ([Vehicles] EyeAim).
                 const bool aircraftAim = aimedAircraft(resolve(captured.rider.ride));
-                const Vec3 forward = aircraftAim ? vehicleAim(captured, head) : rotate(normalize(head.q), Vec3{0, 0, -1});
+                const Vec3 forward = aircraftAim ? vehicleAim(captured.gaze, captured.gazeValid, captured.input.head, head) : rotate(normalize(head.q), Vec3{0, 0, -1});
                 const float pitch = std::asin(std::clamp(forward.y, -1.f, 1.f));
                 const float heading = aircraftAim ? std::atan2(-forward.x, -forward.z) : horizontalHeading(head.q);
                 const auto nativeHeading = [&](float h, float &out) {
@@ -15722,7 +15825,7 @@ static void __fastcall mountedLookClamp(void *brain, void *, Vec3 &look) {
                         log("Turret head aim heading=%.3f pitch=%.3f view turn=%.3f", look.x, look.y, turretViewTurn.load());
                 }
                 if (!rideToken) nativeRiderCurrent(snapshot.player, captured.rider, &rideToken);
-            } else if (steeringWheelHeading(look)) {
+            } else if (!headSteerRide(captured.rider) && steeringWheelHeading(look)) {
                 nativeRiderCurrent(snapshot.player, captured.rider, &rideToken);
             } else if (creatureAimRide(captured.rider) && fresh(captured.input) && controllerTracked(captured.input, creatureHand.load())) {
                 // Aim at the hand laser's end from the dinosaur's eye (where its shots
@@ -15807,11 +15910,16 @@ static void __fastcall mountedLookClamp(void *brain, void *, Vec3 &look) {
                     steer = std::clamp(steer + flight * settings.flightStick.turnRateDegrees * Pi / 180 /
                                                    std::max(settings.smoothTurnRate, .1f), -1.f, 1.f);
                 if (handleRide(captured.rider.ride)) noteRideHandleSteer(steer, now);
+                // The guns are aimed at the shot (hoverShotDirection); the native look
+                // keeps its heading and takes the aim's pitch.
+                Pose hoverFrom;
+                Vec3 hoverRay{};
+                const bool hoverAimed = hoverAimRay(snapshot, captured.input, captured.input.head, anchor, hoverFrom, hoverRay);
                 // The physical bar already applies a dead zone. Don't send it
                 // through the stick's second dead zone and squared response.
                 const bool barActive=modelControls;
                 Vec3 rideLook = advanceTurretLook(look, barActive ? turnAction.x : steer,
-                                                  settings.rideHeadPitch ? 0.f : turnAction.y,
+                                                  settings.rideHeadPitch || hoverAimed ? 0.f : turnAction.y,
                                                   settings.smoothTurnRate, dt);
 
                 if(barActive) {
@@ -15819,10 +15927,21 @@ static void __fastcall mountedLookClamp(void *brain, void *, Vec3 &look) {
                         settings.gripTurnRateDegrees*Pi/180.f : settings.smoothTurnRate;
                     rideLook.x-=wheel*rate*dt;
                 }
-                // Guns pitch where the head looks (pitch up positive, as the native aim).
-                if (settings.rideHeadPitch) {
+                if (headSteerRide(captured.rider)) {
+                    // The ride turns to the head; the stick and the handles turn the view.
+                    if (turretViewRide.load() == captured.rider.ride)
+                        turretViewTurn = std::remainder(turretViewTurn.load() + rideLook.x - look.x, 2 * Pi);
                     const Pose head = worldHeadTracking(anchor, captured.origin, captured.turn, captured.input.head);
-                    const Vec3 forward = vehicleAim(captured, head); // The eyes' aim ([Vehicles] EyeAim), else the head's.
+                    Vec3 converted;
+                    const bool faced = finite(head) && quaternionEuler(&converted, yaw(horizontalHeading(head.q, look.x))) == &converted &&
+                                       std::isfinite(converted.x);
+                    rideLook.x = faced ? converted.x : look.x;
+                }
+                // Guns pitch where the head looks (pitch up positive, as the native aim).
+                if (hoverAimed) rideLook.y = std::clamp(std::asin(std::clamp(hoverRay.y, -1.f, 1.f)), -1.4f, 1.4f);
+                else if (settings.rideHeadPitch) {
+                    const Pose head = worldHeadTracking(anchor, captured.origin, captured.turn, captured.input.head);
+                    const Vec3 forward = vehicleAim(captured.gaze, captured.gazeValid, captured.input.head, head); // The eyes' aim ([Vehicles] EyeAim), else the head's.
                     const float pitch = std::asin(std::clamp(forward.y, -1.f, 1.f));
                     if (finite(head) && std::isfinite(pitch)) rideLook.y = std::clamp(pitch, -1.4f, 1.4f);
                 }
@@ -16009,7 +16128,7 @@ static void __fastcall poll(void *b, void *) {
         const bool carrying = gripCarrying.load(std::memory_order_relaxed);
         values[5] = (!carrying && (fire[1] || (coupled && fire[0]))) ? 1 : 0;
         values[6] = (!carrying && fire[0] && !coupled) ? 1 : 0;
-        if (creatureAimRide(s.rider)) { // Either hand's trigger shoots, along that hand.
+        if (creatureAimRide(s.rider) || hoverRide(s.rider)) { // Either hand's trigger shoots, along that hand.
             values[5] = !carrying && (fire[0] || fire[1]) ? 1 : 0;
             values[6] = 0;
         }
@@ -17569,6 +17688,8 @@ bool attach(bool headless) {
     ballVtables[1] = reinterpret_cast<uintptr_t>(g) + 0x2b98f0; // CRollingBallCharacterEntity
     dinoVtables[0] = reinterpret_cast<uintptr_t>(g) + 0x29e180; // CLeggedPuppetEntity (dinosaurs)
     dinoVtables[1] = reinterpret_cast<uintptr_t>(g) + 0x2b8ac8; // CLeggedCharacterEntity
+    hoverVtables[0] = reinterpret_cast<uintptr_t>(g) + 0x2a8558; // CHovercraftPuppetEntity (hover-bike, saucer)
+    hoverVtables[1] = reinterpret_cast<uintptr_t>(g) + 0x2b8420; // CHovercraftCharacterEntity
     weaponFrustumReturn = reinterpret_cast<uintptr_t>(g) + 0x4c8e9;
     weaponInverseReturn = reinterpret_cast<uintptr_t>(g) + 0x4c915;
     weaponDepthReturn = reinterpret_cast<uintptr_t>(g) + 0x4c9a6;

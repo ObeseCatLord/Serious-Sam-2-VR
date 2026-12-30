@@ -450,7 +450,7 @@ static void captureBootstrapChecks() {
     }
 }
 static void rawCaptureChecks() {
-    static_assert(WireVersion == 13);
+    static_assert(WireVersion == 14);
     for (unsigned active = 0; active < 2; ++active) {
         auto packet = validPose();
         packet.validMask = uint8_t(1u | (2u << active));
