@@ -581,8 +581,10 @@ static bool boundColor(IDirect3DDevice9 *d,BoundColor &b,bool program) {
             surface.MultiSampleType!=D3DMULTISAMPLE_NONE || surface.MultiSampleQuality) { lastColorFailure=4; return false; }
     if (!(target.Usage&D3DUSAGE_RENDERTARGET) || !(depth.Usage&D3DUSAGE_DEPTHSTENCIL)) { lastColorFailure=5; return false; }
     D3DCAPS9 caps{};
-    if (FAILED(d->GetDeviceCaps(&caps)) || !caps.NumSimultaneousRTs || caps.NumSimultaneousRTs>4 ||
-        caps.MaxUserClipPlanes>6) { lastColorFailure=6; return false; }
+    if (FAILED(d->GetDeviceCaps(&caps)) || !caps.NumSimultaneousRTs || caps.NumSimultaneousRTs>4) { lastColorFailure=6; return false; }
+    // NVIDIA's Windows driver has 8 user clip planes (others 6): only the ones in use
+    // matter, and those must be among the six kept here.
+    const DWORD planes=(1u<<std::min<DWORD>(caps.MaxUserClipPlanes,DWORD(b.clipPlanes.size())))-1;
     for (DWORD i=1;i<caps.NumSimultaneousRTs;++i) {
         const HRESULT result=d->GetRenderTarget(i,&b.extra);
         const bool extra=b.extra!=nullptr;
@@ -596,7 +598,7 @@ static bool boundColor(IDirect3DDevice9 *d,BoundColor &b,bool program) {
     // draw keeps it, so the image fogs exactly like the native cap it replaces.
     if (s[0]!=D3DZB_TRUE || s[1]!=TRUE || s[2]!=D3DCMP_LESSEQUAL || s[3] || s[4] || s[5] || s[6]>1 ||
         (s[7]&7)!=7 || (s[7]&~15u) || s[8]!=D3DFILL_SOLID || s[9]<D3DCULL_NONE || s[9]>D3DCULL_CCW ||
-        s[10]>1 || (s[11]&~((1u<<caps.MaxUserClipPlanes)-1)) || s[14]!=TRUE || s[15]>1 ||
+        s[10]>1 || (s[11]&~planes) || s[14]!=TRUE || s[15]>1 ||
         !std::isfinite(std::bit_cast<float>(s[12])) || !std::isfinite(std::bit_cast<float>(s[13]))) {
         lastColorFailure=9; std::copy(s.begin(),s.end(),lastColorStates); return false;
     }

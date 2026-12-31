@@ -695,6 +695,9 @@ static HRESULT WINAPI createDevice(IDirect3D9 *api, UINT adapter, D3DDEVTYPE typ
     if (FAILED(hr) && managedEmulation.load(std::memory_order_relaxed) && create9) {
         // The 9Ex device was refused: a classic device from a classic factory instead.
         ss2vr::game::log("Direct3D 9Ex CreateDevice failed hr=%08lx; classic device", static_cast<unsigned long>(hr));
+        if (p) ss2vr::game::log("Direct3D 9Ex CreateDevice asked for %ux%u format=%d windowed=%d refresh=%u swap=%d buffers=%u samples=%d flags=%lx interval=%lx type=%u behaviour=%lx",
+                               p->BackBufferWidth, p->BackBufferHeight, int(p->BackBufferFormat), int(p->Windowed), p->FullScreen_RefreshRateInHz,
+                               int(p->SwapEffect), p->BackBufferCount, int(p->MultiSampleType), p->Flags, p->PresentationInterval, unsigned(type), flags);
         managedEmulation.store(false, std::memory_order_relaxed);
         if (IDirect3D9 *classic = create9(factoryVersion)) {
             hr = originalCreate(classic, adapter, type, window, flags, p, out);

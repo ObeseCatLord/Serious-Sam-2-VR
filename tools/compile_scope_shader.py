@@ -17,6 +17,26 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def plain_texture_sources(data: bytes) -> bytes:
+    """texld's coordinate without a swizzle: vkd3d writes `.xyxx` for a 2D lookup,
+    which Microsoft's runtime refuses ("Source swizzles not allowed on tex*
+    instruction"; DXVK takes it). Only x and y are read, so `.xyzw` is the same."""
+    words = list(struct.unpack('<%dI' % (len(data)//4), data))
+    i = 1
+    while words[i] != 0xffff:
+        token = words[i]
+        if token & 0xffff == 0xfffe:
+            i += 1 + ((token >> 16) & 0x7fff)
+            continue
+        if token & 0xffff == 0x42:
+            swizzle = (words[i+2] >> 16) & 0xff
+            if swizzle & 0xf != 0x4:
+                raise ValueError('texld coordinate is not in x and y')
+            words[i+2] = words[i+2] & ~0xff0000 | 0xe40000
+        i += 1 + ((token >> 24) & 15)
+    return struct.pack('<%dI' % len(words), *words)
+
+
 def compile_shader(compiler: Path, output: Path, entry: str = 'main') -> dict:
     if entry not in ('main','opaque'):
         raise ValueError('Unknown scope image entry')
@@ -43,6 +63,8 @@ def compile_shader(compiler: Path, output: Path, entry: str = 'main') -> dict:
        struct.unpack_from('<I',data)[0] != 0xffff0201 or \
        struct.unpack_from('<I',data,len(data)-4)[0] != 0xffff:
         raise ValueError('Compiler did not produce bounded legacy PS2-extended bytecode')
+    data = plain_texture_sources(data)
+    binary.write_bytes(data)
     subprocess.run([str(compiler),'-x','d3dbc','-b','d3d-asm','-o',str(assembly),
                     str(binary)],check=True,env=environment)
     # This straight-line program uses single-slot opcodes only. Do not accept a

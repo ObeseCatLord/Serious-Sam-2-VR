@@ -310,11 +310,15 @@ HRESULT WINAPI hSetVertexShader(IDirect3DDevice9 *d, IDirect3DVertexShader9 *s) 
     if (live()) { auto &c = push(Op::VertexShader); c.p = s; reference(s); }
     return oSetVertexShader(d, s);
 }
+constexpr UINT WaterBlockStart = 4, WaterBlockRows = 26, WaterMvpRegister = 7; // Engine WaterShader upload.
 HRESULT WINAPI hSetVSConstF(IDirect3DDevice9 *d, UINT r, const float *v, UINT n) {
     if (live() && v) {
         auto &c = push(Op::VSConstF); c.a = r; c.b = n; c.data = store(v, size_t(n) * 16);
         if (tagPending && (n == 3 || n == 4)) { c.e = tagType; snapshotState(c); ++stats.tagged; }
         else if (r <= 1 && r + n >= 5) { c.e = 0; c.f = 1 - r; snapshotState(c); } // Shader block with c1..c4.
+        // The water program's block (c4..c29) holds its MVP at c7..c10; left alone, the
+        // right eye's water was drawn with the left eye's matrix (another water level).
+        else if (r == WaterBlockStart && n == WaterBlockRows) { c.e = 0; c.f = WaterMvpRegister - r; snapshotState(c); }
     }
     return oSetVSConstF(d, r, v, n);
 }
@@ -489,11 +493,13 @@ void setEngineMatrices(const float *adjusted, const float *projection, const flo
     engineAdjusted = adjusted; engineProjection = projection; engineView = view;
 }
 bool recording() noexcept { return live(); }
+D3DVIEWPORT9 initialViewport{};
+RECT initialScissor{};
 bool begin(IDirect3DDevice9 *d, IDirect3DSurface9 *target, IDirect3DSurface9 *depth) noexcept {
     reset();
     if (!installed || !engineAdjusted || !engineProjection || !engineView || !target || !depth) return false;
     if (!initial && (FAILED(d->CreateStateBlock(D3DSBT_ALL, &initial)) || !initial)) { initial = nullptr; return false; }
-    if (FAILED(initial->Capture())) return false;
+    if (FAILED(initial->Capture()) || FAILED(d->GetViewport(&initialViewport)) || FAILED(d->GetScissorRect(&initialScissor))) return false;
     cmds.clear(); arena.clear(); states.clear(); rewrites.clear();
     indexArena[0].clear(); indexArena[1].clear();
     for (auto &a : vertexArena) a.clear();
@@ -629,6 +635,26 @@ static bool positionTransformed(IDirect3DVertexDeclaration9 *decl) noexcept {
     if (known.size() < 4096) known.emplace(decl, transformed);
     return transformed;
 }
+static void traceDepthState(const Cmd &c, const uint32_t *w, unsigned draw) noexcept {
+    switch (c.op) {
+    case Op::RenderState:
+        if (c.a == D3DRS_ZENABLE || c.a == D3DRS_ZFUNC || c.a == D3DRS_ZWRITEENABLE || c.a == D3DRS_DEPTHBIAS || c.a == D3DRS_SLOPESCALEDEPTHBIAS)
+            log("Lab replay depth draw=%u state=%u value=%x", draw, c.a, c.b);
+        break;
+    case Op::RenderTarget: log("Lab replay depth draw=%u target%u=%p", draw, c.a, c.p); break;
+    case Op::Depth: log("Lab replay depth draw=%u depth=%p", draw, c.p); break;
+    case Op::Stretch: log("Lab replay depth draw=%u stretch %p -> %p", draw, c.p, c.q); break;
+    case Op::Clear: { float z; std::memcpy(&z, &c.d, 4); log("Lab replay depth draw=%u clear flags=%x z=%.3f rects=%u", draw, c.b, z, c.a); break; }
+    case Op::Viewport: {
+        const auto *v = reinterpret_cast<const D3DVIEWPORT9 *>(w);
+        log("Lab replay depth draw=%u viewport %lux%lu z=%.4f-%.4f", draw, v->Width, v->Height, v->MinZ, v->MaxZ);
+        break;
+    }
+    case Op::ApplyBlock: log("Lab replay depth draw=%u block applied", draw); break;
+    case Op::VSConstF: if (c.a == WaterBlockStart && c.b == WaterBlockRows) log("Lab replay depth draw=%u WATER", draw); break;
+    default: break;
+    }
+}
 bool play(IDirect3DDevice9 *d, IDirect3DSurface9 *target, IDirect3DSurface9 *depth, const EyeChange &change,
           const ViewState &root) noexcept {
     if (!usable() || !initial || !change.valid) return false;
@@ -645,7 +671,10 @@ bool play(IDirect3DDevice9 *d, IDirect3DSurface9 *target, IDirect3DSurface9 *dep
         return static_cast<IDirect3DSurface9 *>(s);
     };
     const auto rect = [&](uint32_t at) -> const RECT * { return at == ~0u ? nullptr : reinterpret_cast<const RECT *>(arena.data() + at); };
-    bool ok = SUCCEEDED(initial->Apply()) && SUCCEEDED(bridge.setRT(d, 0, target)) && SUCCEEDED(bridge.setDepth(d, depth));
+    bool ok = SUCCEEDED(initial->Apply()) && SUCCEEDED(bridge.setRT(d, 0, target)) && SUCCEEDED(bridge.setDepth(d, depth)) &&
+              // Binding the target reset both, the depth range (the engine's 0..0.9) included: the world
+              // before the engine's next viewport lay deeper than the water and effects after it.
+              SUCCEEDED(oSetViewport(d, &initialViewport)) && SUCCEEDED(oSetScissor(d, &initialScissor));
     for (unsigned k = 0; k < 2 && ok; ++k) {
         const auto &source = indexArena[k];
         if (source.empty()) continue;
@@ -730,10 +759,19 @@ bool play(IDirect3DDevice9 *d, IDirect3DSurface9 *target, IDirect3DSurface9 *dep
     uint32_t lastBlock = 0, lastPath = 0; const void *lastVs = nullptr;
     char fell[512] = ""; int fellUsed = 0;
     char missed[512] = ""; int missedUsed = 0;
+    // Lab (SS2VR_LAB_REPLAY_DEPTH=1): the 400th replay with a water block: its depth-related commands.
+    static const bool labDepth = [] { wchar_t v[2]{}; return GetEnvironmentVariableW(L"SS2VR_LAB_REPLAY_DEPTH", v, 2) == 1 && v[0] == L'1'; }();
+    static unsigned waterReplays = 0;
+    bool depthTrace = false;
+    if (labDepth)
+        for (const auto &c : cmds)
+            if (c.op == Op::VSConstF && c.a == WaterBlockStart && c.b == WaterBlockRows) { depthTrace = ++waterReplays == 400; break; }
+    if (depthTrace) log("Lab replay depth target=%p depth=%p recorded=%p/%p", static_cast<void *>(target), static_cast<void *>(depth), recordedTarget, recordedDepth);
     for (const auto &c : cmds) {
         if (!ok) break;
         const uint32_t *w = arena.data() + (c.data == ~0u ? 0 : c.data);
         HRESULT hr = D3D_OK;
+        if (depthTrace) traceDepthState(c, w, drawIndex);
         switch (c.op) {
         case Op::RenderState: hr = oSetRenderState(d, D3DRENDERSTATETYPE(c.a), c.b); break;
         case Op::TextureStage: hr = oSetStage(d, c.a, D3DTEXTURESTAGESTATETYPE(c.b), c.c); break;
@@ -747,7 +785,7 @@ bool play(IDirect3DDevice9 *d, IDirect3DSurface9 *target, IDirect3DSurface9 *dep
                 if (c.e == 0x47 || c.e < 0x46 || c.e > 0x4a) blockPath = 20 + (c.e & 0xff) % 70; // Tagged MVP-like upload.
                 hr = oSetVSConstF(d, c.a, rows, c.b);
             } else if (c.state != ~0u) {
-                // Block upload: rewrite its c1..c4 rows when they are this view's MVP.
+                // Block upload: rewrite its MVP rows (c1..c4, water c7..c10) when they are this view's MVP.
                 block.assign(reinterpret_cast<const float *>(w), reinterpret_cast<const float *>(w) + size_t(c.b) * 4);
                 float *mvp = block.data() + size_t(c.f) * 4;
                 const auto &own = rewriteOf(c.state);

@@ -62,10 +62,34 @@ int main() {
                position == 4);
         VertexInfo w;
         assert(patchVertexShader(water.data(), water.size(), out, &w, 30) && w.eyeClip);
+        { // The rules Windows' runtime holds a vs_1_1 program to (DXVK does not).
+            unsigned slots = 0;
+            const uint32_t mov[]{0x01u, 0x800f0000u, 0x90e40000u}; // mov r0, v0
+            std::vector<uint32_t> p{VsVersion11};
+            for (unsigned k = 0; k < VsMaxSlots; ++k) p.insert(p.end(), std::begin(mov), std::end(mov));
+            p.push_back(0xffffu);
+            assert(!vertexRuleBroken(p.data(), p.size(), &slots) && slots == VsMaxSlots);
+            p.insert(p.end() - 1, std::begin(mov), std::end(mov));
+            assert(vertexRuleBroken(p.data(), p.size(), &slots) && slots == VsMaxSlots + 1);
+            const std::vector<uint32_t> matrix{VsVersion11, 0x14u, 0xc00f0000u, 0x90e40000u, 0xa0e40000u, 0xffffu}; // m4x4 oPos, v0, c0
+            assert(!vertexRuleBroken(matrix.data(), matrix.size(), &slots) && slots == 4);
+            const std::vector<uint32_t> constants{VsVersion11, 0x02u, 0x800f0000u, 0xa0e40000u, 0xa0e40001u, 0xffffu}; // add r0, c0, c1
+            assert(vertexRuleBroken(constants.data(), constants.size()));
+            const std::vector<uint32_t> unwritten{VsVersion11, 0x01u, 0xc00f0000u, 0x80e40001u, 0xffffu}; // mov oPos, r1
+            assert(vertexRuleBroken(unwritten.data(), unwritten.size()));
+            assert(vertexRuleBroken(matrix.data(), matrix.size() - 1)); // No end.
+        }
+        assert(!vertexRuleBroken(out.data(), out.size()));
+        for (unsigned mode = 0; mode < 3; ++mode) { // Cube, per pixel and mirror variants.
+            std::vector<uint32_t> other;
+            VertexInfo o;
+            if (patchVertexShader(water.data(), water.size(), other, &o, 30, mode < 2, mode == 2 ? 35 : 0, mode == 1))
+                assert(!vertexRuleBroken(other.data(), other.size()));
+        }
         size_t first = 0, mad = 0;
         for (size_t i = 0; i + 3 < out.size(); ++i) {
-            if (!first && out[i] == 0x03 && out[i + 1] == dst(Temp, 9, 0x7)) {
-                assert(out[i + 2] == src(Temp, 4) && out[i + 3] == src(Const, 30));
+            if (!first && out[i] == 0x02 && out[i + 1] == dst(Temp, 9, 0x7)) {
+                assert(out[i + 2] == src(Temp, 4) && out[i + 3] == (src(Const, 30) | (1u << 24)));
                 first = i;
             }
             if (!mad && out[i] == 0x04 && out[i + 1] == dst(Temp, 2, 0x3)) mad = i;
@@ -104,7 +128,7 @@ int main() {
         // The parallax sphere is centred on the cube's anchor (c35), not on the eye (c30).
         bool anchoredCentre = false;
         for (size_t i = 0; i + 3 < out.size(); ++i)
-            if (out[i] == 0x03 && out[i + 3] == src(Const, 35)) anchoredCentre = true;
+            if (out[i] == 0x02 && out[i + 3] == (src(Const, 35) | (1u << 24))) anchoredCentre = true;
         assert(anchoredCentre);
         // The set the reflection lookup is written to (oT2 here); none without the water site.
         assert(waterLookupSet(water.data(), water.size()) == 2 && waterLookupSet(program.data(), program.size()) == -1);
@@ -115,8 +139,8 @@ int main() {
         assert(patchVertexShader(water.data(), water.size(), out, &perPixel, 30, true, 0, true) && perPixel.eyeClip);
         bool fromAnchor = false, fromEye = false, rayTurned = false, viewWritten = false, lookupWritten = false, sphere = false;
         for (size_t i = 0; i + 3 < out.size(); ++i) {
-            if (out[i] == 0x03 && out[i + 1] == dst(Temp, 10, 0x7) && out[i + 3] == src(Const, 35)) fromAnchor = true;
-            if (out[i] == 0x03 && out[i + 1] == dst(Temp, 10, 0x7) && out[i + 3] == src(Const, 30)) fromEye = true;
+            if (out[i] == 0x02 && out[i + 1] == dst(Temp, 10, 0x7) && out[i + 3] == (src(Const, 35) | (1u << 24))) fromAnchor = true;
+            if (out[i] == 0x02 && out[i + 1] == dst(Temp, 10, 0x7) && out[i + 3] == (src(Const, 30) | (1u << 24))) fromEye = true;
             if (out[i] == 0x08 && out[i + 1] == dst(Temp, 9, 0x4) && out[i + 3] == src(Const, 34)) rayTurned = true;
             if (out[i] == 0x01 && out[i + 1] == dst(TexCrdOut, 7, 0xf) && out[i + 2] == src(Temp, 9)) viewWritten = true;
             if (out[i] == 0x01 && out[i + 1] == dst(TexCrdOut, 2, 0xf) && out[i + 2] == src(Temp, 10)) lookupWritten = true;
@@ -297,14 +321,27 @@ int main() {
         std::printf("dumped vertex programs patched %u/%u\n", ok, total);
         assert(ok == total);
     }
-    // Pixel programs: ps_1_1 tex t0; mov r0, t0 -> texkill on a free set ahead of tex.
+    // Pixel programs: ps_1_1 tex t0; mov r0, t0 -> texkill on a free set, in register order.
     const std::vector<uint32_t> pixel{PsVersion11, 0x42, dst(3, 0, 0xf), 0x01, dst(0, 0, 0xf), src(3, 0), 0x0000ffffu};
     uint32_t sets = 0;
     assert(pixelTexcoords(pixel.data(), pixel.size(), sets) && sets == 1);
     assert(!patchPixelShader(pixel.data(), pixel.size(), 0, out)); // t0 is read.
     assert(patchPixelShader(pixel.data(), pixel.size(), 2, out));
-    assert(out.size() == pixel.size() + 2 && out[1] == 0x41 && out[2] == dst(3, 2, 0xf));
+    assert(out.size() == pixel.size() + 2 && out[3] == 0x41 && out[4] == dst(3, 2, 0xf));
     assert(pixelTexcoords(out.data(), out.size(), sets) && sets == 5);
+    { // Windows takes a ps_1_x program's texture instructions only in register order.
+        const std::vector<uint32_t> two{PsVersion11, 0x42u, dst(3, 0, 0xf), 0x40u, dst(3, 3, 0xf),
+                                        0x05u, dst(Temp, 0, 0xf), src(3, 0), src(3, 3), 0x0000ffffu};
+        assert(!pixelRuleBroken(two.data(), two.size()));
+        for (unsigned k = 1; k < 3; ++k) {
+            assert(patchPixelShader(two.data(), two.size(), k, out) && !pixelRuleBroken(out.data(), out.size()));
+            assert(out[1] == 0x42u && out[3] == 0x41u && out[4] == dst(3, k, 0xf) && out[5] == 0x40u);
+        }
+        const std::vector<uint32_t> wrong{PsVersion11, 0x41u, dst(3, 1, 0xf), 0x42u, dst(3, 0, 0xf), 0x0000ffffu};
+        assert(pixelRuleBroken(wrong.data(), wrong.size()));
+        const std::vector<uint32_t> subtract{VsVersion11, 0x03u, dst(RastOut, 0, 0xf), src(Input, 0), src(Input, 0), 0x0000ffffu};
+        assert(vertexRuleBroken(subtract.data(), subtract.size())); // vs_1_1 has no sub on Windows.
+    }
     if (const char *dir = std::getenv("SS2VR_SHADER_DUMPS")) {
         unsigned total = 0, covered = 0;
         for (const auto &entry : std::filesystem::directory_iterator(dir)) {

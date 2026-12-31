@@ -1847,6 +1847,24 @@ struct VrWaterReflectionOff {
 // VR water is the environment cube's reflection alone: its draws that would
 // sample a copy of the screen are left out (single_pass::skipWaterGrab).
 static bool vrWaterGrab(IDirect3DDevice9 *d) {
+    // Lab (SS2VR_LAB_WAVES=1): the waves and camera each eye's water is drawn with
+    // (WaterShader_VP_wavy: c4 viewer, c13 amplitudes, c14 1/lengths, c15-c18 directions and phases).
+    static const bool labWaves=[] { wchar_t v[2]{}; return GetEnvironmentVariableW(L"SS2VR_LAB_WAVES",v,2)==1 && v[0]==L'1'; }();
+    if(labWaves && activeEye>=0 && single_pass::waterBound()) {
+        static uint64_t last=0; static unsigned left=0;
+        const uint64_t now=GetTickCount64();
+        if(now-last>1000) { last=now; left=8; }
+        if(left) {
+            --left;
+            float c[4*20]{};
+            d->GetVertexShaderConstantF(0,c,20);
+            const auto r=[&](unsigned n){ return c+4*n; };
+            log("Lab waves eye=%d single=%d request=%llu c4=%.4f,%.4f,%.4f c6=%.4f,%.4f,%.6f amp=%.4f,%.4f,%.4f,%.4f len=%.4f,%.4f,%.4f,%.4f phase=%.5f,%.5f,%.5f,%.5f row2=%.4f,%.4f,%.4f,%.4f",
+                activeEye,int(single_pass::drawing(d)),static_cast<unsigned long long>(renderRequest.sequence),r(4)[0],r(4)[1],r(4)[2],r(6)[0],r(6)[1],r(6)[2],
+                r(13)[0],r(13)[1],r(13)[2],r(13)[3],r(14)[0],r(14)[1],r(14)[2],r(14)[3],r(15)[3],r(16)[3],r(17)[3],r(18)[3],
+                r(8)[0],r(8)[1],r(8)[2],r(8)[3]);
+        }
+    }
     return (activeEye>=0 || scopeScratch || single_pass::drawing(d)) && !water_mirror::drawing(d) &&
            !env_probe::facePass(d) && single_pass::skipWaterGrab(d);
 }
@@ -2183,7 +2201,7 @@ static bool ensureFovea(IDirect3DDevice9 *d, UINT width, UINT height, D3DFORMAT 
     releaseFovea();
     if (FAILED(d->CreateTexture(width, height, 1, D3DUSAGE_RENDERTARGET, color, D3DPOOL_DEFAULT, &foveaTexture, nullptr)) ||
         FAILED(foveaTexture->GetSurfaceLevel(0, &foveaColor)) ||
-        FAILED(d->CreateDepthStencilSurface(width, height, depth, D3DMULTISAMPLE_NONE, 0, TRUE, &foveaDepth, nullptr)) ||
+        FAILED(d->CreateDepthStencilSurface(width, height, depth, D3DMULTISAMPLE_NONE, 0, FALSE, &foveaDepth, nullptr)) ||
         FAILED(d->CreateStateBlock(D3DSBT_ALL, &foveaState))) {
         log("Foveated single pass: %ux%u atlas unavailable", width, height);
         releaseFovea();
@@ -2960,8 +2978,12 @@ static bool allocateBody(bool stereo, IDirect3DSurface9 *&bb, IDirect3DSurface9 
     }
     const auto ensureWide = [&] {
         if (!singlePassEnabled || wideFailed || (wideColor && wideDepth)) return;
+        // Depth is never created with Discard: the engine binds other depth surfaces in
+        // the middle of an eye pass (shadow images), after which a discardable one's
+        // contents are undefined (Windows drivers; DXVK keeps them), and what is drawn
+        // later, water above all, would no longer be hidden by the ground.
         if (FAILED(device->CreateRenderTarget(width * 2, height, colorFormat, D3DMULTISAMPLE_NONE, 0, FALSE, &wideColor, nullptr)) ||
-            FAILED(device->CreateDepthStencilSurface(width * 2, height, depthFormat, D3DMULTISAMPLE_NONE, 0, TRUE, &wideDepth, nullptr))) {
+            FAILED(device->CreateDepthStencilSurface(width * 2, height, depthFormat, D3DMULTISAMPLE_NONE, 0, FALSE, &wideDepth, nullptr))) {
             if (wideColor) wideColor->Release();
             if (wideDepth) wideDepth->Release();
             wideColor = wideDepth = nullptr;
@@ -2992,7 +3014,7 @@ static bool allocateBody(bool stereo, IDirect3DSurface9 *&bb, IDirect3DSurface9 
     for (int i = 0; i < 2; i++) {
         if (FAILED(device->CreateRenderTarget(width, height, colorFormat, D3DMULTISAMPLE_NONE, 0, FALSE,
                                               &eye[i], nullptr)) ||
-            FAILED(device->CreateDepthStencilSurface(width, height, depthFormat, D3DMULTISAMPLE_NONE, 0, TRUE,
+            FAILED(device->CreateDepthStencilSurface(width, height, depthFormat, D3DMULTISAMPLE_NONE, 0, FALSE,
                                                      &depth[i], nullptr)) ||
             (!readback[i] && FAILED(device->CreateOffscreenPlainSurface(width, height, colorFormat, D3DPOOL_SYSTEMMEM,
                                                        &readback[i], nullptr)))) {
@@ -5583,7 +5605,11 @@ void stereo(void *puppet,void(__thiscall *original)(void *),EyePostRender postRe
         // target, issued per eye half; each eye then adopts its derived camera.
         const Request centre=ss2vr::single_pass::centreRequest(request);
         ss2vr::replay::EyeChange singlePassChange[2];
-        const bool singlePassFrame=singlePassEnabled && !alternateEyes && wideColor && wideDepth &&
+        // Lab (SS2VR_LAB_TWO_PASS_FILE=1): each eye by its own pass while Temp/SS2VR/two-pass
+        // exists, to compare both ways at one place.
+        static const bool labTwoPassFile=[] { wchar_t v[2]{}; return GetEnvironmentVariableW(L"SS2VR_LAB_TWO_PASS_FILE",v,2)==1 && v[0]==L'1'; }();
+        const bool labTwoPass=labTwoPassFile && GetFileAttributesA("Temp\\SS2VR\\two-pass")!=INVALID_FILE_ATTRIBUTES;
+        const bool singlePassFrame=singlePassEnabled && !labTwoPass && !alternateEyes && wideColor && wideDepth &&
             single_pass::installed() && singlePassChanges(request,centre,singlePassChange);
         {
             // Mode flips change culling/LOD and the overlay path: say when and why.

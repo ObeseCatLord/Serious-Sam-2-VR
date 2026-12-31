@@ -125,6 +125,7 @@ uint64_t totalDraws() noexcept; // Engine draws the pass has issued for both eye
 // logs the programs of eligible draw `detail`.
 void labInstanceRange(unsigned lo, unsigned hi, unsigned detail) noexcept;
 unsigned labEligibleCount() noexcept;
+void labTraceWaterAgain() noexcept; // SS2VR_LAB_WATER_TRACE=1: log the water draws of the next passes too.
 // Lab: pixel programs (bytecode hashes) seen in instanced draws, and an allow list
 // (empty vector = all) restricting which may instance.
 std::vector<uint32_t> labInstancedPixelShaders() noexcept;

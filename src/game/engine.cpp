@@ -1059,6 +1059,39 @@ static CinematicEyes cinematicEyes = CinematicEyes::None;
 static bool cinematicEyesAttempted = false; // render() took the eyes for this shot frame.
 static Pose cinematicHead{};                // The tracked head at the camera (last 3D pair).
 static bool cinematicHeadValid = false;
+// The game's third-person view (CPuppetEntity en_bAvatarViewMode, +0x558). The player
+// profile's "Third person view" option turns it on at every spawn (Sam2Game RVA EC7AB
+// copies en_bPrefersThirdPersonView, +0xA1C), so with it each new level and each restart
+// after death began outside the body, without controls, until a save made in first
+// person was loaded (GitHub issue #3). In the headset the player is always in first
+// person; a desktop player keeps the option.
+static void keepFirstPerson(void *p) {
+    // Lab (SS2VR_LAB_KEEP_THIRD_PERSON=1): as before the fix.
+    static const bool lab = [] { wchar_t v[2]{}; return GetEnvironmentVariableW(L"SS2VR_LAB_KEEP_THIRD_PERSON", v, 2) == 1 && v[0] == L'1'; }();
+    auto *field = static_cast<uint8_t *>(p) + 0x558;
+    uint32_t mode = 0;
+    if (lab || !p || !readableMemory(field, 4)) return;
+    std::memcpy(&mode, field, 4);
+    if (mode != 1) return;
+    mode = 0;
+    std::memcpy(field, &mode, 4);
+    static unsigned logged = 0;
+    if (logged < 40) { ++logged; log("Third-person view turned off for the headset player %p", p); }
+}
+// Lab (SS2VR_LAB_THIRD_PERSON=1): the game spawns every player as if its profile
+// preferred the third-person view (that copy reads 1 instead of the option).
+static void labPreferThirdPerson(HMODULE g) {
+    wchar_t v[2]{};
+    if (GetEnvironmentVariableW(L"SS2VR_LAB_THIRD_PERSON", v, 2) != 1 || v[0] != L'1') return;
+    auto *at = reinterpret_cast<uint8_t *>(g) + 0xec7ab;
+    static const uint8_t native[6]{0x8b, 0x90, 0x1c, 0x0a, 0, 0}, wanted[6]{0xba, 1, 0, 0, 0, 0x90}; // mov edx, 1; nop
+    DWORD old = 0;
+    if (std::memcmp(at, native, 6) || !VirtualProtect(at, 6, PAGE_EXECUTE_READWRITE, &old)) { log("Lab third-person option unavailable"); return; }
+    std::memcpy(at, wanted, 6);
+    VirtualProtect(at, 6, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), at, 6);
+    log("Lab: players spawn with the third-person option on");
+}
 // Why play is off (a bit per failing check, 0 = eligible): logged when it changes,
 // so a flat (black) view in a level names its cause.
 static unsigned trackingIneligibility(void *p) {
@@ -1725,6 +1758,7 @@ static void authorityStepBody(void *player) {
                 equipped = uint8_t(1u << hand);
             }
         }
+        if (value.sample.valid) keepFirstPerson(player); // A VR player of this server.
         if (nativeRiderCurrent(player, rider)) syncWeaponChoices(player);
         if (equipped) {
             multiplayer::invalidateWeapons(player, ++value.weaponGeneration, equipped);
@@ -3334,6 +3368,7 @@ static void update(void *p) {
         if (l && !channel.shared->rendererReady)
             input.session = input.focused = 0;
     }
+    if (vrInputLive() && local(p)) keepFirstPerson(p);
     RiderIdentity rider;
     const bool riderValid = readNativeRider(p, rider);
     bool changed = s.player != p || s.inputProducer != inputProducer ||
@@ -4125,13 +4160,24 @@ static void update(void *p) {
             static const bool onRequest = [] { wchar_t v[2]{}; return GetEnvironmentVariableW(L"SS2VR_LAB_TELEPORT_ON_REQUEST", v, 2) == 1 && v[0] == L'1'; }();
             const bool requested = !onRequest || GetFileAttributesA("Temp\\SS2VR\\teleport-request") != INVALID_FILE_ATTRIBUTES;
             if (requested && GetTickCount64() - playingSince > 3000) {
-                if (onRequest) DeleteFileA("Temp\\SS2VR\\teleport-request");
+                // The request file may name its own place (x y z heading), and then more
+                // requests may follow it.
+                bool named = false;
+                if (onRequest) {
+                    if (FILE *f = std::fopen("Temp\\SS2VR\\teleport-request", "r")) {
+                        float own[4]{};
+                        named = std::fscanf(f, "%f %f %f %f", &own[0], &own[1], &own[2], &own[3]) == 4;
+                        if (named) std::copy(std::begin(own), std::end(own), std::begin(target));
+                        std::fclose(f);
+                    }
+                    DeleteFileA("Temp\\SS2VR\\teleport-request");
+                }
                 const float half = target[3] * .5f;
                 const Pose placement{{0, std::sin(half), 0, std::cos(half)}, {target[0], target[1], target[2]}};
                 const int done = nativeTeleport(p, placement);
                 log("Lab teleport to %.2f,%.2f,%.2f heading %.2f result=%d", target[0], target[1], target[2], target[3], done);
                 labTeleportDone = true;
-                parts = 0;
+                if (named) single_pass::labTraceWaterAgain(); else parts = 0;
             }
         }
     }
@@ -17665,6 +17711,7 @@ bool attach(bool headless) {
     playerFovGetter = reinterpret_cast<uintptr_t>(g) + 0xf8050;
     scopeInjectionReturn = reinterpret_cast<uintptr_t>(g) + 0xfda0b;
     thirdPersonInjectReturn = reinterpret_cast<uintptr_t>(g) + 0xfda0b;
+    labPreferThirdPerson(g);
     cameraAspectReturn = reinterpret_cast<uintptr_t>(g) + 0x127aa4;
     cameraListenerHelper = reinterpret_cast<uintptr_t>(g) + 0x21b8b0;
     if (!headless && !scopeCaptureCommands.configure(e,g)) {

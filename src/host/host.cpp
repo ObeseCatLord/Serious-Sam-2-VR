@@ -2602,6 +2602,20 @@ struct Host {
                 q = {turned.x, turned.y, turned.z, turned.w};
                 views[h].fov.angleLeft += yawAngle; views[h].fov.angleRight += yawAngle;
             }
+        // Lab (SS2VR_LAB_FOV=<outer,inner,up,down degrees>, private display only): a real
+        // headset's uneven field of view (the simulated one is the same on every side).
+        static const std::array<float, 4> labFov = [] {
+            std::array<float, 4> a{};
+            wchar_t lab[2]{}, v[64]{};
+            if (GetEnvironmentVariableW(L"SS2VR_LAB_PRIVATE_DISPLAY", lab, 2) != 1 || lab[0] != L'1' ||
+                !GetEnvironmentVariableW(L"SS2VR_LAB_FOV", v, 64) ||
+                swscanf(v, L"%f,%f,%f,%f", &a[0], &a[1], &a[2], &a[3]) != 4) return std::array<float, 4>{};
+            for (auto &x : a) x *= Pi / 180.f;
+            return a;
+        }();
+        if (labFov[0] > 0)
+            for (unsigned h = 0; h != 2; ++h)
+                views[h].fov = {h ? -labFov[1] : -labFov[0], h ? labFov[0] : labFov[1], labFov[2], -labFov[3]};
         for (const auto &view : views) {
             const auto &f = view.fov;
             if (!validPose(pose(view.pose)) || !std::isfinite(f.angleLeft) || !std::isfinite(f.angleRight) ||

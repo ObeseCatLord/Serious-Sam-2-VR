@@ -108,6 +108,77 @@ inline bool inspect(const uint32_t *words, size_t count, VertexInfo &info) {
     return false; // No end token.
 }
 
+// What Direct3D 9 itself asks of a vs_1_1 program (Microsoft's runtime refuses
+// one that breaks a rule, with the draw then falling back to the unpatched
+// program; DXVK takes nearly anything, so a lab under Proton cannot show it).
+constexpr unsigned VsMaxSlots = 128, VsMaxTemps = 12;
+// Instruction slots an opcode takes: the matrix and precise math macros expand.
+inline unsigned vertexSlots(uint32_t opcode) {
+    switch (opcode) {
+    case 0x14: case 0x15: return opcode == 0x14 ? 4 : 3; // m4x4 m4x3
+    case 0x16: return 4; case 0x17: return 3; case 0x18: return 2; // m3x4 m3x3 m3x2
+    case 0x13: return 3;                   // frc
+    case 0x0e: case 0x0f: return 10;       // exp log
+    case 0x1f: case 0x51: return 0;        // dcl def
+    default: return 1;
+    }
+}
+// Null when the program keeps the rules, else the first one it breaks. `slots`
+// (optional) gets the slots used.
+inline const char *vertexRuleBroken(const uint32_t *words, size_t count, unsigned *slots = nullptr) {
+    using namespace detail;
+    if (slots) *slots = 0;
+    if (!words || count < 2 || words[0] != VsVersion11) return "not vs_1_1";
+    unsigned used = 0;
+    unsigned written[VsMaxTemps]{};
+    const char *broken = nullptr;
+    const auto fail = [&](const char *why) { if (!broken) broken = why; };
+    bool ended = false;
+    for (size_t i = 1; i < count;) {
+        const uint32_t token = words[i], opcode = token & 0xffffu;
+        if (token == 0x0000ffffu) { ended = true; break; }
+        if (opcode == 0xfffeu) { i += 1 + ((token >> 16) & 0x7fffu); continue; }
+        const int n = operands(opcode);
+        if (n < 0 || i + 1 + size_t(n) > count) { fail("unknown instruction"); break; }
+        const uint32_t *op = words + i + 1;
+        i += 1 + size_t(n);
+        used += vertexSlots(opcode);
+        if (opcode == 0x03) fail("sub (vs_1_1 has only add with a negated source)");
+        if (opcode == 0x1f || opcode == 0x51 || n == 0) continue;
+        const unsigned mask = (op[0] >> 16) & 0xfu;
+        int constant = -1, input = -1;
+        for (int k = 1; k < n; ++k) {
+            const unsigned type = regType(op[k]), num = regNum(op[k]);
+            if (type == Const) {
+                if (constant >= 0 && unsigned(constant) != num) fail("two constants read by one instruction");
+                constant = int(num);
+            } else if (type == Input) {
+                if (input >= 0 && unsigned(input) != num) fail("two inputs read by one instruction");
+                input = int(num);
+            } else if (type == Temp) {
+                if (num >= VsMaxTemps) { fail("temporary out of range"); continue; }
+                // The components the instruction uses of this operand.
+                unsigned lanes = mask, reads = 0;
+                if (opcode == 0x08 || opcode == 0x16 || opcode == 0x17 || opcode == 0x18) lanes = 7;           // dp3 m3x*
+                else if (opcode == 0x09 || opcode == 0x14 || opcode == 0x15) lanes = 15;                      // dp4 m4x*
+                else if (opcode == 0x06 || opcode == 0x07 || opcode == 0x0e || opcode == 0x0f || opcode == 0x4e || opcode == 0x4f) lanes = 1;
+                else if (opcode == 0x10) lanes = 11;                                                          // lit x y w
+                else if (opcode == 0x11) lanes = k == 1 ? 6 : 10;                                             // dst
+                for (unsigned c = 0; c < 4; ++c) if (lanes & (1u << c)) reads |= 1u << ((op[k] >> (16 + 2 * c)) & 3u);
+                if (reads & ~written[num]) fail("temporary read before it is written");
+            }
+        }
+        if (regType(op[0]) == Temp) {
+            if (regNum(op[0]) >= VsMaxTemps) fail("temporary out of range");
+            else written[regNum(op[0])] |= mask;
+        }
+    }
+    if (!ended) fail("no end");
+    if (used > VsMaxSlots) fail("more than 128 instruction slots");
+    if (slots) *slots = used;
+    return broken;
+}
+
 // The water program (WaterShader_VP_mainCalc) derives its reflection texcoords
 // from the clip-space position it also writes to oPos: `mad rX.xy, -rN.xz,
 // c3.x, rX` (ripple) followed by `mov rX.y, -rX.y`. That screen mapping cannot
@@ -213,7 +284,7 @@ inline bool patchVertexShader(const uint32_t *words, size_t count, std::vector<u
         if (clipAt && i == clipAt && mirror) {
             const uint32_t neg = 1u << 24, e = eyeClip, k = eyeClip + 1;
             const uint32_t reflected[] = {
-                0x03u, dst(Temp, 9, 0x7), src(Temp, positionReg), src(Const, e),              // sub r9.xyz, rP, cE
+                0x02u, dst(Temp, 9, 0x7), src(Temp, positionReg), src(Const, e) | neg,        // add r9.xyz, rP, -cE
                 0x08u, dst(Temp, 9, 0x8), src(Temp, 9), src(Temp, 9),                        // dp3 r9.w, r9, r9
                 0x07u, dst(Temp, 9, 0x8), src(Temp, 9, 0xffu),                                // rsq r9.w, r9.w
                 0x05u, dst(Temp, 9, 0x7), src(Temp, 9), src(Temp, 9, 0xffu),                  // mul r9.xyz, r9, r9.w  (V)
@@ -228,7 +299,7 @@ inline bool patchVertexShader(const uint32_t *words, size_t count, std::vector<u
         } else if (clipAt && i == clipAt) {
             const uint32_t neg = 1u << 24, e = eyeClip, k = eyeClip + 1;
             const uint32_t dome[] = {
-                0x03u, dst(Temp, 9, 0x7), src(Temp, positionReg), src(Const, e),              // sub r9.xyz, rP, cE
+                0x02u, dst(Temp, 9, 0x7), src(Temp, positionReg), src(Const, e) | neg,        // add r9.xyz, rP, -cE
                 0x08u, dst(Temp, 9, 0x8), src(Temp, 9), src(Temp, 9),                        // dp3 r9.w, r9, r9
                 0x07u, dst(Temp, 9, 0x8), src(Temp, 9, 0xffu),                                // rsq r9.w, r9.w
                 0x05u, dst(Temp, 9, 0x7), src(Temp, 9), src(Temp, 9, 0xffu),                  // mul r9.xyz, r9, r9.w  (V)
@@ -249,11 +320,11 @@ inline bool patchVertexShader(const uint32_t *words, size_t count, std::vector<u
                 // r10 (the lookup's texcoord, w = 1) and r9 (set WaterViewSet).
                 const uint32_t X = clipReg;
                 const uint32_t rays[] = {
-                    0x03u, dst(Temp, 10, 0x7), src(Temp, positionReg), src(Const, e + 5), // sub r10.xyz, rP, anchor
+                    0x02u, dst(Temp, 10, 0x7), src(Temp, positionReg), src(Const, e + 5) | neg, // add r10.xyz, rP, -anchor
                     0x08u, dst(Temp, X, 0x1), src(Temp, 10), src(Const, e + 2),          // dp3 rX.x, o, row0
                     0x08u, dst(Temp, X, 0x2), src(Temp, 10), src(Const, e + 3),          // dp3 rX.y, o, row1
                     0x08u, dst(Temp, X, 0x4), src(Temp, 10), src(Const, e + 4),          // dp3 rX.z, o, row2
-                    0x03u, dst(Temp, 10, 0x7), src(Temp, positionReg), src(Const, e),     // sub r10.xyz, rP, eye
+                    0x02u, dst(Temp, 10, 0x7), src(Temp, positionReg), src(Const, e) | neg, // add r10.xyz, rP, -eye
                     0x08u, dst(Temp, 9, 0x1), src(Temp, 10), src(Const, e + 2),          // dp3 r9.x, V, row0
                     0x08u, dst(Temp, 9, 0x2), src(Temp, 10), src(Const, e + 3),          // dp3 r9.y, V, row1
                     0x08u, dst(Temp, 9, 0x4), src(Temp, 10), src(Const, e + 4),          // dp3 r9.z, V, row2
@@ -272,7 +343,7 @@ inline bool patchVertexShader(const uint32_t *words, size_t count, std::vector<u
                 // b = o.R, c = o.o - Rp^2. rX (the replaced lookup) and r10 are scratch.
                 const uint32_t X = clipReg;
                 const uint32_t parallax[] = {
-                    0x03u, dst(Temp, X, 0x7), src(Temp, positionReg), src(Const, e + 5),        // sub rX.xyz, rP, cE+5 (o)
+                    0x02u, dst(Temp, X, 0x7), src(Temp, positionReg), src(Const, e + 5) | neg,  // add rX.xyz, rP, -cE+5 (o)
                     0x08u, dst(Temp, 10, 0x2), src(Temp, X), src(Temp, X),                      // dp3 r10.y, o, o
                     0x07u, dst(Temp, 10, 0x8), src(Temp, 10, 0x55u),                            // rsq r10.w, |o|^2
                     0x05u, dst(Temp, 10, 0x8), src(Temp, 10, 0xffu), src(Const, k, 0xffu),      // mul r10.w, 0.9Rp/|o|
@@ -474,8 +545,36 @@ inline bool pixelTexcoords(const uint32_t *words, size_t count, uint32_t &sets) 
     }
     return false;
 }
+// ps_1_1..1_3 instructions that address a texture stage (their destination is t<stage>).
+inline bool textureAddress(uint32_t opcode) {
+    return (opcode >= 0x40 && opcode <= 0x4d) || (opcode >= 0x52 && opcode <= 0x57);
+}
+// Null when a ps_1_1..1_3 program has its texture instructions first and in order
+// (Windows' runtime asks for it, DXVK does not), else what is wrong.
+inline const char *pixelRuleBroken(const uint32_t *words, size_t count) {
+    using namespace detail;
+    if (!words || count < 2) return "empty";
+    if (words[0] != PsVersion11 && words[0] != PsVersion12 && words[0] != PsVersion13) return nullptr;
+    int last = -1;
+    bool arithmetic = false;
+    for (size_t i = 1; i < count;) {
+        const uint32_t opcode = words[i] & 0xffffu;
+        if (words[i] == 0x0000ffffu) return nullptr;
+        if (opcode == 0xfffeu) { i += 1 + ((words[i] >> 16) & 0x7fffu); continue; }
+        const int n = pixelOperands(opcode);
+        if (n < 0 || i + 1 + size_t(n) > count) return "unknown instruction";
+        if (textureAddress(opcode)) {
+            const int stage = int(regNum(words[i + 1]));
+            if (arithmetic) return "texture instruction after an arithmetic one";
+            if (stage <= last) return "t registers out of sequence";
+            last = stage;
+        } else if (opcode != 0x51 && opcode != 0x00) arithmetic = true;
+        i += 1 + size_t(n);
+    }
+    return "no end";
+}
 // Inserts `texkill t<k>` (and, for ps_2_0, its declaration) ahead of the
-// program's first non-definition instruction.
+// program's first non-definition instruction (ps_1_x: in its place by register).
 inline bool patchPixelShader(const uint32_t *words, size_t count, unsigned k, std::vector<uint32_t> &out) {
     using namespace detail;
     uint32_t sets = 0;
@@ -503,8 +602,11 @@ inline bool patchPixelShader(const uint32_t *words, size_t count, unsigned k, st
         if (opcode == 0xfffeu) { i += 1 + ((token >> 16) & 0x7fffu); continue; }
         const int n = sm2 ? int((token >> 24) & 0xfu) : pixelOperands(opcode);
         if (n < 0) return false;
-        // Definitions (and ps_2_0 declarations) stay first.
-        if (!inserted && opcode != 0x51 && !(sm2 && opcode == 0x1f)) insert();
+        // Definitions (and ps_2_0 declarations) stay first. ps_1_x wants its texture
+        // instructions in the order of their t registers (Windows refuses `texkill t1`
+        // ahead of `tex t0`): there it goes ahead of the first higher one, else after the last.
+        const bool lower = !sm2 && textureAddress(opcode) && regNum(words[i + 1]) < k;
+        if (!inserted && opcode != 0x51 && !(sm2 && opcode == 0x1f) && !lower) insert();
         result.insert(result.end(), words + i, words + i + 1 + n);
         i += 1 + size_t(n);
     }

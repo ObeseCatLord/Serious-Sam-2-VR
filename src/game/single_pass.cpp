@@ -128,6 +128,35 @@ float waterGain() {
     static const float gain = [] { wchar_t v[16]{}; return GetEnvironmentVariableW(L"SS2VR_LAB_WATER_GAIN", v, 16) ? float(_wtof(v)) : .45f; }();
     return gain;
 }
+// Lab (SS2VR_LAB_DUMP_VS=1): the bytecode of every program the game sets and of every
+// one made from it, to Temp/SS2VR/<kind>-<n>.bin (tools/shader_runtime_check.cpp creates
+// them on Windows' own Direct3D 9). `kind`: vs, ps (the game's), else the variant's name.
+void labDumpProgram(const char *kind, const uint32_t *words, size_t count) noexcept {
+    static const bool dump = [] { wchar_t v[2]{}; return GetEnvironmentVariableW(L"SS2VR_LAB_DUMP_VS", v, 2) == 1 && v[0] == L'1'; }();
+    static unsigned dumped = 0;
+    if (!dump || dumped >= 4000) return;
+    char name[96];
+    std::snprintf(name, sizeof name, "Temp\\SS2VR\\%s-%04u.bin", kind, dumped++);
+    for (char *c = name; *c; ++c) if (*c == ' ') *c = '_';
+    if (FILE *f = std::fopen(name, "wb")) { std::fwrite(words, 4, count, f); std::fclose(f); }
+}
+template<class Program> void labDumpOriginal(Program *s, const char *kind, UINT bytes) noexcept {
+    std::vector<uint32_t> words(bytes / 4);
+    if (bytes >= 8 && SUCCEEDED(s->GetFunction(words.data(), &bytes))) labDumpProgram(kind, words.data(), words.size());
+}
+// Creates a patched pixel program; one Windows would refuse, or that is refused, is logged (bounded).
+HRESULT createPatchedPixel(IDirect3DDevice9 *d, const char *what, const void *of, const std::vector<uint32_t> &words, IDirect3DPixelShader9 **out) noexcept {
+    labDumpProgram(what, words.data(), words.size());
+    const HRESULT hr = d->CreatePixelShader(reinterpret_cast<const DWORD *>(words.data()), out);
+    static unsigned logged = 0;
+    const char *broken = sp::pixelRuleBroken(words.data(), words.size());
+    if ((broken || FAILED(hr)) && logged < 48) {
+        ++logged;
+        log("Single pass: %s variant of pixel program %p: %s (%zu words, version %08x), created=%08lx", what, of,
+            broken ? broken : "keeps the rules", words.size(), words.empty() ? 0u : words[0], static_cast<unsigned long>(hr));
+    }
+    return hr;
+}
 ProbePixel probePixelOf(IDirect3DDevice9 *d, IDirect3DPixelShader9 *s) noexcept {
     if (!s) return {};
     if (const auto it = pixelProbe.find(s); it != pixelProbe.end()) return it->second;
@@ -138,14 +167,14 @@ ProbePixel probePixelOf(IDirect3DDevice9 *d, IDirect3DPixelShader9 *s) noexcept 
         UINT got = bytes;
         if (SUCCEEDED(s->GetFunction(words.data(), &got)) &&
             sp::patchWaterPixelShader(words.data(), words.size(), patched, probe.sampler, waterGain()) &&
-            FAILED(d->CreatePixelShader(reinterpret_cast<const DWORD *>(patched.data()), &probe.variant)))
+            FAILED(createPatchedPixel(d, "ps water cube", s, patched, &probe.variant)))
             probe.variant = nullptr;
         unsigned sampler = 0;
         if (probe.variant && sp::patchWaterPixelShader(words.data(), words.size(), patched, sampler, waterGain(), true) &&
-            (sampler != probe.sampler || FAILED(d->CreatePixelShader(reinterpret_cast<const DWORD *>(patched.data()), &probe.mirror))))
+            (sampler != probe.sampler || FAILED(createPatchedPixel(d, "ps water mirror", s, patched, &probe.mirror))))
             probe.mirror = nullptr;
         if (probe.variant && sp::patchWaterPixelShader(words.data(), words.size(), patched, sampler, waterGain(), false, true) &&
-            (sampler != probe.sampler || FAILED(d->CreatePixelShader(reinterpret_cast<const DWORD *>(patched.data()), &probe.perPixel))))
+            (sampler != probe.sampler || FAILED(createPatchedPixel(d, "ps water per-pixel", s, patched, &probe.perPixel))))
             probe.perPixel = nullptr;
     }
     s->AddRef();
@@ -258,6 +287,25 @@ void traceWaterReflection(const char *where, ss2vr::water::Reflection chosen, un
 }
 std::unordered_map<IDirect3DVertexDeclaration9 *, IDirect3DVertexDeclaration9 *> declarationVariants;
 
+// Creates a patched vertex program. One that breaks a vs_1_1 rule (and so is
+// refused by Windows, though not by DXVK) or is refused is logged, so a lab run
+// under Proton shows what Windows would do. Bounded.
+HRESULT createPatched(IDirect3DDevice9 *d, const char *what, const void *of, const std::vector<uint32_t> &words, IDirect3DVertexShader9 **out) noexcept {
+    unsigned slots = 0;
+    const char *broken = sp::vertexRuleBroken(words.data(), words.size(), &slots);
+    char kind[48];
+    std::snprintf(kind, sizeof kind, "vs %s", what);
+    labDumpProgram(kind, words.data(), words.size());
+    const HRESULT hr = d->CreateVertexShader(reinterpret_cast<const DWORD *>(words.data()), out);
+    static unsigned logged = 0, most = 0;
+    if ((broken || FAILED(hr)) && logged < 48) {
+        ++logged;
+        log("Single pass: %s variant of vertex program %p: %s, %u of %u slots, created=%08lx", what, of, broken ? broken : "keeps the rules",
+            slots, sp::VsMaxSlots, static_cast<unsigned long>(hr));
+    } else if (slots > most) { most = slots; log("Single pass: longest vertex program so far %u of %u slots (%s)", slots, sp::VsMaxSlots, what); }
+    return hr;
+}
+
 IDirect3DVertexShader9 *variantOf(IDirect3DDevice9 *d, IDirect3DVertexShader9 *s) noexcept {
     if (!s) return nullptr;
     if (const auto it = shaderVariants.find(s); it != shaderVariants.end()) return it->second;
@@ -269,9 +317,25 @@ IDirect3DVertexShader9 *variantOf(IDirect3DDevice9 *d, IDirect3DVertexShader9 *s
         UINT got = bytes;
         if (SUCCEEDED(s->GetFunction(words.data(), &got)) &&
             sp::patchVertexShader(words.data(), words.size(), patched, &info, labWaterUnpatched() ? 0 : WaterConstant) &&
-            FAILED(d->CreateVertexShader(reinterpret_cast<const DWORD *>(patched.data()), &variant)))
+            FAILED(createPatched(d, "stereo", s, patched, &variant)))
             variant = nullptr;
+        // Lab (SS2VR_LAB_REFUSE_WATER=1): the water variants are refused, as Windows did up to 1.0.4;
+        // =2: also the plain one below (the picture those versions gave there).
+        static const int refuse = [] { wchar_t v[2]{}; return GetEnvironmentVariableW(L"SS2VR_LAB_REFUSE_WATER", v, 2) == 1 ? int(v[0] - L'0') : 0; }();
+        if (variant && info.eyeClip && refuse) { variant->Release(); variant = nullptr; }
+        // Refused with the per-eye reflection lookup: without it at least the surface is
+        // right in each eye. The unpatched program draws both from the centre camera, which
+        // puts the surface at another depth and height in each eye.
+        if (!variant && info.eyeClip && refuse != 2) {
+            sp::VertexInfo plain;
+            if (sp::patchVertexShader(words.data(), words.size(), patched, &plain) &&
+                SUCCEEDED(createPatched(d, "plain stereo", s, patched, &variant))) {
+                info = plain;
+                log("Single pass: vertex program %p keeps its own reflection lookup", static_cast<void *>(s));
+            } else variant = nullptr;
+        }
     }
+    labDumpOriginal(s, "vs", bytes);
     s->AddRef();
     shaderVariants.emplace(s, variant);
     shaderTexcoords.emplace(s, info.texcoordsWritten);
@@ -280,14 +344,6 @@ IDirect3DVertexShader9 *variantOf(IDirect3DDevice9 *d, IDirect3DVertexShader9 *s
         std::vector<uint32_t> words(bytes / 4);
         UINT got = bytes;
         unsigned matrix = sp::NoMatrix, clip = sp::NoMatrix;
-        // Lab (SS2VR_LAB_DUMP_VS=1): every vertex program's bytecode to Temp/SS2VR/vs-<n>.bin.
-        static const bool dump = [] { wchar_t v[2]{}; return GetEnvironmentVariableW(L"SS2VR_LAB_DUMP_VS", v, 2) == 1 && v[0] == L'1'; }();
-        static unsigned dumped = 0;
-        if (dump && bytes >= 8 && dumped < 400 && SUCCEEDED(s->GetFunction(words.data(), &got))) {
-            char name[64];
-            std::snprintf(name, sizeof name, "Temp\\SS2VR\\vs-%03u.bin", dumped++);
-            if (FILE *f = std::fopen(name, "wb")) { std::fwrite(words.data(), 4, words.size(), f); std::fclose(f); }
-        }
         const int view = bytes >= 8 && SUCCEEDED(s->GetFunction(words.data(), &got))
             ? sp::reflectionViewConstant(words.data(), words.size(), matrix, &clip) : -1;
         if (view >= 0 && view < 96 && (matrix == sp::NoMatrix || matrix + 3 <= 96) && (clip == sp::NoMatrix || clip + 4 <= 96)) {
@@ -307,20 +363,20 @@ IDirect3DVertexShader9 *variantOf(IDirect3DDevice9 *d, IDirect3DVertexShader9 *s
         sp::VertexInfo probeInfo;
         if (SUCCEEDED(s->GetFunction(words.data(), &got)) &&
             sp::patchVertexShader(words.data(), words.size(), patched, &probeInfo, WaterConstant, true) && probeInfo.eyeClip &&
-            FAILED(d->CreateVertexShader(reinterpret_cast<const DWORD *>(patched.data()), &probe.variant)))
+            FAILED(createPatched(d, "water cube", s, patched, &probe.variant)))
             probe.variant = nullptr;
         if (!probe.variant) log("Single pass: water vertex program %p has no environment-cube variant (%zu words)",
                                 static_cast<void *>(s), patched.size());
         sp::VertexInfo perPixelInfo;
         if (probe.variant && SUCCEEDED(s->GetFunction(words.data(), &got)) &&
             sp::patchVertexShader(words.data(), words.size(), patched, &perPixelInfo, WaterConstant, true, 0, true) &&
-            perPixelInfo.eyeClip && FAILED(d->CreateVertexShader(reinterpret_cast<const DWORD *>(patched.data()), &probe.perPixel)))
+            perPixelInfo.eyeClip && FAILED(createPatched(d, "water per-pixel", s, patched, &probe.perPixel)))
             probe.perPixel = nullptr;
         if (probe.perPixel) probe.fresnel = perPixelInfo.fresnel;
         sp::VertexInfo mirrorInfo;
         if (SUCCEEDED(s->GetFunction(words.data(), &got)) &&
             sp::patchVertexShader(words.data(), words.size(), patched, &mirrorInfo, WaterConstant, false, MirrorConstant) &&
-            mirrorInfo.eyeClip && FAILED(d->CreateVertexShader(reinterpret_cast<const DWORD *>(patched.data()), &probe.mirror)))
+            mirrorInfo.eyeClip && FAILED(createPatched(d, "water mirror", s, patched, &probe.mirror)))
             probe.mirror = nullptr;
         shaderProbe.emplace(s, probe);
     }
@@ -374,6 +430,7 @@ PixelInfo &pixelInfo(IDirect3DPixelShader9 *ps) noexcept {
             uint32_t h = 2166136261u;
             for (uint32_t w : it->second.words) { h ^= w; h *= 16777619u; }
             it->second.hash = h;
+            labDumpProgram("ps", it->second.words.data(), it->second.words.size());
             // Lab (SS2VR_LAB_SP_DUMPPS=hash[,hash...]): those pixel programs' bytecode as Bin/ps-<hash>.bin.
             static const std::wstring dumpList = [] { wchar_t v[128]{}; return GetEnvironmentVariableW(L"SS2VR_LAB_SP_DUMPPS", v, 128) ? std::wstring(v) : std::wstring(); }();
             wchar_t hex[16];
@@ -399,7 +456,7 @@ IDirect3DPixelShader9 *pixelVariant(IDirect3DDevice9 *d, PixelInfo &info, unsign
         info.tried[k] = true;
         std::vector<uint32_t> patched;
         if (info.known && sp::patchPixelShader(info.words.data(), info.words.size(), k, patched) &&
-            FAILED(d->CreatePixelShader(reinterpret_cast<const DWORD *>(patched.data()), &info.variants[k])))
+            FAILED(createPatchedPixel(d, "ps half", &info, patched, &info.variants[k])))
             info.variants[k] = nullptr;
     }
     return info.variants[k];
@@ -455,6 +512,7 @@ bool invert4(const double *m, double *out) noexcept {
 bool fullEye(const D3DVIEWPORT9 &v) noexcept { return !v.X && !v.Y && v.Width == eyeWidth && v.Height == eyeHeight; }
 bool recordsValid = false;
 unsigned labPassCount = 0; // Stereo passes since start (lab draw logs).
+unsigned labWaterTraced = 0; // Water draws logged since start or the last lab teleport.
 bool recordsOrtho = false; // The current matrices are not a perspective view (fills, 2D).
 bool screenLocked = false; // Records built for the centre view in every eye.
 bool engineScreenLock = false; // setScreenLocked: inside a camera-attached effect.
@@ -787,6 +845,7 @@ void perHalfState(IDirect3DDevice9 *d) noexcept {
 // One two-instance draw over the wide viewport, when the pixel program can
 // discard the other half (a texcoord set free in both programs).
 D3DPRIMITIVETYPE currentPrimitive = D3DPT_TRIANGLELIST;
+bool currentIndexed = false;
 // 1: mirror instanced vs per half; 2: mirror per half on the wide viewport vs shifted viewports.
 unsigned labMirrorMode() noexcept { static const unsigned m = [] { wchar_t v[2]{}; return GetEnvironmentVariableW(L"SS2VR_LAB_SP_MIRROR", v, 2) == 1 ? unsigned(v[0] - L'0') : 0u; }(); return m; }
 bool labMirror() noexcept { return labMirrorMode() != 0; }
@@ -1062,6 +1121,40 @@ struct ReflectionViewScope {
     void apply(unsigned i) noexcept { if (active) d->SetVertexShaderConstantF(view, eye[i & 1], 1); }
     ~ReflectionViewScope() { if (active) d->SetVertexShaderConstantF(view, saved, 1); }
 };
+// Lab (SS2VR_LAB_WATER_TRACE=1): where each water mesh drawn is in the world, once
+// per mesh and place (its vertices' bounds), to go and look at it.
+static void labWaterPlace(IDirect3DDevice9 *d, const float *wvp) noexcept {
+    static struct { const void *buffer; int x, y, z; } known[64];
+    static unsigned count = 0;
+    IDirect3DVertexBuffer9 *vb = nullptr;
+    UINT offset = 0, stride = 0;
+    M4 inv;
+    if (count == std::size(known) || !invert(multiply(m4(engineAdjusted, 4), m4(engineView, 3)), inv) ||
+        FAILED(d->GetStreamSource(0, &vb, &offset, &stride)) || !vb) return;
+    const M4 model = multiply(inv, m4(wvp, 4));
+    const int at[3]{int(std::lround(model[3])), int(std::lround(model[7])), int(std::lround(model[11]))};
+    bool seen = false;
+    for (unsigned i = 0; i < count && !seen; ++i)
+        seen = known[i].buffer == vb && std::abs(known[i].x - at[0]) < 3 && std::abs(known[i].y - at[1]) < 3 && std::abs(known[i].z - at[2]) < 3;
+    void *data = nullptr;
+    D3DVERTEXBUFFER_DESC desc{};
+    if (!seen && stride >= 12 && SUCCEEDED(vb->GetDesc(&desc)) && SUCCEEDED(vb->Lock(0, 0, &data, D3DLOCK_READONLY)) && data) {
+        known[count++] = {vb, at[0], at[1], at[2]};
+        double low[3]{1e9, 1e9, 1e9}, high[3]{-1e9, -1e9, -1e9};
+        for (UINT v = offset; v + stride <= desc.Size; v += stride) {
+            float p[3];
+            std::memcpy(p, static_cast<const uint8_t *>(data) + v, sizeof p);
+            for (unsigned r = 0; r < 3; ++r) {
+                const double w = model[4 * r] * p[0] + model[4 * r + 1] * p[1] + model[4 * r + 2] * p[2] + model[4 * r + 3];
+                low[r] = std::min(low[r], w); high[r] = std::max(high[r], w);
+            }
+        }
+        vb->Unlock();
+        log("Lab water place origin=%d,%d,%d low=%.1f,%.2f,%.1f high=%.1f,%.2f,%.1f stride=%u vertices=%u", at[0], at[1], at[2],
+            low[0], low[1], low[2], high[0], high[1], high[2], stride, (desc.Size - offset) / stride);
+    }
+    vb->Release();
+}
 struct WaterConstantsScope {
     IDirect3DDevice9 *d;
     bool active = false, eyes = false, cube = false, mirrored = false, anchored = false, pixelSaved = false;
@@ -1193,12 +1286,13 @@ struct WaterConstantsScope {
         {
             // Lab (SS2VR_LAB_WATER_TRACE=1): every water draw of a few stereo passes in the level.
             static const bool every = [] { wchar_t v[2]{}; return GetEnvironmentVariableW(L"SS2VR_LAB_WATER_TRACE", v, 2) == 1 && v[0] == L'1'; }();
-            static unsigned everyTraced = 0;
-            if (every && labPassCount > 900 && everyTraced < 60) {
-                ++everyTraced;
+            if (every && turned && engineAdjusted) labWaterPlace(d, wvp);
+            if (every && labPassCount > 900 && labWaterTraced < 60) {
+                ++labWaterTraced;
                 DWORD cull = 0, zfunc = 0, blend = 0;
                 d->GetRenderState(D3DRS_CULLMODE, &cull); d->GetRenderState(D3DRS_ZFUNC, &zfunc); d->GetRenderState(D3DRS_ALPHABLENDENABLE, &blend);
-                log("Lab water draw pass=%u vs=%p ps=%08x reasons=%x cull=%lu zfunc=%lu blend=%lu probeVariant=%d", labPassCount,
+                log("Lab water draw pass=%u indexed=%d primitive=%u vs=%p ps=%08x reasons=%x cull=%lu zfunc=%lu blend=%lu probeVariant=%d", labPassCount,
+                    int(currentIndexed), unsigned(currentPrimitive),
                     static_cast<void *>(engineShader), enginePixelShader ? pixelInfo(enginePixelShader).hash : 0u, why, cull, zfunc, blend,
                     int(vertex != shaderProbe.end() && vertex->second.variant));
             }
@@ -1771,6 +1865,15 @@ bool skipWaterGrab(IDirect3DDevice9 *d) noexcept {
             } else vb->Release();
         }
     }
+    // Lab (SS2VR_LAB_TWO_PASS_FILE=1): no water while Temp/SS2VR/hide-water exists. The
+    // difference with it is each eye's water exactly, in either way of drawing.
+    static const bool labHideFile = [] { wchar_t v[2]{}; return GetEnvironmentVariableW(L"SS2VR_LAB_TWO_PASS_FILE", v, 2) == 1 && v[0] == L'1'; }();
+    if (labHideFile && waterProgram) {
+        static uint64_t checked = 0;
+        static bool hide = false;
+        if (const uint64_t now = GetTickCount64(); now - checked > 50) { checked = now; hide = GetFileAttributesA("Temp\\SS2VR\\hide-water") != INVALID_FILE_ATTRIBUTES; }
+        if (hide) return true;
+    }
     // Cheap tests first: only a water program or a draw from a known water
     // surface's buffer can be one (most draws: one stream query, no texture scan).
     if (!screenGrabCount && !grabTwinCount) return false;
@@ -1860,7 +1963,7 @@ bool begin(IDirect3DDevice9 *d, IDirect3DSurface9 *target, UINT width, UINT heig
         if (!mirrorColor && SUCCEEDED(target->GetDesc(&cd)))
             d->CreateRenderTarget(cd.Width, cd.Height, cd.Format, D3DMULTISAMPLE_NONE, 0, FALSE, &mirrorColor, nullptr);
         if (!mirrorDepth && SUCCEEDED(d->GetDepthStencilSurface(&depth)) && depth && SUCCEEDED(depth->GetDesc(&zd)))
-            d->CreateDepthStencilSurface(zd.Width, zd.Height, zd.Format, D3DMULTISAMPLE_NONE, 0, TRUE, &mirrorDepth, nullptr);
+            d->CreateDepthStencilSurface(zd.Width, zd.Height, zd.Format, D3DMULTISAMPLE_NONE, 0, FALSE, &mirrorDepth, nullptr);
         if (depth) depth->Release();
         onMirror(d, [&] {
             D3DVIEWPORT9 full{0, 0, layout.width, layout.height, 0, 1};
@@ -1942,7 +2045,7 @@ unsigned vertexCount(D3DPRIMITIVETYPE type, UINT primitives) noexcept {
 }
 HRESULT draw(IDirect3DDevice9 *d, D3DPRIMITIVETYPE type, UINT start, UINT count) noexcept {
     ++stats.draws; ++drawTotal;
-    currentPrimitive = type;
+    currentPrimitive = type; currentIndexed = false;
     const unsigned vertices = vertexCount(type, count);
     return bothHalves(d, [&](bool instances) -> HRESULT {
         // DXVK instances indexed draws only: draw through the identity index buffer.
@@ -1958,18 +2061,18 @@ HRESULT draw(IDirect3DDevice9 *d, D3DPRIMITIVETYPE type, UINT start, UINT count)
 }
 HRESULT drawIndexed(IDirect3DDevice9 *d, D3DPRIMITIVETYPE type, INT base, UINT minimum, UINT vertices, UINT start, UINT count) noexcept {
     ++stats.draws; ++drawTotal;
-    currentPrimitive = type;
+    currentPrimitive = type; currentIndexed = true;
     return bothHalves(d, [&](bool) { return bridge.drawIndexed(d, type, base, minimum, vertices, start, count); });
 }
 HRESULT drawUp(IDirect3DDevice9 *d, D3DPRIMITIVETYPE type, UINT count, const void *data, UINT stride) noexcept {
     ++stats.draws; ++drawTotal; ++stats.userPointer;
-    currentPrimitive = type;
+    currentPrimitive = type; currentIndexed = false;
     return bothHalves(d, [&](bool) { return bridge.drawUp(d, type, count, data, stride); }, false);
 }
 HRESULT drawIndexedUp(IDirect3DDevice9 *d, D3DPRIMITIVETYPE type, UINT minimum, UINT vertices, UINT count, const void *indices,
                       D3DFORMAT format, const void *data, UINT stride) noexcept {
     ++stats.draws; ++drawTotal; ++stats.userPointer;
-    currentPrimitive = type;
+    currentPrimitive = type; currentIndexed = true;
     return bothHalves(d, [&](bool) { return bridge.drawIndexedUp(d, type, minimum, vertices, count, indices, format, data, stride); }, false);
 }
 HRESULT clearHalves(IDirect3DDevice9 *d, DWORD count, const D3DRECT *rects, DWORD flags, D3DCOLOR color, float z, DWORD stencil) noexcept;
@@ -2008,6 +2111,7 @@ HRESULT clearHalves(IDirect3DDevice9 *d, DWORD count, const D3DRECT *rects, DWOR
 }
 void labInstanceRange(unsigned lo, unsigned hi, unsigned detail) noexcept { labLo = lo; labHi = hi; labDetail = detail; labRangeSet = true; }
 unsigned labEligibleCount() noexcept { return lastEligible; }
+void labTraceWaterAgain() noexcept { labWaterTraced = 0; }
 std::vector<uint32_t> labInstancedPixelShaders() noexcept { return labPixelSeen; }
 IDirect3DSurface9 *labMirrorTarget() noexcept { return labMirror() ? mirrorColor : nullptr; }
 void labAllowPixelShaders(const std::vector<uint32_t> &hashes, bool restrict) noexcept { labPixelAllowed = hashes; labPixelRestrict = restrict; }
